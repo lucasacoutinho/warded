@@ -147,6 +147,7 @@ type NfaState =
   | { readonly kind: "split"; out1: number; out2: number }
   | { readonly kind: "startAnchor"; out: number }
   | { readonly kind: "endAnchor"; out: number }
+  | { readonly kind: "wordBoundary"; readonly negated: boolean; out: number }
   | { readonly kind: "char"; readonly pred: (code: number) => boolean; out: number };
 
 interface NfaFragment {
@@ -166,7 +167,7 @@ const isWordCode = (c: number): boolean =>
 const isSpaceCode = (c: number): boolean =>
   c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12;
 
-const escapeCharPred = (ch: string): ((c: number) => boolean) => {
+const shorthandClassPred = (ch: string): ((c: number) => boolean) | undefined => {
   switch (ch) {
     case "d":
       return isDigitCode;
@@ -180,27 +181,26 @@ const escapeCharPred = (ch: string): ((c: number) => boolean) => {
       return isSpaceCode;
     case "S":
       return (c) => !isSpaceCode(c);
-    case "n":
-      return (c) => c === 10;
-    case "r":
-      return (c) => c === 13;
-    case "t":
-      return (c) => c === 9;
-    case "f":
-      return (c) => c === 12;
-    case "v":
-      return (c) => c === 11;
-    default: {
-      const target = ch.charCodeAt(0);
-      return (c) => c === target;
-    }
+    default:
+      return undefined;
   }
+};
+
+const isAsciiAlnum = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+};
+
+const isHexDigit = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
 };
 
 type RegexAst =
   | { readonly kind: "empty" }
   | { readonly kind: "startAnchor" }
   | { readonly kind: "endAnchor" }
+  | { readonly kind: "wordBoundary"; readonly negated: boolean }
   | { readonly kind: "char"; readonly pred: (code: number) => boolean }
   | { readonly kind: "concat"; readonly parts: readonly RegexAst[] }
   | { readonly kind: "alt"; readonly branches: readonly RegexAst[] }
@@ -297,17 +297,7 @@ class LinearRegexParser {
     }
     if (ch === "\\") {
       this.pos++;
-      if (this.pos >= this.pattern.length) {
-        throw new CelEvalError("Invalid regex pattern: trailing backslash");
-      }
-      const esc = this.pattern[this.pos++]!;
-      if ((esc >= "1" && esc <= "9") || esc === "k") {
-        throw new CelEvalError("Regex backreferences are not supported in linear-time CEL matches()");
-      }
-      if (esc === "b" || esc === "B") {
-        throw new CelEvalError("Word boundary assertions are not supported in linear-time CEL matches()");
-      }
-      return { kind: "char", pred: escapeCharPred(esc) };
+      return this.parseAtomEscape();
     }
     if (ch === "[") {
       return this.parseCharClass();
@@ -384,22 +374,96 @@ class LinearRegexParser {
     throw new CelEvalError("Invalid regex pattern: unterminated '['");
   }
 
+  private readHexCode(digits: number, label: string): number {
+    if (this.pos + digits > this.pattern.length) {
+      throw new CelEvalError(`Invalid regex ${label} escape: expected ${digits} hex digits`);
+    }
+    const slice = this.pattern.slice(this.pos, this.pos + digits);
+    for (let i = 0; i < digits; i++) {
+      if (!isHexDigit(slice[i]!)) {
+        throw new CelEvalError(`Invalid regex ${label} escape '\\${label}${slice}'`);
+      }
+    }
+    this.pos += digits;
+    return parseInt(slice, 16);
+  }
+
+  private readCharEscape(inCharClass: boolean): {
+    readonly pred: (c: number) => boolean;
+    readonly singleCode?: number;
+  } {
+    if (this.pos >= this.pattern.length) {
+      throw new CelEvalError(
+        inCharClass
+          ? "Invalid regex pattern: trailing backslash in character class"
+          : "Invalid regex pattern: trailing backslash",
+      );
+    }
+    const esc = this.pattern[this.pos++]!;
+    const shorthand = shorthandClassPred(esc);
+    if (shorthand) return { pred: shorthand };
+    if (esc === "n") return { pred: (c) => c === 10, singleCode: 10 };
+    if (esc === "r") return { pred: (c) => c === 13, singleCode: 13 };
+    if (esc === "t") return { pred: (c) => c === 9, singleCode: 9 };
+    if (esc === "f") return { pred: (c) => c === 12, singleCode: 12 };
+    if (esc === "v") return { pred: (c) => c === 11, singleCode: 11 };
+    if (esc === "0") {
+      const next = this.pattern[this.pos];
+      if (next !== undefined && next >= "0" && next <= "7") {
+        throw new CelEvalError("Octal regex escapes are not supported in CEL matches()");
+      }
+      return { pred: (c) => c === 0, singleCode: 0 };
+    }
+    if (esc === "x") {
+      const code = this.readHexCode(2, "x");
+      return { pred: (c) => c === code, singleCode: code };
+    }
+    if (esc === "u") {
+      const code = this.readHexCode(4, "u");
+      return { pred: (c) => c === code, singleCode: code };
+    }
+    if ((esc >= "1" && esc <= "9") || esc === "k") {
+      throw new CelEvalError("Regex backreferences are not supported in linear-time CEL matches()");
+    }
+    if (isAsciiAlnum(esc)) {
+      throw new CelEvalError(`Unsupported regex escape '\\${esc}' in linear-time CEL matches()`);
+    }
+    const code = esc.charCodeAt(0);
+    return { pred: (c) => c === code, singleCode: code };
+  }
+
+  private parseAtomEscape(): RegexAst {
+    if (this.pos >= this.pattern.length) {
+      throw new CelEvalError("Invalid regex pattern: trailing backslash");
+    }
+    const peek = this.pattern[this.pos]!;
+    if (peek === "A") {
+      this.pos++;
+      return { kind: "startAnchor" };
+    }
+    if (peek === "z") {
+      this.pos++;
+      return { kind: "endAnchor" };
+    }
+    if (peek === "b") {
+      this.pos++;
+      return { kind: "wordBoundary", negated: false };
+    }
+    if (peek === "B") {
+      this.pos++;
+      return { kind: "wordBoundary", negated: true };
+    }
+    const item = this.readCharEscape(false);
+    return { kind: "char", pred: item.pred };
+  }
+
   private readClassAtom(): { readonly pred: (c: number) => boolean; readonly singleCode?: number } {
     const ch = this.pattern[this.pos++]!;
     if (ch !== "\\") {
       const code = ch.charCodeAt(0);
       return { pred: (c) => c === code, singleCode: code };
     }
-    if (this.pos >= this.pattern.length) {
-      throw new CelEvalError("Invalid regex pattern: trailing backslash in character class");
-    }
-    const esc = this.pattern[this.pos++]!;
-    if (esc === "d" || esc === "D" || esc === "w" || esc === "W" || esc === "s" || esc === "S") {
-      return { pred: escapeCharPred(esc) };
-    }
-    const mapped =
-      esc === "n" ? 10 : esc === "r" ? 13 : esc === "t" ? 9 : esc === "f" ? 12 : esc === "v" ? 11 : esc.charCodeAt(0);
-    return { pred: (c) => c === mapped, singleCode: mapped };
+    return this.readCharEscape(true);
   }
 }
 
@@ -426,7 +490,13 @@ function compileLinearRegex(pattern: string): CompiledLinearRegex {
 
   const patch = (idx: number, target: number): void => {
     const s = states[idx]!;
-    if (s.kind === "eps" || s.kind === "startAnchor" || s.kind === "endAnchor" || s.kind === "char") {
+    if (
+      s.kind === "eps" ||
+      s.kind === "startAnchor" ||
+      s.kind === "endAnchor" ||
+      s.kind === "wordBoundary" ||
+      s.kind === "char"
+    ) {
       s.out = target;
     }
   };
@@ -445,6 +515,12 @@ function compileLinearRegex(pattern: string): CompiledLinearRegex {
       }
       case "endAnchor": {
         const s = addState({ kind: "endAnchor", out: -1 });
+        const end = makeEps();
+        patch(s, end);
+        return { start: s, end };
+      }
+      case "wordBoundary": {
+        const s = addState({ kind: "wordBoundary", negated: node.negated, out: -1 });
         const end = makeEps();
         patch(s, end);
         return { start: s, end };
@@ -545,6 +621,13 @@ function testLinearRegex(compiled: CompiledLinearRegex, subject: string): boolea
         case "endAnchor":
           if (pos === len) stack.push(s.out);
           break;
+        case "wordBoundary": {
+          const before = pos > 0 && isWordCode(subject.charCodeAt(pos - 1));
+          const after = pos < len && isWordCode(subject.charCodeAt(pos));
+          const isBoundary = before !== after;
+          if (s.negated ? !isBoundary : isBoundary) stack.push(s.out);
+          break;
+        }
         case "char":
         case "match":
           target.push(id);
@@ -1213,11 +1296,63 @@ function collectFreeIdentifiers(ast: CelAst, bound: ReadonlySet<string>, out: Se
   }
 }
 
+function validateStaticRegexLiterals(ast: CelAst): void {
+  switch (ast.kind) {
+    case "literal":
+    case "ident":
+      return;
+    case "list":
+      for (const item of ast.items) validateStaticRegexLiterals(item);
+      return;
+    case "map":
+      for (const entry of ast.entries) {
+        validateStaticRegexLiterals(entry.key);
+        validateStaticRegexLiterals(entry.value);
+      }
+      return;
+    case "unary":
+      validateStaticRegexLiterals(ast.expr);
+      return;
+    case "binary":
+      validateStaticRegexLiterals(ast.lhs);
+      validateStaticRegexLiterals(ast.rhs);
+      return;
+    case "ternary":
+      validateStaticRegexLiterals(ast.cond);
+      validateStaticRegexLiterals(ast.whenTrue);
+      validateStaticRegexLiterals(ast.whenFalse);
+      return;
+    case "call":
+      for (const arg of ast.args) validateStaticRegexLiterals(arg);
+      return;
+    case "member":
+      validateStaticRegexLiterals(ast.target);
+      return;
+    case "index":
+      validateStaticRegexLiterals(ast.target);
+      validateStaticRegexLiterals(ast.index);
+      return;
+    case "method":
+      validateStaticRegexLiterals(ast.target);
+      if (
+        ast.method === "matches" &&
+        ast.args.length === 1 &&
+        ast.args[0]!.kind === "literal" &&
+        typeof ast.args[0]!.value === "string"
+      ) {
+        getCachedLinearRegex(ast.args[0]!.value);
+      }
+      for (const arg of ast.args) validateStaticRegexLiterals(arg);
+      return;
+  }
+}
+
 export function validateCelExpression(
   expression: string,
   declaredParameters?: Readonly<Record<string, ConditionParamType>>,
 ): void {
   const ast = parseCelCached(expression);
+  validateStaticRegexLiterals(ast);
   if (declaredParameters) {
     const free = new Set<string>();
     collectFreeIdentifiers(ast, new Set(), free);
@@ -1720,7 +1855,10 @@ function evalCelAst(
 /*  OpenFGA 1.1 Condition evaluation (named conditions + inline $expression)  */
 /* -------------------------------------------------------------------------- */
 
-function parseParamTypeString(raw: string): ConditionParamType {
+function parseParamTypeString(raw: string, depth = 0): ConditionParamType {
+  if (depth > MAX_CEL_AST_DEPTH) {
+    throw new CelEvalError(`Parameter type nesting exceeds maximum depth (${MAX_CEL_AST_DEPTH})`);
+  }
   const trimmed = raw.trim();
   const lt = trimmed.indexOf("<");
   if (lt === -1) return { typeName: trimmed };
@@ -1728,7 +1866,7 @@ function parseParamTypeString(raw: string): ConditionParamType {
   if (gt <= lt) throw new CelEvalError(`Malformed parameter type '${raw}'`);
   const base = trimmed.slice(0, lt).trim();
   const inner = trimmed.slice(lt + 1, gt).trim();
-  return { typeName: base, genericTypes: [parseParamTypeString(inner)] };
+  return { typeName: base, genericTypes: [parseParamTypeString(inner, depth + 1)] };
 }
 
 interface CompiledCondition {
@@ -1831,13 +1969,17 @@ function evaluateInlineExpression(
   }
 
   const rawParams = tupleContext?.parameters;
-  const parameters: Record<string, ConditionParamType> = {};
+  const parameters = Object.create(null) as Record<string, ConditionParamType>;
   if (typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams)) {
     for (const [k, v] of Object.entries(rawParams as Record<string, unknown>)) {
       if (typeof v !== "string") {
         return { outcome: "error", message: `Inline $expression parameter '${k}' type must be string` };
       }
-      parameters[k] = parseParamTypeString(v);
+      try {
+        parameters[k] = parseParamTypeString(v);
+      } catch (err) {
+        return { outcome: "error", message: err instanceof Error ? err.message : String(err) };
+      }
     }
   } else {
     // Infer undeclared free identifiers as string parameters per OpenFGA 1.1 `$expression` spec
@@ -1888,7 +2030,10 @@ export function createConditionEvaluator(
       return res.outcome;
     }
 
-    const condDef = model.conditions?.[cond.name];
+    const condDef =
+      model.conditions && Object.hasOwn(model.conditions, cond.name)
+        ? model.conditions[cond.name]
+        : undefined;
     if (!condDef) {
       lastError ??= `Condition '${cond.name}' is not defined in authorization model`;
       return "error";

@@ -384,7 +384,8 @@ const removeUnordered = (arr: Tuple[], target: Tuple): void => {
   arr.pop();
 };
 
-const INTERNAL_TUPLE_INDEX = Symbol("warded.internalTupleIndex");
+const INTERNAL_INDEX_MAP = new WeakMap<ReadonlyTupleIndex, TupleIndex>();
+const TUPLE_INDEX_BUCKETS = new WeakMap<TupleIndex, Map<string, ObjectRelationBucket>>();
 
 /**
  * Read-only view over a tenant's tuple index.
@@ -399,9 +400,39 @@ export interface ReadonlyTupleIndex {
   getObjectsOfType(typeName: string): readonly ObjectRef[];
 }
 
+const cloneObjectRefImmutable = (ref: ObjectRef): ObjectRef =>
+  Object.freeze({ typeName: ref.typeName, id: ref.id });
+
+const cloneTupleImmutable = (t: Tuple): Tuple => {
+  const user: UserRef =
+    t.user.kind === "direct"
+      ? Object.freeze({ kind: "direct", ref: cloneObjectRefImmutable(t.user.ref) })
+      : t.user.kind === "wildcard"
+        ? Object.freeze({ kind: "wildcard", typeName: t.user.typeName })
+        : Object.freeze({
+            kind: "userset",
+            object: cloneObjectRefImmutable(t.user.object),
+            relation: t.user.relation,
+          });
+  const condition = t.condition
+    ? Object.freeze({
+        name: t.condition.name,
+        ...(t.condition.context !== undefined
+          ? { context: Object.freeze({ ...t.condition.context }) }
+          : {}),
+      })
+    : undefined;
+  return Object.freeze({
+    object: cloneObjectRefImmutable(t.object),
+    relation: t.relation,
+    user,
+    ...(condition !== undefined ? { condition } : {}),
+  });
+};
+
 const resolveInternalIndex = (index: ReadonlyTupleIndex): TupleIndex | undefined => {
   if (index instanceof TupleIndex) return index;
-  return (index as unknown as Record<symbol, TupleIndex | undefined>)[INTERNAL_TUPLE_INDEX];
+  return INTERNAL_INDEX_MAP.get(index);
 };
 
 const lookupInternalBucket = (
@@ -410,7 +441,9 @@ const lookupInternalBucket = (
   r: string,
 ): ObjectRelationBucket | undefined => {
   const internal = resolveInternalIndex(index);
-  if (internal) return internal.getBucket(o, r);
+  if (internal) {
+    return TUPLE_INDEX_BUCKETS.get(internal)?.get(`${o.typeName}:${o.id}#${r}`);
+  }
   const tuples = index.getTuples(o, r);
   if (tuples.length === 0) return undefined;
   const bucket = createBucket();
@@ -442,26 +475,21 @@ const lookupInternalBucket = (
 
 /**
  * Create a runtime-enforced read-only facade over a mutable `TupleIndex`.
- * External callers receive defensive copies and cannot access mutable buckets or mutators;
- * internal evaluators in `eval.ts` retain zero-copy bucket access via a module-private symbol.
+ * External callers receive frozen defensive copies and cannot reflect or access mutable
+ * buckets or mutators; internal evaluators retain zero-copy access via module-private WeakMaps.
  */
 export const asReadonlyTupleIndex = (index: TupleIndex): ReadonlyTupleIndex => {
-  const facade: ReadonlyTupleIndex = {
+  const facade: ReadonlyTupleIndex = Object.freeze<ReadonlyTupleIndex>({
     get size() {
       return index.size;
     },
-    getTuples: (o, r) => [...index.getTuples(o, r)],
-    getByUserKey: (uKey) => [...index.getByUserKey(uKey)],
+    getTuples: (o, r) => index.getTuples(o, r).map(cloneTupleImmutable),
+    getByUserKey: (uKey) => index.getByUserKey(uKey).map(cloneTupleImmutable),
     hasObject: (ref) => index.hasObject(ref),
-    getObjectsOfType: (typeName) => index.getObjectsOfType(typeName),
-  };
-  Object.defineProperty(facade, INTERNAL_TUPLE_INDEX, {
-    value: index,
-    enumerable: false,
-    configurable: false,
-    writable: false,
+    getObjectsOfType: (typeName) => index.getObjectsOfType(typeName).map(cloneObjectRefImmutable),
   });
-  return Object.freeze(facade);
+  INTERNAL_INDEX_MAP.set(facade, index);
+  return facade;
 };
 
 /**
@@ -476,6 +504,10 @@ export class TupleIndex implements ReadonlyTupleIndex {
   private readonly byUser = new Map<string, Tuple[]>();
   private readonly objectsByType = new Map<string, Map<string, { ref: ObjectRef; count: number }>>();
   private _size = 0;
+
+  constructor() {
+    TUPLE_INDEX_BUCKETS.set(this, this.buckets);
+  }
 
   get size(): number {
     return this._size;
@@ -582,10 +614,6 @@ export class TupleIndex implements ReadonlyTupleIndex {
     this.removeObjectRef(t.object);
     if (t.user.kind === "direct") this.removeObjectRef(t.user.ref);
     else if (t.user.kind === "userset") this.removeObjectRef(t.user.object);
-  }
-
-  getBucket(o: ObjectRef, r: string): ObjectRelationBucket | undefined {
-    return this.buckets.get(`${o.typeName}:${o.id}#${r}`);
   }
 
   getTuples(o: ObjectRef, r: string): readonly Tuple[] {

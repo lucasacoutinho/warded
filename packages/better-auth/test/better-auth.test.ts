@@ -11,7 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import { describe, expect, test } from "vitest";
-import { entity, extendModel, formatObjectRef, r, reduceModel, Warded, WardedMemoryLive } from "warded";
+import { entity, extendModel, formatObjectRef, r, reduceModel, Warded, WardedMemoryLive, WardedValidationError } from "warded";
 import {
   assertSessionPermission,
   BETTER_AUTH_DEFAULT_MODEL,
@@ -20,6 +20,7 @@ import {
   createEffectWardedSync,
   createOrganizationSyncHooks,
   createWardedBetterAuth,
+  syncBetterAuthEvent,
   syncBetterAuthEventInTx,
   wardedBetterAuthPlugin,
   wardedClient,
@@ -644,9 +645,20 @@ describe("@warded/better-auth", () => {
     const remainingAfterOrgDelete = await adapter.readTuples!({ tenantId: "org_del" });
     expect(remainingAfterOrgDelete.tuples).toEqual([]);
 
-    // 2. Shared tenant mode: afterDeleteOrganization removes only the deleted org & its teams
+    // 2. Shared tenant mode: afterDeleteOrganization removes owned teams & SCIM groups,
+    //    preserves other orgs AND teams merely linked via non-ownership relations, and replays via syncBetterAuthEvent.
+    const sharedModel = extendModel(appModel, {
+      team: {
+        partner_org: r.direct(orgEntity),
+      },
+      document: {
+        viewer: r
+          .direct(user, team.member, betterAuthEntities.group.member)
+          .or(orgEntity.member.from("organization")),
+      },
+    });
     const sharedAdapter = createEffectWardedAdapter(service, {
-      defaultModel: appModel,
+      defaultModel: sharedModel,
       resolveTenantId: () => "shared_tenant",
     });
     const sharedHooks = createOrganizationSyncHooks(sharedAdapter);
@@ -659,11 +671,33 @@ describe("@warded/better-auth", () => {
       team: { id: "team_a", organizationId: "org_a" },
       teamMember: { userId: "bob" },
     });
+    await syncBetterAuthEvent(
+      { kind: "scimGroupCreated", organizationId: "org_a", groupId: "grp_a" },
+      sharedAdapter,
+    );
+    await syncBetterAuthEvent(
+      { kind: "scimGroupMemberAdded", organizationId: "org_a", groupId: "grp_a", userId: "erin" },
+      sharedAdapter,
+    );
     await sharedHooks.afterCreateOrganization({
       organization: { id: "org_b" },
       member: { organizationId: "org_b", userId: "carol", role: "owner" },
     });
-    await sharedHooks.afterDeleteOrganization({ organization: { id: "org_a" } });
+    await sharedHooks.afterCreateTeam({ team: { id: "team_b", organizationId: "org_b" } });
+    await sharedHooks.afterAddTeamMember({
+      team: { id: "team_b", organizationId: "org_b" },
+      teamMember: { userId: "dave" },
+    });
+    await sharedAdapter.writeTuples({
+      tenantId: "shared_tenant",
+      writes: [
+        // team_b belongs to org_b, merely references org_a via partner_org -> must NOT be purged!
+        { user: "organization:org_a", relation: "partner_org", object: "team:team_b" },
+        // document grant through SCIM group grp_a -> MUST be revoked when org_a is deleted!
+        { user: "group:grp_a#member", relation: "viewer", object: "document:grp_secret" },
+      ],
+    });
+    await syncBetterAuthEvent({ kind: "organizationDeleted", organizationId: "org_a" }, sharedAdapter);
 
     expect(
       (
@@ -679,6 +713,26 @@ describe("@warded/better-auth", () => {
       (
         await sharedAdapter.check!({
           tenantId: "shared_tenant",
+          user: "user:erin",
+          relation: "viewer",
+          object: "document:grp_secret",
+        })
+      ).allowed,
+    ).toBe(false);
+    expect(
+      (
+        await sharedAdapter.check!({
+          tenantId: "shared_tenant",
+          user: "user:dave",
+          relation: "member",
+          object: "team:team_b",
+        })
+      ).allowed,
+    ).toBe(true);
+    expect(
+      (
+        await sharedAdapter.check!({
+          tenantId: "shared_tenant",
           user: "user:carol",
           relation: "owner",
           object: "organization:org_b",
@@ -686,8 +740,40 @@ describe("@warded/better-auth", () => {
       ).allowed,
     ).toBe(true);
 
-    // 3. onSyncError catches ensureModel & delete failures without masking the original error
+    // organizationDeleted fails explicitly when readTuples is unavailable or in syncBetterAuthEventInTx
+    await expect(
+      syncBetterAuthEvent(
+        { kind: "organizationDeleted", organizationId: "org_no_reader" },
+        { writeTuples: async () => ({ consistencyToken: 1 }) },
+      ),
+    ).rejects.toBeInstanceOf(WardedValidationError);
+    const inTxExit = await Effect.runPromise(
+      Effect.exit(
+        syncBetterAuthEventInTx(
+          { kind: "organizationDeleted", organizationId: "org_in_tx" },
+          () => Effect.succeed({ version: 1 }),
+        ),
+      ),
+    );
+    expect(inTxExit._tag).toBe("Failure");
+
+    // 3. onSyncError catches resolveTenantId, ensureModel, and delete failures without masking original error
     const syncErrors: string[] = [];
+    const resolverFailHooks = createOrganizationSyncHooks({
+      writeTuples: async () => ({ consistencyToken: 1 }),
+      resolveTenantId: () => {
+        throw new Error("resolveTenantId boom");
+      },
+      onSyncError: async (event) => {
+        syncErrors.push(event.kind);
+      },
+    });
+    await expect(
+      resolverFailHooks.afterAddMember({
+        member: { organizationId: "org_r", userId: "u1", role: "member" },
+      }),
+    ).rejects.toThrow("resolveTenantId boom");
+
     const failingHooks = createOrganizationSyncHooks({
       writeTuples: async () => {
         throw new Error("write boom");
@@ -715,10 +801,16 @@ describe("@warded/better-auth", () => {
     await expect(
       failingHooks.afterDeleteTeam({ team: { id: "t1", organizationId: "org_err" } }),
     ).rejects.toThrow("readTuples boom");
-    expect(syncErrors).toEqual(["organizationCreated", "organizationDeleted", "teamDeleted"]);
+    expect(syncErrors).toEqual([
+      "memberCreated",
+      "organizationCreated",
+      "organizationDeleted",
+      "teamDeleted",
+    ]);
 
-    // 4. wardedBatchCheck calls resolveContext once, rejects duplicate correlationId, and reports 500s
+    // 4. wardedBatchCheck validates IDs before resolveContext, calls resolveContext once, and reports 500s
     let resolveContextCalls = 0;
+    let failResolveContext = false;
     const reportedErrors: unknown[] = [];
     const dbData: Record<string, unknown[]> = {
       user: [],
@@ -748,6 +840,7 @@ describe("@warded/better-auth", () => {
           },
           resolveContext: async () => {
             resolveContextCalls++;
+            if (failResolveContext) throw new Error("context provider down");
             return { tier: "pro" };
           },
           onError: (err) => {
@@ -773,7 +866,8 @@ describe("@warded/better-auth", () => {
       headers,
     });
 
-    // Duplicate correlationId rejected with 400
+    // Duplicate correlationId rejected with 400 BEFORE resolveContext runs
+    resolveContextCalls = 0;
     await expect(
       batchAuth.api.wardedBatchCheck({
         headers,
@@ -785,6 +879,25 @@ describe("@warded/better-auth", () => {
         },
       }),
     ).rejects.toBeInstanceOf(APIError);
+    expect(resolveContextCalls).toBe(0);
+
+    // resolveContext failure routes through onError + cause-preserving 500 APIError
+    failResolveContext = true;
+    try {
+      await batchAuth.api.wardedBatchCheck({
+        headers,
+        body: { checks: [{ correlationId: "c1", relation: "viewer", object: "document:1" }] },
+      });
+      expect.unreachable("expected APIError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(APIError);
+      const apiErr = err as APIError;
+      expect(apiErr.body?.message).toBe("Authorization check failed");
+      expect((apiErr.cause as Error)?.message).toBe("context provider down");
+      expect(reportedErrors.length).toBe(1);
+    } finally {
+      failResolveContext = false;
+    }
 
     // resolveContext invoked once for multi-item batch; __proto__ handled cleanly; error reported
     resolveContextCalls = 0;
@@ -802,7 +915,7 @@ describe("@warded/better-auth", () => {
     expect(batchRes.results["__proto__"]).toBe(true);
     expect(batchRes.results.c2).toBe(true);
     expect(batchRes.results.c3).toBe(false);
-    expect(reportedErrors.length).toBe(1);
+    expect(reportedErrors.length).toBe(2);
 
     // Single check 500 preserves cause on APIError without leaking internal text in body
     try {
@@ -816,7 +929,7 @@ describe("@warded/better-auth", () => {
       const apiErr = err as APIError;
       expect(apiErr.body?.message).toBe("Authorization check failed");
       expect((apiErr.cause as Error)?.message).toBe("internal database outage");
-      expect(reportedErrors.length).toBe(2);
+      expect(reportedErrors.length).toBe(3);
     }
   });
 });

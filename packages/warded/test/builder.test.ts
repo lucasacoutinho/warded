@@ -562,7 +562,7 @@ describe("Entity handles, typed model evolution, CEL builder, and Warded clients
       ),
     ).toEqual({ outcome: "satisfied" });
     expect(performance.now() - t0).toBeLessThan(200);
-    for (const badPat of ["(?=a)", "(a)\\1", "a{2000}"]) {
+    for (const badPat of ["(?=a)", "(a)\\1", "a{2000}", "\\p{L}", "\\Z", "\\cA", "\\07", "\\xZZ"]) {
       expect(
         evaluateConditionExpression(
           {
@@ -574,6 +574,24 @@ describe("Entity handles, typed model evolution, CEL builder, and Warded clients
         ).outcome,
       ).toBe("error");
     }
+    // Verify RE2 anchors (\A, \z, \b, \B) and hex/unicode escapes (\xHH, \uHHHH) work accurately
+    const evalMatch = (s: string, pat: string) =>
+      evaluateConditionExpression(
+        {
+          name: "nfa_escapes",
+          parameters: { s: { typeName: "string" }, pat: { typeName: "string" } },
+          expression: "s.matches(pat)",
+        },
+        { s, pat },
+      );
+    expect(evalMatch("A", "^\\x41$")).toEqual({ outcome: "satisfied" });
+    expect(evalMatch("x41", "^\\x41$")).toEqual({ outcome: "unsatisfied" });
+    expect(evalMatch("A", "^\\u0041$")).toEqual({ outcome: "satisfied" });
+    expect(evalMatch(" ", "^[\\x20-\\x7e]+$")).toEqual({ outcome: "satisfied" });
+    expect(evalMatch("/public/", "\\A/public/\\z")).toEqual({ outcome: "satisfied" });
+    expect(evalMatch("foo/A/public/", "\\A/public/")).toEqual({ outcome: "unsatisfied" });
+    expect(evalMatch("a foo b", "\\bfoo\\b")).toEqual({ outcome: "satisfied" });
+    expect(evalMatch("foobar", "\\bfoo\\b")).toEqual({ outcome: "unsatisfied" });
     expect(
       evaluateConditionExpression(
         { name: "tz", parameters: { ts: { typeName: "timestamp" } }, expression: "ts == ts" },
@@ -673,7 +691,7 @@ describe("Entity handles, typed model evolution, CEL builder, and Warded clients
       ).allowed,
     ).toBe(true);
 
-    // 7. validateModel reports malformed CEL conditions as validation issues instead of throwing
+    // 7. validateModel catches malformed CEL, unsupported static regex literals, and prototype condition names
     const badCelModel = parseDsl(
       `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with bad_cel]\ncondition bad_cel(s: string) {\n  s == "unterminated\n}\n`,
     );
@@ -681,14 +699,90 @@ describe("Entity handles, typed model evolution, CEL builder, and Warded clients
     expect(badCelIssues.length).toBeGreaterThan(0);
     expect(badCelIssues[0]).toContain("bad_cel");
 
-    // 8. ReadonlyTupleIndex facade does not leak mutable buckets or arrays
+    const badRegexModel = parseDsl(
+      `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with bad_re]\ncondition bad_re(s: string) {\n  s.matches("(?=bad)")\n}\n`,
+    );
+    expect(validateModel(badRegexModel).length).toBeGreaterThan(0);
+
+    const protoCondModel = fromOpenFgaJson({
+      schema_version: "1.1",
+      type_definitions: [
+        { type: "user" },
+        {
+          type: "doc",
+          relations: { viewer: { this: {} } },
+          metadata: {
+            relations: {
+              viewer: { directly_related_user_types: [{ type: "user", condition: "toString" }] },
+            },
+          },
+        },
+      ],
+      conditions: {
+        real_cond: { name: "real_cond", expression: "x == 1", parameters: { x: { type_name: "TYPE_NAME_INT" } } },
+      },
+    });
+    expect(validateModel(protoCondModel).some((msg) => msg.includes("toString"))).toBe(true);
+
+    // 8. ReadonlyTupleIndex facade has zero own symbols, no public getBucket, and returns frozen copies
     const idx = new TupleIndex();
     for (const tuple of mutableTuples) idx.add(tuple);
+    expect("getBucket" in idx).toBe(false);
     const ro = asReadonlyTupleIndex(idx);
     expect("getBucket" in ro).toBe(false);
+    expect(Object.getOwnPropertySymbols(ro)).toEqual([]);
     const copied = ro.getTuples({ typeName: "organization", id: "acme" }, "member") as unknown[];
+    expect(Object.isFrozen(copied[0])).toBe(true);
     copied.pop();
     expect(ro.getTuples({ typeName: "organization", id: "acme" }, "member").length).toBe(2);
+
+    // 8b. Malformed or deeply nested $expression parameter types return conditionError (never uncaught)
+    const inlineModel = parseDsl(
+      `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with $expression]\n`,
+    );
+    const badExprTuple = {
+      object: { typeName: "doc", id: "1" },
+      relation: "viewer",
+      user: { kind: "direct" as const, ref: { typeName: "user", id: "alice" } },
+      condition: {
+        name: "$expression",
+        context: { expression: "x == 'ok'", parameters: { x: "list<string" } },
+      },
+    };
+    expect(() =>
+      checkStrict(
+        inlineModel,
+        [badExprTuple],
+        { kind: "direct", ref: { typeName: "user", id: "alice" } },
+        { typeName: "doc", id: "1" },
+        "viewer",
+        undefined,
+        undefined,
+        { x: "ok" },
+      ),
+    ).toThrow(WardedValidationError);
+    const deepExprTuple = {
+      ...badExprTuple,
+      condition: {
+        name: "$expression",
+        context: {
+          expression: "x == 'ok'",
+          parameters: { x: "list<".repeat(70) + "string" + ">".repeat(70) },
+        },
+      },
+    };
+    expect(() =>
+      checkStrict(
+        inlineModel,
+        [deepExprTuple],
+        { kind: "direct", ref: { typeName: "user", id: "alice" } },
+        { typeName: "doc", id: "1" },
+        "viewer",
+        undefined,
+        undefined,
+        { x: "ok" },
+      ),
+    ).toThrow(WardedValidationError);
 
     // 9. batchCheck rejects duplicate/empty correlationId and handles __proto__ safely
     await expect(

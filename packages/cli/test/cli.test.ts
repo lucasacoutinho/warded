@@ -239,6 +239,21 @@ tests:
       } finally {
         await smallServer.close();
       }
+
+      // IPv6 loopback listener formats bracketed URL and serves requests cleanly
+      const ipv6Server = await startWardedNodeServer({
+        host: "::1",
+        port: 0,
+        webOptions: { disableLogger: true },
+      });
+      try {
+        expect(ipv6Server.url).toMatch(/^http:\/\/\[::1\]:\d+$/);
+        const v6Health = await fetch(`${ipv6Server.url}/health`);
+        expect(v6Health.status).toBe(200);
+        expect(await v6Health.json()).toEqual({ status: "ok", engine: "warded" });
+      } finally {
+        await ipv6Server.close();
+      }
     } finally {
       await server.close();
     }

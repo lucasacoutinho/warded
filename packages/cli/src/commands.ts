@@ -328,6 +328,7 @@ async function pipeWebResponseToNode(
     return;
   }
   const reader = webRes.body.getReader();
+  let completed = false;
   const onDisconnect = () => {
     void reader.cancel().catch(() => {});
   };
@@ -336,8 +337,12 @@ async function pipeWebResponseToNode(
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        completed = true;
+        break;
+      }
       if (res.destroyed || res.writableEnded) {
+        completed = true;
         await reader.cancel().catch(() => {});
         return;
       }
@@ -372,9 +377,15 @@ async function pipeWebResponseToNode(
   } finally {
     req.off("aborted", onDisconnect);
     res.off("close", onDisconnect);
+    if (!completed) {
+      await reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
 }
+
+const formatHostForUrl = (host: string): string =>
+  host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 
 export interface RunningWardedServer {
   readonly url: string;
@@ -408,7 +419,8 @@ export async function startWardedNodeServer<E = never>(options?: {
       );
     });
 
-  const baseOrigin = `http://${host}:${requestedPort}`;
+  const urlHost = formatHostForUrl(host);
+  let baseOrigin = `http://${urlHost}:${requestedPort}`;
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
@@ -440,6 +452,9 @@ export async function startWardedNodeServer<E = never>(options?: {
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
         if (!res.headersSent) {
+          res.removeHeader("content-length");
+          res.removeHeader("transfer-encoding");
+          res.removeHeader("content-encoding");
           res.statusCode = 413;
           res.setHeader("content-type", "application/json");
           res.setHeader("connection", "close");
@@ -453,6 +468,9 @@ export async function startWardedNodeServer<E = never>(options?: {
       }
       logError(err);
       if (!res.headersSent) {
+        res.removeHeader("content-length");
+        res.removeHeader("transfer-encoding");
+        res.removeHeader("content-encoding");
         res.statusCode = 500;
         res.setHeader("content-type", "application/json");
         res.end(JSON.stringify({ code: 5000, message: "Internal server error" }));
@@ -473,7 +491,8 @@ export async function startWardedNodeServer<E = never>(options?: {
   }
 
   const addr = server.address() as AddressInfo;
-  const url = `http://${host}:${addr.port}`;
+  const url = `http://${urlHost}:${addr.port}`;
+  baseOrigin = url;
 
   return {
     url,

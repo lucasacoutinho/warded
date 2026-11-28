@@ -1031,7 +1031,7 @@ export function validateModel(model: AuthModel): readonly string[] {
         if (
           r.conditionName !== undefined &&
           r.conditionName !== "$expression" &&
-          !(model.conditions && r.conditionName in model.conditions)
+          !(model.conditions && Object.hasOwn(model.conditions, r.conditionName))
         ) {
           issues.push(
             `Relation '${td.name}#${rd.name}' references undefined condition '${r.conditionName}'`,

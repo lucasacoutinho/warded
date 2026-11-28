@@ -234,15 +234,128 @@ const dedupeTupleInputs = (tuples: readonly TupleInput[]): TupleInput[] => {
   return out;
 };
 
+const cleanupDeletedOrganization = async (
+  organizationId: string,
+  options: WardedBetterAuthOptions,
+): Promise<{ readonly consistencyToken: number } | undefined> => {
+  const cfg = resolveMappingConfig(options);
+  const tenantId = options.resolveTenantId ? options.resolveTenantId(organizationId) : organizationId;
+  if (options.onDeleteOrganizationCleanup) {
+    await options.onDeleteOrganizationCleanup(organizationId, tenantId);
+    return undefined;
+  }
+  if (!options.readTuples) {
+    throw new WardedValidationError({
+      code: 2000,
+      message:
+        "Cannot clean up deleted organization without 'readTuples' or 'onDeleteOrganizationCleanup'",
+    });
+  }
+  // Default 1:1 organization-to-tenant mapping: purge every tuple in the tenant so
+  // nested team, group, and domain resource grants cannot outlive the organization.
+  if (!options.resolveTenantId) {
+    const allTenantTuples = await readAllMatchingTuples(options.readTuples, { tenantId });
+    if (allTenantTuples.length > 0) {
+      return options.writeTuples({ tenantId, deletes: allTenantTuples });
+    }
+    return undefined;
+  }
+  // Custom resolveTenantId may share a tenant across organizations: delete tuples
+  // referencing this organization plus child teams and SCIM groups owned by it.
+  const orgRef = `${cfg.organizationType}:${organizationId}`;
+  const onOrg = await readAllMatchingTuples(options.readTuples, {
+    tenantId,
+    object: orgRef,
+  });
+  const fromOrg = await readAllMatchingTuples(options.readTuples, {
+    tenantId,
+    user: orgRef,
+  });
+  const childDeletes: TupleInput[] = [];
+  const teamPrefix = `${cfg.teamType}:`;
+  const groupPrefix = `${cfg.groupType}:`;
+  const seenTeams = new Set<string>();
+  const seenGroups = new Set<string>();
+  for (const tuple of fromOrg) {
+    if (
+      tuple.relation === cfg.teamOrganizationRelation &&
+      tuple.object.startsWith(teamPrefix) &&
+      !seenTeams.has(tuple.object)
+    ) {
+      seenTeams.add(tuple.object);
+      childDeletes.push(
+        ...(await readAllMatchingTuples(options.readTuples, {
+          tenantId,
+          object: tuple.object,
+        })),
+        ...(await readAllMatchingTuples(options.readTuples, {
+          tenantId,
+          user: `${tuple.object}#${cfg.teamMemberRelation}`,
+        })),
+      );
+    }
+    if (
+      tuple.relation === cfg.groupOrganizationRelation &&
+      tuple.object.startsWith(groupPrefix) &&
+      !seenGroups.has(tuple.object)
+    ) {
+      seenGroups.add(tuple.object);
+      childDeletes.push(
+        ...(await readAllMatchingTuples(options.readTuples, {
+          tenantId,
+          object: tuple.object,
+        })),
+        ...(await readAllMatchingTuples(options.readTuples, {
+          tenantId,
+          user: `${tuple.object}#${cfg.groupMemberRelation}`,
+        })),
+      );
+    }
+  }
+  const deletes = dedupeTupleInputs([...onOrg, ...fromOrg, ...childDeletes]);
+  if (deletes.length > 0) {
+    return options.writeTuples({ tenantId, deletes });
+  }
+  return undefined;
+};
+
 export const syncBetterAuthEvent = async (
   event: BetterAuthOrgEvent,
   options: WardedBetterAuthOptions,
-): Promise<{ readonly consistencyToken: number } | undefined> => {
-  const delta = mapBetterAuthEventToDelta(event, options);
-  if (delta.writes.length === 0 && delta.deletes.length === 0) {
-    return undefined;
-  }
-  return runWithSyncErrorReporting(event, options, async () => {
+): Promise<{ readonly consistencyToken: number } | undefined> =>
+  runWithSyncErrorReporting(event, options, async () => {
+    if (event.kind === "organizationDeleted") {
+      return cleanupDeletedOrganization(event.organizationId, options);
+    }
+    const delta = mapBetterAuthEventToDelta(event, options);
+    if (event.kind === "teamDeleted" || event.kind === "scimGroupDeleted") {
+      const cfg = resolveMappingConfig(options);
+      const allDeletes: TupleInput[] = [...delta.deletes];
+      if (options.readTuples) {
+        const ref =
+          event.kind === "teamDeleted"
+            ? `${cfg.teamType}:${event.teamId}`
+            : `${cfg.groupType}:${event.groupId}`;
+        const memberRel =
+          event.kind === "teamDeleted" ? cfg.teamMemberRelation : cfg.groupMemberRelation;
+        allDeletes.push(
+          ...(await readAllMatchingTuples(options.readTuples, {
+            tenantId: delta.tenantId,
+            object: ref,
+          })),
+          ...(await readAllMatchingTuples(options.readTuples, {
+            tenantId: delta.tenantId,
+            user: `${ref}#${memberRel}`,
+          })),
+        );
+      }
+      const deletes = dedupeTupleInputs(allDeletes);
+      if (deletes.length === 0) return undefined;
+      return options.writeTuples({ tenantId: delta.tenantId, deletes });
+    }
+    if (delta.writes.length === 0 && delta.deletes.length === 0) {
+      return undefined;
+    }
     if (options.ensureModel && delta.writes.length > 0) {
       await options.ensureModel(delta.tenantId);
     }
@@ -252,12 +365,15 @@ export const syncBetterAuthEvent = async (
       deletes: delta.deletes,
     });
   });
-};
 
 /**
  * Translate a Better Auth or SCIM lifecycle event into normalized `TupleMutationBatch`
  * and execute it inside an Effect transaction callback (e.g. `@warded/pg`'s `mutateTuplesInTx`),
  * so domain table writes and authorization tuple updates commit or roll back atomically.
+ *
+ * Note: `organizationDeleted` cannot be represented as a static tuple delta because it
+ * requires enumerating/purging tenant or child-entity tuples; use `syncBetterAuthEvent`
+ * or purge the tenant directly inside your transaction.
  */
 export const syncBetterAuthEventInTx = <E, R>(
   event: BetterAuthOrgEvent,
@@ -270,6 +386,15 @@ export const syncBetterAuthEventInTx = <E, R>(
   },
 ): Effect.Effect<{ readonly consistencyToken: number } | undefined, E | WardedValidationError, R> =>
   Effect.gen(function* () {
+    if (event.kind === "organizationDeleted") {
+      return yield* Effect.fail(
+        new WardedValidationError({
+          code: 2000,
+          message:
+            "organizationDeleted requires tenant/child tuple enumeration and cannot be applied via static syncBetterAuthEventInTx; use syncBetterAuthEvent or purge the tenant in-transaction",
+        }),
+      );
+    }
     const delta = mapBetterAuthEventToDelta(event, options);
     if (delta.writes.length === 0 && delta.deletes.length === 0) {
       return undefined;
@@ -329,10 +454,6 @@ const readAllMatchingTuples = async (
  * `syncBetterAuthEventInTx` when sharing a single Postgres transaction.
  */
 export function createOrganizationSyncHooks(options: WardedBetterAuthOptions) {
-  const cfg = resolveMappingConfig(options);
-  const toTenantId = (orgId: string) =>
-    options.resolveTenantId ? options.resolveTenantId(orgId) : orgId;
-
   return {
     afterCreateOrganization: async (data: {
       readonly organization: { readonly id: string };
@@ -354,60 +475,13 @@ export function createOrganizationSyncHooks(options: WardedBetterAuthOptions) {
     },
 
     afterDeleteOrganization: async (data: { readonly organization: { readonly id: string } }) => {
-      const event: BetterAuthOrgEvent = {
-        kind: "organizationDeleted",
-        organizationId: data.organization.id,
-      };
-      await runWithSyncErrorReporting(event, options, async () => {
-        const tenantId = toTenantId(data.organization.id);
-        if (options.onDeleteOrganizationCleanup) {
-          await options.onDeleteOrganizationCleanup(data.organization.id, tenantId);
-          return;
-        }
-        if (!options.readTuples) return;
-        // Default 1:1 organization-to-tenant mapping: purge every tuple in the tenant so
-        // nested team, group, and domain resource grants cannot outlive the organization.
-        if (!options.resolveTenantId) {
-          const allTenantTuples = await readAllMatchingTuples(options.readTuples, { tenantId });
-          if (allTenantTuples.length > 0) {
-            await options.writeTuples({ tenantId, deletes: allTenantTuples });
-          }
-          return;
-        }
-        // Custom resolveTenantId may share a tenant across organizations: delete tuples
-        // referencing this organization plus any child teams attached to it.
-        const orgRef = `${cfg.organizationType}:${data.organization.id}`;
-        const onOrg = await readAllMatchingTuples(options.readTuples, {
-          tenantId,
-          object: orgRef,
-        });
-        const fromOrg = await readAllMatchingTuples(options.readTuples, {
-          tenantId,
-          user: orgRef,
-        });
-        const childTeamDeletes: TupleInput[] = [];
-        const teamPrefix = `${cfg.teamType}:`;
-        const seenTeams = new Set<string>();
-        for (const tuple of fromOrg) {
-          if (tuple.object.startsWith(teamPrefix) && !seenTeams.has(tuple.object)) {
-            seenTeams.add(tuple.object);
-            childTeamDeletes.push(
-              ...(await readAllMatchingTuples(options.readTuples, {
-                tenantId,
-                object: tuple.object,
-              })),
-              ...(await readAllMatchingTuples(options.readTuples, {
-                tenantId,
-                user: `${tuple.object}#${cfg.teamMemberRelation}`,
-              })),
-            );
-          }
-        }
-        const deletes = dedupeTupleInputs([...onOrg, ...fromOrg, ...childTeamDeletes]);
-        if (deletes.length > 0) {
-          await options.writeTuples({ tenantId, deletes });
-        }
-      });
+      await syncBetterAuthEvent(
+        {
+          kind: "organizationDeleted",
+          organizationId: data.organization.id,
+        },
+        options,
+      );
     },
 
     afterAddMember: async (data: {
@@ -506,32 +580,14 @@ export function createOrganizationSyncHooks(options: WardedBetterAuthOptions) {
         readonly organizationId: string;
       };
     }) => {
-      const event: BetterAuthOrgEvent = {
-        kind: "teamDeleted",
-        organizationId: data.team.organizationId,
-        teamId: data.team.id,
-      };
-      await runWithSyncErrorReporting(event, options, async () => {
-        const delta = mapBetterAuthEventToDelta(event, options);
-        const tenantId = delta.tenantId;
-        const allDeletes: TupleInput[] = [...delta.deletes];
-        if (options.readTuples) {
-          const teamRef = `${cfg.teamType}:${data.team.id}`;
-          const teamTuples = await readAllMatchingTuples(options.readTuples, {
-            tenantId,
-            object: teamRef,
-          });
-          const teamMemberGrants = await readAllMatchingTuples(options.readTuples, {
-            tenantId,
-            user: `${teamRef}#${cfg.teamMemberRelation}`,
-          });
-          allDeletes.push(...teamTuples, ...teamMemberGrants);
-        }
-        const deletes = dedupeTupleInputs(allDeletes);
-        if (deletes.length > 0) {
-          await options.writeTuples({ tenantId, deletes });
-        }
-      });
+      await syncBetterAuthEvent(
+        {
+          kind: "teamDeleted",
+          organizationId: data.team.organizationId,
+          teamId: data.team.id,
+        },
+        options,
+      );
     },
 
     afterAddTeamMember: async (data: {
@@ -839,16 +895,16 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
               message: "Warded Better Auth plugin requires 'check' callback for permission checks",
             });
           }
-          const { userId, tenantId } = await resolveEndpointScope(
-            options,
-            session,
-            ctx.body.tenantId,
-          );
-          const contextualTuples = sanitizeClientContextualTuples(
-            ctx.body.contextualTuples as readonly TupleInput[] | undefined,
-          );
-          const context = await resolveEndpointContext(session, tenantId, ctx.body.context);
           try {
+            const { userId, tenantId } = await resolveEndpointScope(
+              options,
+              session,
+              ctx.body.tenantId,
+            );
+            const contextualTuples = sanitizeClientContextualTuples(
+              ctx.body.contextualTuples as readonly TupleInput[] | undefined,
+            );
+            const context = await resolveEndpointContext(session, tenantId, ctx.body.context);
             const res = await options.check({
               tenantId,
               user: `${cfg.userType}:${userId}`,
@@ -878,16 +934,16 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
               message: "Warded Better Auth plugin requires 'listObjects' callback",
             });
           }
-          const { userId, tenantId } = await resolveEndpointScope(
-            options,
-            session,
-            ctx.body.tenantId,
-          );
-          const contextualTuples = sanitizeClientContextualTuples(
-            ctx.body.contextualTuples as readonly TupleInput[] | undefined,
-          );
-          const context = await resolveEndpointContext(session, tenantId, ctx.body.context);
           try {
+            const { userId, tenantId } = await resolveEndpointScope(
+              options,
+              session,
+              ctx.body.tenantId,
+            );
+            const contextualTuples = sanitizeClientContextualTuples(
+              ctx.body.contextualTuples as readonly TupleInput[] | undefined,
+            );
+            const context = await resolveEndpointContext(session, tenantId, ctx.body.context);
             const res = await options.listObjects({
               tenantId,
               user: `${cfg.userType}:${userId}`,
@@ -920,22 +976,7 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
               message: `Batch check size (${ctx.body.checks.length}) exceeds maximum allowed (${MAX_BETTER_AUTH_BATCH_CHECK_SIZE})`,
             });
           }
-          const { userId, tenantId } = await resolveEndpointScope(
-            options,
-            session,
-            ctx.body.tenantId,
-          );
-          const user = `${cfg.userType}:${userId}`;
-          const sharedTuples = sanitizeClientContextualTuples(
-            ctx.body.contextualTuples as readonly TupleInput[] | undefined,
-          );
-          const sharedClientContext = filterClientContext(ctx.body.context);
-          const serverContext = options.resolveContext
-            ? await options.resolveContext(session, { tenantId })
-            : undefined;
-
           const seenCorrelationIds = new Set<string>();
-          const preparedChecks: BatchCheckItem[] = [];
           for (const item of ctx.body.checks) {
             if (item.correlationId.length === 0) {
               throw new APIError("BAD_REQUEST", {
@@ -948,27 +989,48 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
               });
             }
             seenCorrelationIds.add(item.correlationId);
-            const itemTuples = sanitizeClientContextualTuples(
-              item.contextualTuples as readonly TupleInput[] | undefined,
+          }
+
+          let tenantId: string;
+          let preparedChecks: BatchCheckItem[];
+          try {
+            const scope = await resolveEndpointScope(options, session, ctx.body.tenantId);
+            tenantId = scope.tenantId;
+            const user = `${cfg.userType}:${scope.userId}`;
+            const sharedTuples = sanitizeClientContextualTuples(
+              ctx.body.contextualTuples as readonly TupleInput[] | undefined,
             );
-            const itemClientContext = filterClientContext(item.context);
-            const mergedCtx = mergeContextMaps(
-              sharedClientContext,
-              itemClientContext,
-              serverContext,
-            );
-            const mergedTuples =
-              sharedTuples && itemTuples
-                ? [...sharedTuples, ...itemTuples]
-                : (itemTuples ?? sharedTuples);
-            preparedChecks.push({
-              correlationId: item.correlationId,
-              user,
-              relation: item.relation,
-              object: item.object,
-              ...(mergedCtx !== undefined ? { context: mergedCtx } : {}),
-              ...(mergedTuples !== undefined ? { contextualTuples: mergedTuples } : {}),
-            });
+            const sharedClientContext = filterClientContext(ctx.body.context);
+            const serverContext = options.resolveContext
+              ? await options.resolveContext(session, { tenantId })
+              : undefined;
+
+            preparedChecks = [];
+            for (const item of ctx.body.checks) {
+              const itemTuples = sanitizeClientContextualTuples(
+                item.contextualTuples as readonly TupleInput[] | undefined,
+              );
+              const itemClientContext = filterClientContext(item.context);
+              const mergedCtx = mergeContextMaps(
+                sharedClientContext,
+                itemClientContext,
+                serverContext,
+              );
+              const mergedTuples =
+                sharedTuples && itemTuples
+                  ? [...sharedTuples, ...itemTuples]
+                  : (itemTuples ?? sharedTuples);
+              preparedChecks.push({
+                correlationId: item.correlationId,
+                user,
+                relation: item.relation,
+                object: item.object,
+                ...(mergedCtx !== undefined ? { context: mergedCtx } : {}),
+                ...(mergedTuples !== undefined ? { contextualTuples: mergedTuples } : {}),
+              });
+            }
+          } catch (err) {
+            return mapWardedToApiError(err, options);
           }
 
           if (options.batchCheck) {

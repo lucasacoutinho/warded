@@ -584,6 +584,41 @@ describe("@warded/http (OpenFGA-compatible Effect HttpApi + OpenAPI 3.1 + Client
       const protoJson = (await protoBatchRes.json()) as { result: Record<string, { allowed: boolean }> };
       expect(Object.hasOwn(protoJson.result, "__proto__")).toBe(true);
       expect(protoJson.result["__proto__"]?.allowed).toBe(false);
+
+      // Malformed $expression parameter type returns HTTP 400 (never HTTP 500)
+      const exprModelRes = await app.handler(
+        new Request(`http://warded.local/stores/${storeId}/authorization-models`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            dsl: "model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with $expression]\n",
+          }),
+        }),
+      );
+      expect(exprModelRes.status).toBe(200);
+      const badInlineRes = await app.handler(
+        new Request(`http://warded.local/stores/${storeId}/check`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            tuple_key: { user: "user:a", relation: "viewer", object: "doc:1" },
+            contextual_tuples: {
+              tuple_keys: [
+                {
+                  user: "user:a",
+                  relation: "viewer",
+                  object: "doc:1",
+                  condition: {
+                    name: "$expression",
+                    context: { expression: "x == 'ok'", parameters: { x: "list<string" } },
+                  },
+                },
+              ],
+            },
+          }),
+        }),
+      );
+      expect(badInlineRes.status).toBe(400);
     } finally {
       await app.dispose();
     }
