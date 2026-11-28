@@ -51,6 +51,7 @@ import {
   type PaginationOptions,
   type ReadChangesOptions,
   type TupleFilter,
+  type WardedBackendFastPathShape,
 } from "./store.ts";
 import {
   formatObjectRef,
@@ -653,10 +654,53 @@ export const makeWardedService = Effect.gen(function* () {
       };
     });
 
+  const finalizeRemoteCheck = (
+    prepared: PreparedCheckRequest,
+    modelRecord: ModelRecord,
+    indexed: { readonly allowed: boolean; readonly outcome: CheckOutcome },
+    baseVersion: number,
+    readOutsideInitialSnapshot: boolean,
+  ): Effect.Effect<CheckResponse, WardedValidationError | ResolutionTooComplexError | StoreError> =>
+    Effect.gen(function* () {
+      let finalRes: { readonly allowed: boolean; readonly outcome: CheckOutcome } = indexed;
+      let finalVersion = baseVersion;
+
+      if (readOutsideInitialSnapshot) {
+        const versionAfter = yield* tupleStore.getVersion(prepared.tenantId);
+        if (versionAfter !== baseVersion) {
+          const snapshot = yield* tupleStore.readTuples(prepared.tenantId);
+          finalRes = yield* wrapEvalErrors(() =>
+            checkStrict(
+              modelRecord.model,
+              snapshot.tuples,
+              prepared.user,
+              prepared.object,
+              prepared.relation,
+              prepared.contextual,
+              prepared.maxDepth,
+              prepared.context,
+            ),
+          );
+          finalVersion = snapshot.version;
+        }
+      }
+
+      const consistencyErr = verifyMinConsistency(finalVersion, prepared.minConsistencyToken);
+      if (consistencyErr) return yield* Effect.fail(consistencyErr);
+
+      storeCachedVerdict(prepared, modelRecord.id, finalVersion, finalRes);
+      return {
+        allowed: finalRes.allowed,
+        outcome: finalRes.outcome,
+        consistencyToken: finalVersion,
+        cached: false,
+      };
+    });
+
   const checkWithFastPath = (
     prepared: PreparedCheckRequest,
-    readCheckBootstrap: NonNullable<typeof fastPath>["readCheckBootstrap"] & Function,
-    readVersionAndLatestModelId: NonNullable<typeof fastPath>["readVersionAndLatestModelId"],
+    readCheckBootstrap: NonNullable<WardedBackendFastPathShape["readCheckBootstrap"]>,
+    readVersionAndLatestModelId: WardedBackendFastPathShape["readVersionAndLatestModelId"],
   ): Effect.Effect<CheckResponse, WardedValidationError | ResolutionTooComplexError | StoreError> =>
     Effect.gen(function* () {
       if (prepared.canCache && cache.hasTenant(prepared.tenantId) && readVersionAndLatestModelId) {
@@ -701,40 +745,14 @@ export const makeWardedService = Effect.gen(function* () {
         [{ object: prepared.object, relation: prepared.relation, tuples: boot.tuples }],
       );
 
-      let finalRes: { readonly allowed: boolean; readonly outcome: CheckOutcome } = indexed;
-      let finalVersion = boot.version;
-
-      // Root bucket + version came from one SQL MVCC statement; re-verify only when extra hops ran.
-      if (indexed.fetchedBuckets > 1) {
-        const versionAfter = yield* tupleStore.getVersion(prepared.tenantId);
-        if (versionAfter !== boot.version) {
-          const snapshot = yield* tupleStore.readTuples(prepared.tenantId);
-          finalRes = yield* wrapEvalErrors(() =>
-            checkStrict(
-              modelRecord.model,
-              snapshot.tuples,
-              prepared.user,
-              prepared.object,
-              prepared.relation,
-              prepared.contextual,
-              prepared.maxDepth,
-              prepared.context,
-            ),
-          );
-          finalVersion = snapshot.version;
-        }
-      }
-
-      const consistencyErr = verifyMinConsistency(finalVersion, prepared.minConsistencyToken);
-      if (consistencyErr) return yield* Effect.fail(consistencyErr);
-
-      storeCachedVerdict(prepared, modelRecord.id, finalVersion, finalRes);
-      return {
-        allowed: finalRes.allowed,
-        outcome: finalRes.outcome,
-        consistencyToken: finalVersion,
-        cached: false,
-      };
+      // Root bucket + version came from one SQL MVCC statement; extra hops (> 1 bucket) read outside it.
+      return yield* finalizeRemoteCheck(
+        prepared,
+        modelRecord,
+        indexed,
+        boot.version,
+        indexed.fetchedBuckets > 1,
+      );
     });
 
   const checkGenericRemote = (
@@ -758,40 +776,14 @@ export const makeWardedService = Effect.gen(function* () {
         prepared.context,
       );
 
-      let finalRes: { readonly allowed: boolean; readonly outcome: CheckOutcome } = indexed;
-      let finalVersion = versionBefore;
-
-      // Non-atomic version + bucket read: always confirm version stayed stable across bucket reads.
-      if (indexed.fetchedBuckets > 0) {
-        const versionAfter = yield* tupleStore.getVersion(prepared.tenantId);
-        if (versionAfter !== versionBefore) {
-          const snapshot = yield* tupleStore.readTuples(prepared.tenantId);
-          finalRes = yield* wrapEvalErrors(() =>
-            checkStrict(
-              modelRecord.model,
-              snapshot.tuples,
-              prepared.user,
-              prepared.object,
-              prepared.relation,
-              prepared.contextual,
-              prepared.maxDepth,
-              prepared.context,
-            ),
-          );
-          finalVersion = snapshot.version;
-        }
-      }
-
-      const consistencyErr = verifyMinConsistency(finalVersion, prepared.minConsistencyToken);
-      if (consistencyErr) return yield* Effect.fail(consistencyErr);
-
-      storeCachedVerdict(prepared, modelRecord.id, finalVersion, finalRes);
-      return {
-        allowed: finalRes.allowed,
-        outcome: finalRes.outcome,
-        consistencyToken: finalVersion,
-        cached: false,
-      };
+      // Generic remote stores fetch version and tuple buckets in separate calls.
+      return yield* finalizeRemoteCheck(
+        prepared,
+        modelRecord,
+        indexed,
+        versionBefore,
+        indexed.fetchedBuckets > 0,
+      );
     });
 
   const writeAuthorizationModel: WardedServiceShape["writeAuthorizationModel"] = (
@@ -973,6 +965,27 @@ export const makeWardedService = Effect.gen(function* () {
             }),
           );
         }
+        const seenCorrelationIds = new Set<string>();
+        for (const item of req.checks) {
+          if (!item.correlationId) {
+            return yield* Effect.fail(
+              new WardedValidationError({
+                code: 2000,
+                message: "BatchCheck correlationId must be a non-empty string",
+              }),
+            );
+          }
+          if (seenCorrelationIds.has(item.correlationId)) {
+            return yield* Effect.fail(
+              new WardedValidationError({
+                code: 2000,
+                message: `Duplicate BatchCheck correlationId '${item.correlationId}'`,
+              }),
+            );
+          }
+          seenCorrelationIds.add(item.correlationId);
+        }
+
         const modelRecord = yield* requireModelRecord(req.tenantId, req.modelId);
         const snap = tupleStore.getSnapshotIndex
           ? yield* tupleStore.getSnapshotIndex(req.tenantId)
@@ -984,7 +997,7 @@ export const makeWardedService = Effect.gen(function* () {
         if (consistencyErr) return yield* Effect.fail(consistencyErr);
 
         const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
-        const results: Record<string, BatchCheckSingleResult> = {};
+        const results = Object.create(null) as Record<string, BatchCheckSingleResult>;
 
         for (const item of req.checks) {
           const user = normalizeUserRef(item.user);
@@ -1152,12 +1165,10 @@ export const makeWardedService = Effect.gen(function* () {
           yield* wrapEvalErrors(() =>
             validateListObjectsInputs(modelRecord.model, user, req.type, req.relation, contextual),
           );
-          const snap = tupleStore.getSnapshotIndex
-            ? yield* tupleStore.getSnapshotIndex(req.tenantId)
-            : yield* Effect.map(tupleStore.readTuples(req.tenantId), (s) => ({
-                index: getOrBuildTupleIndex(s.tuples),
-                version: s.version,
-              }));
+          // Materialize an immutable tenant snapshot once so candidate discovery and every
+          // yielded verdict evaluate against the same tuple version across async pulls.
+          const snapshot = yield* tupleStore.readTuples(req.tenantId);
+          const snapIndex = getOrBuildTupleIndex(snapshot.tuples);
           const ctxIndex = contextual.length > 0 ? getOrBuildTupleIndex(contextual) : undefined;
           const { evalCond, getLastError } = createConditionEvaluator(
             modelRecord.model,
@@ -1165,7 +1176,7 @@ export const makeWardedService = Effect.gen(function* () {
           );
           const candidates = collectReverseReachableObjects(
             modelRecord.model,
-            snap.index,
+            snapIndex,
             ctxIndex,
             user,
             req.type,
@@ -1177,7 +1188,7 @@ export const makeWardedService = Effect.gen(function* () {
               wrapEvalErrors(() => {
                 const outcome = evalCheckWithIndex(
                   modelRecord.model,
-                  snap.index,
+                  snapIndex,
                   ctxIndex,
                   evalCond,
                   maxDepth,

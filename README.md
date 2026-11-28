@@ -337,7 +337,7 @@ await Effect.runPromise(program.pipe(Effect.provide(WardedMemoryLive)));
 
 `@warded/pg` builds on Drizzle `1.0.0-rc.6` Effect Postgres and ships generated SQL migrations in [`packages/pg/drizzle`](packages/pg/drizzle).
 
-For plain async applications, provision migrations and RLS policies once as the schema owner, then run application traffic with a non-owner `NOSUPERUSER NOBYPASSRLS` role and `enforceRls: true`:
+For plain async applications, provision migrations and RLS policies once as the schema owner, grant `SELECT, INSERT, UPDATE, DELETE` on the Warded tables (and `USAGE, SELECT` on schema sequences) to a non-owner `NOSUPERUSER NOBYPASSRLS` role, and then run application traffic with `enforceRls: true`:
 
 ```ts
 import { createPgWarded } from "@warded/pg";
@@ -371,7 +371,7 @@ For Effect applications:
 
 `@warded/http` mounts Warded's OpenFGA-compatible routes as a portable Web Fetch handler (`(request: Request) => Promise<Response>`). It serves `/health` and OpenAPI 3.1.0 at `/openapi.json` without auth, and protects `/stores/*` with pre-shared keys, OIDC JWKS bearer tokens via `effect/jose`, or a custom callback.
 
-Built-in `preSharedKeys` and `oidc` credentials authorize access to all `/stores/*` routes. To enforce per-store tenancy or scopes, check claims inside `verifyToken` or an upstream API gateway. OIDC verification requires both `issuer` (HTTPS by default) and `audience`.
+Built-in `preSharedKeys` and `oidc` credentials authorize access to all `/stores/*` routes. Custom `verifyToken(token, request)` runs only as a fallback when neither `preSharedKeys` nor `oidc` matches, so configure `verifyToken` as the sole verifier (or enforce scope in an upstream API gateway) when you need per-store tenancy or scopes. OIDC verification requires both `issuer` (HTTPS by default) and `audience`.
 
 ```ts
 import { WardedMemoryLive } from "warded";
@@ -438,7 +438,7 @@ pnpm lean:verify
 Three boundaries sit outside the Lean proof and are verified by tests in `pnpm test`:
 
 1. Lean-to-TypeScript refinement: [`packages/warded/test/differential.test.ts`](packages/warded/test/differential.test.ts) tests the TypeScript evaluator (`packages/warded/src/eval.ts`) against the compiled Lean binary (`warded-oracle`) on randomized cyclic, exclusion, wildcard, TTU, indexed, and conditional graphs, plus every valid assertion in OpenFGA's official `consolidated_1_1_tests.yaml` (153 suites) and `abac_tests.yaml` (34 suites).
-2. CEL parsing and execution: Lean parameterizes conditions over an abstract `CondEval` oracle; concrete CEL evaluation (`packages/warded/src/cel.ts`, enforcing AST depth, step budgets, null-prototype maps, private value brands, strict RFC 3339 timestamps, and a static linear-time safe-regex guard on `matches()`) is tested by the 34 ABAC suites and unit tests.
+2. CEL parsing and execution: Lean parameterizes conditions over an abstract `CondEval` oracle; concrete CEL evaluation (`packages/warded/src/cel.ts`, enforcing AST depth, step budgets, null-prototype maps, private value brands, strict RFC 3339 timestamps, and a pure-TypeScript linear-time Thompson NFA matcher on `matches()`) is tested by the 34 ABAC suites and unit tests.
 3. Adapters and transport: Postgres migrations, atomic store delete, transactional rollbacks, and `FORCE ROW LEVEL SECURITY` (`@warded/pg`), HTTP/OIDC auth (`@warded/http`), Better Auth session scoping (`@warded/better-auth`), and CLI commands (`@warded/cli`) are verified by runtime integration tests.
 
 Read [`docs/LDD-SPEC.md`](docs/LDD-SPEC.md) for the complete theorem ledger and trust boundaries.

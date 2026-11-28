@@ -1074,9 +1074,12 @@ export function validateModel(model: AuthModel): readonly string[] {
       for (const [paramName, paramType] of Object.entries(cond.parameters)) {
         checkParamType(condKey, paramName, paramType);
       }
-      const celErr = validateCelExpression(cond.expression);
-      if (celErr !== undefined) {
-        issues.push(`Condition '${condKey}' has invalid CEL expression: ${celErr}`);
+      try {
+        validateCelExpression(cond.expression, cond.parameters);
+      } catch (err) {
+        issues.push(
+          `Condition '${condKey}' has invalid CEL expression: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
   }

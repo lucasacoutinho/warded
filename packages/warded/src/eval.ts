@@ -355,7 +355,7 @@ export const isValidTtuTarget = (
 /*  Bucketed TupleIndex (O(1) direct, wildcard, userset, TTU & reverse index) */
 /* -------------------------------------------------------------------------- */
 
-export interface ObjectRelationBucket {
+interface ObjectRelationBucket {
   readonly all: Tuple[];
   readonly byExactUser: Map<string, Tuple[]>;
   readonly wildcardsByType: Map<string, Tuple[]>;
@@ -384,34 +384,85 @@ const removeUnordered = (arr: Tuple[], target: Tuple): void => {
   arr.pop();
 };
 
+const INTERNAL_TUPLE_INDEX = Symbol("warded.internalTupleIndex");
+
 /**
  * Read-only view over a tenant's tuple index.
- * Store snapshots expose this interface (never the mutable `TupleIndex`) so
- * callers cannot mutate store internals out-of-band.
+ * Store snapshots expose only immutable lookup operations (never internal mutable
+ * buckets, arrays, Maps, or mutators) so callers cannot modify store internals.
  */
 export interface ReadonlyTupleIndex {
   readonly size: number;
-  getBucket(o: ObjectRef, r: string): ObjectRelationBucket | undefined;
   getTuples(o: ObjectRef, r: string): readonly Tuple[];
   getByUserKey(uKey: string): readonly Tuple[];
   hasObject(ref: ObjectRef): boolean;
-  getObjectsOfType(typeName: string): ObjectRef[];
+  getObjectsOfType(typeName: string): readonly ObjectRef[];
 }
 
+const resolveInternalIndex = (index: ReadonlyTupleIndex): TupleIndex | undefined => {
+  if (index instanceof TupleIndex) return index;
+  return (index as unknown as Record<symbol, TupleIndex | undefined>)[INTERNAL_TUPLE_INDEX];
+};
+
+const lookupInternalBucket = (
+  index: ReadonlyTupleIndex,
+  o: ObjectRef,
+  r: string,
+): ObjectRelationBucket | undefined => {
+  const internal = resolveInternalIndex(index);
+  if (internal) return internal.getBucket(o, r);
+  const tuples = index.getTuples(o, r);
+  if (tuples.length === 0) return undefined;
+  const bucket = createBucket();
+  for (let i = 0; i < tuples.length; i++) {
+    const t = tuples[i]!;
+    bucket.all.push(t);
+    const uKey = formatUserRef(t.user);
+    let exact = bucket.byExactUser.get(uKey);
+    if (!exact) {
+      exact = [];
+      bucket.byExactUser.set(uKey, exact);
+    }
+    exact.push(t);
+    if (t.user.kind === "wildcard") {
+      let wc = bucket.wildcardsByType.get(t.user.typeName);
+      if (!wc) {
+        wc = [];
+        bucket.wildcardsByType.set(t.user.typeName, wc);
+      }
+      wc.push(t);
+    } else if (t.user.kind === "userset") {
+      bucket.usersets.push(t);
+    } else {
+      bucket.directObjects.push(t);
+    }
+  }
+  return bucket;
+};
+
 /**
- * Create a runtime-enforced read-only facade over a mutable `TupleIndex` so
- * store consumers cannot invoke `add`, `remove`, or `clear`.
+ * Create a runtime-enforced read-only facade over a mutable `TupleIndex`.
+ * External callers receive defensive copies and cannot access mutable buckets or mutators;
+ * internal evaluators in `eval.ts` retain zero-copy bucket access via a module-private symbol.
  */
-export const asReadonlyTupleIndex = (index: TupleIndex): ReadonlyTupleIndex => ({
-  get size() {
-    return index.size;
-  },
-  getBucket: (o, r) => index.getBucket(o, r),
-  getTuples: (o, r) => index.getTuples(o, r),
-  getByUserKey: (uKey) => index.getByUserKey(uKey),
-  hasObject: (ref) => index.hasObject(ref),
-  getObjectsOfType: (typeName) => index.getObjectsOfType(typeName),
-});
+export const asReadonlyTupleIndex = (index: TupleIndex): ReadonlyTupleIndex => {
+  const facade: ReadonlyTupleIndex = {
+    get size() {
+      return index.size;
+    },
+    getTuples: (o, r) => [...index.getTuples(o, r)],
+    getByUserKey: (uKey) => [...index.getByUserKey(uKey)],
+    hasObject: (ref) => index.hasObject(ref),
+    getObjectsOfType: (typeName) => index.getObjectsOfType(typeName),
+  };
+  Object.defineProperty(facade, INTERNAL_TUPLE_INDEX, {
+    value: index,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return Object.freeze(facade);
+};
 
 /**
  * Mutable incremental index over a tenant's tuple set providing:
@@ -810,8 +861,8 @@ const evalExprFast = (
 ): CheckOutcome => {
   switch (e.kind) {
     case "this": {
-      const b1 = index.getBucket(o, r);
-      const b2 = ctxIndex?.getBucket(o, r);
+      const b1 = lookupInternalBucket(index, o, r);
+      const b2 = ctxIndex ? lookupInternalBucket(ctxIndex, o, r) : undefined;
       let acc = evalDirectFromBucket(rel, ce, u, uKey, b1);
       if (acc === "allowed") return "allowed";
       if (b2) {
@@ -830,12 +881,26 @@ const evalExprFast = (
     case "ttu": {
       const tsRel = getCompiledRelation(cm, o.typeName, e.tupleset);
       if (!tsRel) return "denied";
-      let acc = evalTtuFromBucket(cm, tsRel, ce, e.computedUserset, step, index.getBucket(o, e.tupleset));
+      let acc = evalTtuFromBucket(
+        cm,
+        tsRel,
+        ce,
+        e.computedUserset,
+        step,
+        lookupInternalBucket(index, o, e.tupleset),
+      );
       if (acc === "allowed") return "allowed";
       if (ctxIndex) {
         acc = outcomeOr(
           acc,
-          evalTtuFromBucket(cm, tsRel, ce, e.computedUserset, step, ctxIndex.getBucket(o, e.tupleset)),
+          evalTtuFromBucket(
+            cm,
+            tsRel,
+            ce,
+            e.computedUserset,
+            step,
+            lookupInternalBucket(ctxIndex, o, e.tupleset),
+          ),
         );
       }
       return acc;
@@ -947,8 +1012,8 @@ export const evalCheckWithIndex = (
 
   // Zero-allocation leaf fast path for direct-only checks (no visited Set / memo Map)
   if (rootRel.def.rewrite.kind === "this") {
-    const b1 = index.getBucket(o, r);
-    const b2 = ctxIndex?.getBucket(o, r);
+    const b1 = lookupInternalBucket(index, o, r);
+    const b2 = ctxIndex ? lookupInternalBucket(ctxIndex, o, r) : undefined;
     let acc = evalDirectFromBucket(rootRel, ce, u, uKey, b1);
     if (acc === "allowed") return "allowed";
     if (b2) {
@@ -1689,9 +1754,9 @@ const expandExpr = (
             }
           }
         };
-        pushTargets(index.getBucket(o, e.tupleset)?.directObjects ?? EMPTY_TUPLES);
+        pushTargets(lookupInternalBucket(index, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES);
         if (ctxIndex) {
-          pushTargets(ctxIndex.getBucket(o, e.tupleset)?.directObjects ?? EMPTY_TUPLES);
+          pushTargets(lookupInternalBucket(ctxIndex, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES);
         }
       }
       return { kind: "ttu", tupleset: e.tupleset, computedUserset: e.computedUserset, targets };
@@ -2294,14 +2359,14 @@ const walkReachableForListUsers = (
           if (!tsRel) return;
           scanTtu(
             tsRel,
-            index.getBucket(o, e.tupleset)?.directObjects ?? EMPTY_TUPLES,
+            lookupInternalBucket(index, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES,
             e.computedUserset,
             propagateErr,
           );
           if (ctxIndex) {
             scanTtu(
               tsRel,
-              ctxIndex.getBucket(o, e.tupleset)?.directObjects ?? EMPTY_TUPLES,
+              lookupInternalBucket(ctxIndex, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES,
               e.computedUserset,
               propagateErr,
             );

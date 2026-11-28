@@ -33,7 +33,7 @@ describe("@warded/cli", () => {
       expect(err1).toEqual([]);
       expect(out1[0]).toContain("valid authorization model");
 
-      // 2. Transform modular DSL -> OpenFGA JSON -> DSL
+      // 2. Transform modular DSL -> OpenFGA JSON -> DSL (and verify omitting --to defaults to JSON)
       const outJson: string[] = [];
       const codeJson = await runCli(["model", "transform", modCore, modDocs, "--to", "json"], {
         stdout: (s) => outJson.push(s),
@@ -41,6 +41,14 @@ describe("@warded/cli", () => {
       });
       expect(codeJson).toBe(0);
       writeFileSync(jsonOut, outJson.join("\n"));
+
+      const outDefaultJson: string[] = [];
+      const codeDefaultJson = await runCli(["model", "transform", modCore], {
+        stdout: (s) => outDefaultJson.push(s),
+        stderr: () => {},
+      });
+      expect(codeDefaultJson).toBe(0);
+      expect(JSON.parse(outDefaultJson.join("\n"))).toHaveProperty("schema_version");
 
       const outDsl: string[] = [];
       const codeDsl = await runCli(["model", "transform", jsonOut, "--to", "dsl"], {
@@ -190,7 +198,17 @@ tests:
       const verdict = (await checkRes.json()) as { allowed: boolean };
       expect(verdict.allowed).toBe(true);
 
-      // Oversized body returns 413 Payload Too Large
+      // Streamed NDJSON endpoint pipes incrementally through Node HTTP server
+      const streamRes = await fetch(`${server.url}/stores/${store.id}/streamed-list-objects`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ user: "user:alice", relation: "viewer", type: "doc" }),
+      });
+      expect(streamRes.status).toBe(200);
+      const ndjson = (await streamRes.text()).trim();
+      expect(JSON.parse(ndjson)).toEqual({ result: { object: "doc:1" } });
+
+      // Oversized body (both Content-Length and chunked transfer) returns 413 Payload Too Large
       const smallServer = await startWardedNodeServer({
         port: 0,
         maxBodyBytes: 32,
@@ -203,6 +221,21 @@ tests:
           body: JSON.stringify({ name: "x".repeat(200) }),
         });
         expect(bigRes.status).toBe(413);
+
+        const chunkedBody = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(`{"name":"${"a".repeat(20)}`));
+            controller.enqueue(new TextEncoder().encode(`${"b".repeat(100)}"}`));
+            controller.close();
+          },
+        });
+        const chunkedRes = await fetch(`${smallServer.url}/stores`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: chunkedBody,
+          duplex: "half",
+        });
+        expect(chunkedRes.status).toBe(413);
       } finally {
         await smallServer.close();
       }

@@ -530,6 +530,60 @@ describe("@warded/http (OpenFGA-compatible Effect HttpApi + OpenAPI 3.1 + Client
         }),
       );
       expect(capRes.status).toBe(400);
+
+      // Invalid CEL syntax in authorization model returns 400 (not 500)
+      const badCelRes = await app.handler(
+        new Request(`http://warded.local/stores/${storeId}/authorization-models`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            dsl: `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with bad]\ncondition bad(x: string) {\n  x == "broken\n}\n`,
+          }),
+        }),
+      );
+      expect(badCelRes.status).toBe(400);
+
+      // Valid model + duplicate correlation_id rejected with 400; __proto__ handled cleanly
+      const goodModelRes = await app.handler(
+        new Request(`http://warded.local/stores/${storeId}/authorization-models`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            dsl: "model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user]\n",
+          }),
+        }),
+      );
+      expect(goodModelRes.status).toBe(200);
+
+      const dupBatchRes = await app.handler(
+        new Request(`http://warded.local/stores/${storeId}/batch-check`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            checks: [
+              { correlation_id: "same", tuple_key: { user: "user:a", relation: "viewer", object: "doc:1" } },
+              { correlation_id: "same", tuple_key: { user: "user:b", relation: "viewer", object: "doc:1" } },
+            ],
+          }),
+        }),
+      );
+      expect(dupBatchRes.status).toBe(400);
+
+      const protoBatchRes = await app.handler(
+        new Request(`http://warded.local/stores/${storeId}/batch-check`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            checks: [
+              { correlation_id: "__proto__", tuple_key: { user: "user:a", relation: "viewer", object: "doc:1" } },
+            ],
+          }),
+        }),
+      );
+      expect(protoBatchRes.status).toBe(200);
+      const protoJson = (await protoBatchRes.json()) as { result: Record<string, { allowed: boolean }> };
+      expect(Object.hasOwn(protoJson.result, "__proto__")).toBe(true);
+      expect(protoJson.result["__proto__"]?.allowed).toBe(false);
     } finally {
       await app.dispose();
     }

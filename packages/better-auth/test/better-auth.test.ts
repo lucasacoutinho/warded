@@ -598,4 +598,225 @@ describe("@warded/better-auth", () => {
       }
     },
   );
+
+  test("hardens org/team deletion cleanup, sync error reporting, and batch endpoint security", async () => {
+    const { user, organization: orgEntity, team } = betterAuthEntities;
+    const document = entity("document", {
+      organization: r.direct(orgEntity),
+      viewer: r.direct(user, team.member).or(orgEntity.member.from("organization")),
+    });
+    const appModel = extendModel(BETTER_AUTH_DEFAULT_MODEL, { document });
+
+    // 1. Default 1:1 tenant mode: afterDeleteOrganization purges org, team, and document tuples
+    const service = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* Warded;
+      }).pipe(Effect.provide(WardedMemoryLive)),
+    );
+    const adapter = createEffectWardedAdapter(service, { defaultModel: appModel });
+    const hooks = createOrganizationSyncHooks(adapter);
+
+    await hooks.afterCreateOrganization({
+      organization: { id: "org_del" },
+      member: { organizationId: "org_del", userId: "alice", role: "owner" },
+    });
+    await hooks.afterCreateTeam({ team: { id: "team_1", organizationId: "org_del" } });
+    await hooks.afterAddTeamMember({
+      team: { id: "team_1", organizationId: "org_del" },
+      teamMember: { userId: "bob" },
+    });
+    await adapter.writeTuples({
+      tenantId: "org_del",
+      writes: [{ user: "team:team_1#member", relation: "viewer", object: "document:secret" }],
+    });
+    expect(
+      (
+        await adapter.check!({
+          tenantId: "org_del",
+          user: "user:bob",
+          relation: "viewer",
+          object: "document:secret",
+        })
+      ).allowed,
+    ).toBe(true);
+
+    await hooks.afterDeleteOrganization({ organization: { id: "org_del" } });
+    const remainingAfterOrgDelete = await adapter.readTuples!({ tenantId: "org_del" });
+    expect(remainingAfterOrgDelete.tuples).toEqual([]);
+
+    // 2. Shared tenant mode: afterDeleteOrganization removes only the deleted org & its teams
+    const sharedAdapter = createEffectWardedAdapter(service, {
+      defaultModel: appModel,
+      resolveTenantId: () => "shared_tenant",
+    });
+    const sharedHooks = createOrganizationSyncHooks(sharedAdapter);
+    await sharedHooks.afterCreateOrganization({
+      organization: { id: "org_a" },
+      member: { organizationId: "org_a", userId: "alice", role: "owner" },
+    });
+    await sharedHooks.afterCreateTeam({ team: { id: "team_a", organizationId: "org_a" } });
+    await sharedHooks.afterAddTeamMember({
+      team: { id: "team_a", organizationId: "org_a" },
+      teamMember: { userId: "bob" },
+    });
+    await sharedHooks.afterCreateOrganization({
+      organization: { id: "org_b" },
+      member: { organizationId: "org_b", userId: "carol", role: "owner" },
+    });
+    await sharedHooks.afterDeleteOrganization({ organization: { id: "org_a" } });
+
+    expect(
+      (
+        await sharedAdapter.check!({
+          tenantId: "shared_tenant",
+          user: "user:bob",
+          relation: "member",
+          object: "team:team_a",
+        })
+      ).allowed,
+    ).toBe(false);
+    expect(
+      (
+        await sharedAdapter.check!({
+          tenantId: "shared_tenant",
+          user: "user:carol",
+          relation: "owner",
+          object: "organization:org_b",
+        })
+      ).allowed,
+    ).toBe(true);
+
+    // 3. onSyncError catches ensureModel & delete failures without masking the original error
+    const syncErrors: string[] = [];
+    const failingHooks = createOrganizationSyncHooks({
+      writeTuples: async () => {
+        throw new Error("write boom");
+      },
+      ensureModel: async () => {
+        throw new Error("ensureModel boom");
+      },
+      readTuples: async () => {
+        throw new Error("readTuples boom");
+      },
+      onSyncError: async (event) => {
+        syncErrors.push(event.kind);
+        throw new Error("secondary hook error must be swallowed");
+      },
+    });
+    await expect(
+      failingHooks.afterCreateOrganization({
+        organization: { id: "org_err" },
+        member: { organizationId: "org_err", userId: "u1", role: "owner" },
+      }),
+    ).rejects.toThrow("ensureModel boom");
+    await expect(
+      failingHooks.afterDeleteOrganization({ organization: { id: "org_err" } }),
+    ).rejects.toThrow("readTuples boom");
+    await expect(
+      failingHooks.afterDeleteTeam({ team: { id: "t1", organizationId: "org_err" } }),
+    ).rejects.toThrow("readTuples boom");
+    expect(syncErrors).toEqual(["organizationCreated", "organizationDeleted", "teamDeleted"]);
+
+    // 4. wardedBatchCheck calls resolveContext once, rejects duplicate correlationId, and reports 500s
+    let resolveContextCalls = 0;
+    const reportedErrors: unknown[] = [];
+    const dbData: Record<string, unknown[]> = {
+      user: [],
+      session: [],
+      account: [],
+      verification: [],
+      organization: [],
+      member: [],
+      invitation: [],
+      team: [],
+      teamMember: [],
+    };
+    const batchAuth = betterAuth({
+      baseURL: "http://localhost:3000",
+      secret: "warded-batch-test-secret-0123456789",
+      database: memoryAdapter(dbData),
+      emailAndPassword: { enabled: true },
+      plugins: [
+        organization(),
+        wardedBetterAuthPlugin({
+          writeTuples: async () => ({ consistencyToken: 1 }),
+          check: async (req) => {
+            if (req.object === "document:boom") {
+              throw new Error("internal database outage");
+            }
+            return { allowed: req.context?.tier === "pro", outcome: "allowed", consistencyToken: 1, cached: false };
+          },
+          resolveContext: async () => {
+            resolveContextCalls++;
+            return { tier: "pro" };
+          },
+          onError: (err) => {
+            reportedErrors.push(err);
+          },
+        }),
+      ],
+    });
+
+    const signUp = await batchAuth.api.signUpEmail({
+      body: { email: "batch@test.dev", password: "password123!", name: "Batch" },
+      returnHeaders: true,
+    });
+    const headers = new Headers({
+      cookie: signUp.headers.get("set-cookie")?.split(";")[0] ?? "",
+    });
+    const createdOrg = await batchAuth.api.createOrganization({
+      body: { name: "BatchOrg", slug: "batch-org" },
+      headers,
+    });
+    await batchAuth.api.setActiveOrganization({
+      body: { organizationId: createdOrg!.id },
+      headers,
+    });
+
+    // Duplicate correlationId rejected with 400
+    await expect(
+      batchAuth.api.wardedBatchCheck({
+        headers,
+        body: {
+          checks: [
+            { correlationId: "dup", relation: "viewer", object: "document:1" },
+            { correlationId: "dup", relation: "viewer", object: "document:2" },
+          ],
+        },
+      }),
+    ).rejects.toBeInstanceOf(APIError);
+
+    // resolveContext invoked once for multi-item batch; __proto__ handled cleanly; error reported
+    resolveContextCalls = 0;
+    const batchRes = await batchAuth.api.wardedBatchCheck({
+      headers,
+      body: {
+        checks: [
+          { correlationId: "__proto__", relation: "viewer", object: "document:1" },
+          { correlationId: "c2", relation: "viewer", object: "document:2" },
+          { correlationId: "c3", relation: "viewer", object: "document:boom" },
+        ],
+      },
+    });
+    expect(resolveContextCalls).toBe(1);
+    expect(batchRes.results["__proto__"]).toBe(true);
+    expect(batchRes.results.c2).toBe(true);
+    expect(batchRes.results.c3).toBe(false);
+    expect(reportedErrors.length).toBe(1);
+
+    // Single check 500 preserves cause on APIError without leaking internal text in body
+    try {
+      await batchAuth.api.wardedCheck({
+        headers,
+        body: { relation: "viewer", object: "document:boom" },
+      });
+      expect.unreachable("expected APIError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(APIError);
+      const apiErr = err as APIError;
+      expect(apiErr.body?.message).toBe("Authorization check failed");
+      expect((apiErr.cause as Error)?.message).toBe("internal database outage");
+      expect(reportedErrors.length).toBe(2);
+    }
+  });
 });

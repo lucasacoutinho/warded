@@ -302,7 +302,8 @@ async function readNodeRequestBody(
   }
   const chunks: Buffer[] = [];
   let totalBytes = 0;
-  for await (const chunk of req) {
+  // Keep destroyOnReturn: false so throwing on chunked overflow leaves the socket open to send 413.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     const buf = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
     totalBytes += buf.byteLength;
     if (totalBytes > maxBodyBytes) {
@@ -311,6 +312,68 @@ async function readNodeRequestBody(
     chunks.push(buf);
   }
   return chunks.length > 0 ? new Uint8Array(Buffer.concat(chunks)) : undefined;
+}
+
+async function pipeWebResponseToNode(
+  webRes: Response,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  res.statusCode = webRes.status;
+  webRes.headers.forEach((value, key) => {
+    res.setHeader(key, value);
+  });
+  if (!webRes.body) {
+    res.end();
+    return;
+  }
+  const reader = webRes.body.getReader();
+  const onDisconnect = () => {
+    void reader.cancel().catch(() => {});
+  };
+  req.once("aborted", onDisconnect);
+  res.once("close", onDisconnect);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (res.destroyed || res.writableEnded) {
+        await reader.cancel().catch(() => {});
+        return;
+      }
+      if (!res.write(value)) {
+        await new Promise<void>((resolveDrain, rejectDrain) => {
+          const cleanup = () => {
+            res.off("drain", onDrain);
+            res.off("error", onErr);
+            res.off("close", onClose);
+          };
+          const onDrain = () => {
+            cleanup();
+            resolveDrain();
+          };
+          const onErr = (err: Error) => {
+            cleanup();
+            rejectDrain(err);
+          };
+          const onClose = () => {
+            cleanup();
+            resolveDrain();
+          };
+          res.once("drain", onDrain);
+          res.once("error", onErr);
+          res.once("close", onClose);
+        });
+      }
+    }
+    if (!res.destroyed && !res.writableEnded) {
+      res.end();
+    }
+  } finally {
+    req.off("aborted", onDisconnect);
+    res.off("close", onDisconnect);
+    reader.releaseLock();
+  }
 }
 
 export interface RunningWardedServer {
@@ -345,10 +408,20 @@ export async function startWardedNodeServer<E = never>(options?: {
       );
     });
 
+  const baseOrigin = `http://${host}:${requestedPort}`;
+
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
-      const origin = `http://${req.headers.host ?? `${host}:${requestedPort}`}`;
-      const url = new URL(req.url ?? "/", origin);
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", baseOrigin);
+      } catch {
+        res.statusCode = 400;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ code: 2000, message: "Malformed request URL" }));
+        return;
+      }
+
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         if (Array.isArray(v)) {
@@ -363,30 +436,41 @@ export async function startWardedNodeServer<E = never>(options?: {
         init.body = Buffer.from(body);
       }
       const webRes = await webApp.handler(new Request(url, init));
-      res.statusCode = webRes.status;
-      webRes.headers.forEach((value, key) => {
-        res.setHeader(key, value);
-      });
-      const buf = Buffer.from(await webRes.arrayBuffer());
-      res.end(buf);
+      await pipeWebResponseToNode(webRes, req, res);
     } catch (err) {
       if (err instanceof PayloadTooLargeError) {
-        res.statusCode = 413;
-        res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify({ code: 4013, message: err.message }));
+        if (!res.headersSent) {
+          res.statusCode = 413;
+          res.setHeader("content-type", "application/json");
+          res.setHeader("connection", "close");
+          res.end(JSON.stringify({ code: 4013, message: err.message }), () => {
+            req.destroy();
+          });
+        } else {
+          res.destroy();
+        }
         return;
       }
       logError(err);
-      res.statusCode = 500;
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ code: 5000, message: "Internal server error" }));
+      if (!res.headersSent) {
+        res.statusCode = 500;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ code: 5000, message: "Internal server error" }));
+      } else {
+        res.destroy();
+      }
     }
   });
 
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once("error", rejectListen);
-    server.listen(requestedPort, host, () => resolveListen());
-  });
+  try {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen);
+      server.listen(requestedPort, host, () => resolveListen());
+    });
+  } catch (err) {
+    await webApp.dispose().catch(() => {});
+    throw err;
+  }
 
   const addr = server.address() as AddressInfo;
   const url = `http://${host}:${addr.port}`;
@@ -395,10 +479,13 @@ export async function startWardedNodeServer<E = never>(options?: {
     url,
     port: addr.port,
     close: async () => {
-      await new Promise<void>((resolveClose, rejectClose) => {
-        server.close((err) => (err ? rejectClose(err) : resolveClose()));
-      });
-      await webApp.dispose();
+      try {
+        await new Promise<void>((resolveClose, rejectClose) => {
+          server.close((err) => (err ? rejectClose(err) : resolveClose()));
+        });
+      } finally {
+        await webApp.dispose();
+      }
     },
   };
 }
@@ -514,7 +601,7 @@ export async function runCli(
   if (cmd === "model" && sub === "transform") {
     const toIdx = rest.indexOf("--to");
     const target = toIdx !== -1 ? rest[toIdx + 1] : "json";
-    const files = rest.filter((_, i) => i !== toIdx && i !== toIdx + 1);
+    const files = toIdx !== -1 ? rest.filter((_, i) => i !== toIdx && i !== toIdx + 1) : rest;
     if (target !== "json" && target !== "dsl") {
       io.stderr(`ERROR: --to must be 'json' or 'dsl', got '${String(target)}'`);
       return 1;

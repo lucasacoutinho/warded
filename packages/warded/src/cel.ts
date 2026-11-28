@@ -139,152 +139,455 @@ function parseIpv6(raw: string): bigint | undefined {
 
 const MAX_REGEX_PATTERN_LENGTH = 512;
 const MAX_REGEX_SUBJECT_LENGTH = 4096;
+const MAX_REGEX_STATES = 1024;
 
-/**
- * Static linear-time regex guard rejecting constructs that trigger exponential
- * backtracking in JavaScript's RegExp engine (nested quantifiers, lookarounds,
- * backreferences, and oversized patterns).
- */
-function assertSafeRegexPattern(pattern: string): void {
-  if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
-    throw new CelEvalError(`Regex pattern exceeds maximum length (${MAX_REGEX_PATTERN_LENGTH})`);
+type NfaState =
+  | { readonly kind: "match" }
+  | { readonly kind: "eps"; out: number }
+  | { readonly kind: "split"; out1: number; out2: number }
+  | { readonly kind: "startAnchor"; out: number }
+  | { readonly kind: "endAnchor"; out: number }
+  | { readonly kind: "char"; readonly pred: (code: number) => boolean; out: number };
+
+interface NfaFragment {
+  readonly start: number;
+  readonly end: number;
+}
+
+interface CompiledLinearRegex {
+  readonly states: readonly NfaState[];
+  readonly start: number;
+  readonly matchState: number;
+}
+
+const isDigitCode = (c: number): boolean => c >= 48 && c <= 57;
+const isWordCode = (c: number): boolean =>
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+const isSpaceCode = (c: number): boolean =>
+  c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12;
+
+const escapeCharPred = (ch: string): ((c: number) => boolean) => {
+  switch (ch) {
+    case "d":
+      return isDigitCode;
+    case "D":
+      return (c) => !isDigitCode(c);
+    case "w":
+      return isWordCode;
+    case "W":
+      return (c) => !isWordCode(c);
+    case "s":
+      return isSpaceCode;
+    case "S":
+      return (c) => !isSpaceCode(c);
+    case "n":
+      return (c) => c === 10;
+    case "r":
+      return (c) => c === 13;
+    case "t":
+      return (c) => c === 9;
+    case "f":
+      return (c) => c === 12;
+    case "v":
+      return (c) => c === 11;
+    default: {
+      const target = ch.charCodeAt(0);
+      return (c) => c === target;
+    }
+  }
+};
+
+type RegexAst =
+  | { readonly kind: "empty" }
+  | { readonly kind: "startAnchor" }
+  | { readonly kind: "endAnchor" }
+  | { readonly kind: "char"; readonly pred: (code: number) => boolean }
+  | { readonly kind: "concat"; readonly parts: readonly RegexAst[] }
+  | { readonly kind: "alt"; readonly branches: readonly RegexAst[] }
+  | { readonly kind: "repeat"; readonly atom: RegexAst; readonly min: number; readonly max: number | undefined };
+
+class LinearRegexParser {
+  private pos = 0;
+  private depth = 0;
+
+  constructor(private readonly pattern: string) {}
+
+  parse(): RegexAst {
+    const ast = this.parseAlt();
+    if (this.pos < this.pattern.length) {
+      throw new CelEvalError(`Unexpected '${this.pattern[this.pos]}' in regex pattern`);
+    }
+    return ast;
   }
 
-  interface GroupFrame {
-    hasQuantifier: boolean;
-    hasAlternation: boolean;
+  private parseAlt(): RegexAst {
+    const branches: RegexAst[] = [this.parseConcat()];
+    while (this.pos < this.pattern.length && this.pattern[this.pos] === "|") {
+      this.pos++;
+      branches.push(this.parseConcat());
+    }
+    return branches.length === 1 ? branches[0]! : { kind: "alt", branches };
   }
 
-  const stack: GroupFrame[] = [{ hasQuantifier: false, hasAlternation: false }];
-  let inCharClass = false;
-  let lastAtomWasQuantified = false;
-  let lastGroupFrame: GroupFrame | undefined;
+  private parseConcat(): RegexAst {
+    const parts: RegexAst[] = [];
+    while (this.pos < this.pattern.length) {
+      const ch = this.pattern[this.pos]!;
+      if (ch === ")" || ch === "|") break;
+      parts.push(this.parseQuantified());
+    }
+    if (parts.length === 0) return { kind: "empty" };
+    return parts.length === 1 ? parts[0]! : { kind: "concat", parts };
+  }
 
-  const isQuantifierStart = (ch: string): boolean =>
-    ch === "*" || ch === "+" || ch === "?" || ch === "{";
+  private parseQuantified(): RegexAst {
+    let atom = this.parseAtom();
+    while (this.pos < this.pattern.length) {
+      const ch = this.pattern[this.pos]!;
+      if (ch === "*" || ch === "+" || ch === "?") {
+        this.pos++;
+        if (this.pattern[this.pos] === "?") this.pos++;
+        atom = {
+          kind: "repeat",
+          atom,
+          min: ch === "+" ? 1 : 0,
+          max: ch === "?" ? 1 : undefined,
+        };
+      } else if (ch === "{") {
+        const close = this.pattern.indexOf("}", this.pos + 1);
+        if (close === -1) break;
+        const body = this.pattern.slice(this.pos + 1, close);
+        const m = /^(\d+)(?:,(\d*))?$/.exec(body);
+        if (!m) break;
+        const min = Number(m[1]);
+        const max =
+          m[2] === undefined ? min : m[2] === "" ? undefined : Number(m[2]);
+        if (max !== undefined && max < min) {
+          throw new CelEvalError(`Invalid regex quantifier '{${body}}'`);
+        }
+        if (min > MAX_REGEX_STATES || (max !== undefined && max > MAX_REGEX_STATES)) {
+          throw new CelEvalError(`Regex quantifier '{${body}}' exceeds state budget`);
+        }
+        this.pos = close + 1;
+        if (this.pattern[this.pos] === "?") this.pos++;
+        atom = { kind: "repeat", atom, min, max };
+      } else {
+        break;
+      }
+    }
+    return atom;
+  }
 
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
+  private parseAtom(): RegexAst {
+    const ch = this.pattern[this.pos]!;
+    if (ch === "*" || ch === "+" || ch === "?") {
+      throw new CelEvalError(`Nothing to repeat before '${ch}' in regex pattern`);
+    }
+    if (ch === "^") {
+      this.pos++;
+      return { kind: "startAnchor" };
+    }
+    if (ch === "$") {
+      this.pos++;
+      return { kind: "endAnchor" };
+    }
+    if (ch === ".") {
+      this.pos++;
+      return { kind: "char", pred: (c) => c !== 10 && c !== 13 };
+    }
     if (ch === "\\") {
-      const next = pattern[i + 1];
-      if (next === undefined) {
+      this.pos++;
+      if (this.pos >= this.pattern.length) {
         throw new CelEvalError("Invalid regex pattern: trailing backslash");
       }
-      if (!inCharClass && ((next >= "1" && next <= "9") || next === "k")) {
-        throw new CelEvalError("Regex backreferences are not permitted in CEL matches()");
+      const esc = this.pattern[this.pos++]!;
+      if ((esc >= "1" && esc <= "9") || esc === "k") {
+        throw new CelEvalError("Regex backreferences are not supported in linear-time CEL matches()");
       }
-      lastAtomWasQuantified = false;
-      lastGroupFrame = undefined;
-      i++;
-      continue;
-    }
-
-    if (inCharClass) {
-      if (ch === "]") {
-        inCharClass = false;
-        lastAtomWasQuantified = false;
-        lastGroupFrame = undefined;
+      if (esc === "b" || esc === "B") {
+        throw new CelEvalError("Word boundary assertions are not supported in linear-time CEL matches()");
       }
-      continue;
+      return { kind: "char", pred: escapeCharPred(esc) };
     }
-
     if (ch === "[") {
-      inCharClass = true;
-      lastAtomWasQuantified = false;
-      lastGroupFrame = undefined;
-      continue;
+      return this.parseCharClass();
     }
-
     if (ch === "(") {
-      if (pattern[i + 1] === "?") {
-        const after = pattern[i + 2];
-        if (after === "=" || after === "!" || after === "<") {
-          throw new CelEvalError("Regex lookarounds are not permitted in CEL matches()");
+      this.pos++;
+      this.depth++;
+      if (this.depth > MAX_CEL_AST_DEPTH) {
+        throw new CelEvalError("Regex group nesting exceeds maximum depth");
+      }
+      if (this.pattern[this.pos] === "?") {
+        if (this.pattern[this.pos + 1] === ":") {
+          this.pos += 2;
+        } else {
+          throw new CelEvalError("Unsupported regex group syntax (lookarounds/flags) in CEL matches()");
         }
       }
-      stack.push({ hasQuantifier: false, hasAlternation: false });
-      lastAtomWasQuantified = false;
-      lastGroupFrame = undefined;
-      continue;
+      const inner = this.parseAlt();
+      if (this.pattern[this.pos] !== ")") {
+        throw new CelEvalError("Invalid regex pattern: unterminated '('");
+      }
+      this.pos++;
+      this.depth--;
+      return inner;
     }
+    this.pos++;
+    const code = ch.charCodeAt(0);
+    return { kind: "char", pred: (c) => c === code };
+  }
 
-    if (ch === ")") {
-      if (stack.length <= 1) {
-        throw new CelEvalError("Invalid regex pattern: unmatched ')'");
-      }
-      const closed = stack.pop()!;
-      const parent = stack[stack.length - 1]!;
-      if (closed.hasQuantifier) parent.hasQuantifier = true;
-      lastGroupFrame = closed;
-      lastAtomWasQuantified = false;
-      continue;
+  private parseCharClass(): RegexAst {
+    this.pos++; // consume '['
+    let negated = false;
+    if (this.pattern[this.pos] === "^") {
+      negated = true;
+      this.pos++;
     }
-
-    if (ch === "|") {
-      stack[stack.length - 1]!.hasAlternation = true;
-      lastAtomWasQuantified = false;
-      lastGroupFrame = undefined;
-      continue;
-    }
-
-    if (isQuantifierStart(ch)) {
-      let isBoundedExact = false;
-      if (ch === "{") {
-        const close = pattern.indexOf("}", i + 1);
-        if (close === -1) {
-          lastAtomWasQuantified = false;
-          lastGroupFrame = undefined;
-          continue;
-        }
-        const body = pattern.slice(i + 1, close);
-        if (!/^\d+(?:,\d*)?$/.test(body)) {
-          lastAtomWasQuantified = false;
-          lastGroupFrame = undefined;
-          continue;
-        }
-        isBoundedExact = !body.includes(",");
-        i = close;
+    const preds: ((c: number) => boolean)[] = [];
+    let first = true;
+    while (this.pos < this.pattern.length) {
+      const ch = this.pattern[this.pos]!;
+      if (ch === "]" && !first) {
+        this.pos++;
+        return {
+          kind: "char",
+          pred: (c) => {
+            for (let i = 0; i < preds.length; i++) {
+              if (preds[i]!(c)) return !negated;
+            }
+            return negated;
+          },
+        };
       }
-      if (pattern[i + 1] === "?") {
-        i++;
-      }
-      if (lastAtomWasQuantified) {
-        throw new CelEvalError("Nested or adjacent regex quantifiers are not permitted in CEL matches()");
-      }
+      first = false;
+      const item = this.readClassAtom();
       if (
-        lastGroupFrame !== undefined &&
-        (lastGroupFrame.hasQuantifier || (!isBoundedExact && lastGroupFrame.hasAlternation))
+        item.singleCode !== undefined &&
+        this.pattern[this.pos] === "-" &&
+        this.pos + 1 < this.pattern.length &&
+        this.pattern[this.pos + 1] !== "]"
       ) {
-        throw new CelEvalError("Potentially backtracking nested regex group is not permitted in CEL matches()");
+        this.pos++; // consume '-'
+        const end = this.readClassAtom();
+        if (end.singleCode === undefined || end.singleCode < item.singleCode) {
+          throw new CelEvalError("Invalid character range in regex class");
+        }
+        const lo = item.singleCode;
+        const hi = end.singleCode;
+        preds.push((c) => c >= lo && c <= hi);
+      } else {
+        preds.push(item.pred);
       }
-      stack[stack.length - 1]!.hasQuantifier = true;
-      lastAtomWasQuantified = true;
-      lastGroupFrame = undefined;
-      continue;
     }
+    throw new CelEvalError("Invalid regex pattern: unterminated '['");
+  }
 
-    lastAtomWasQuantified = false;
-    lastGroupFrame = undefined;
+  private readClassAtom(): { readonly pred: (c: number) => boolean; readonly singleCode?: number } {
+    const ch = this.pattern[this.pos++]!;
+    if (ch !== "\\") {
+      const code = ch.charCodeAt(0);
+      return { pred: (c) => c === code, singleCode: code };
+    }
+    if (this.pos >= this.pattern.length) {
+      throw new CelEvalError("Invalid regex pattern: trailing backslash in character class");
+    }
+    const esc = this.pattern[this.pos++]!;
+    if (esc === "d" || esc === "D" || esc === "w" || esc === "W" || esc === "s" || esc === "S") {
+      return { pred: escapeCharPred(esc) };
+    }
+    const mapped =
+      esc === "n" ? 10 : esc === "r" ? 13 : esc === "t" ? 9 : esc === "f" ? 12 : esc === "v" ? 11 : esc.charCodeAt(0);
+    return { pred: (c) => c === mapped, singleCode: mapped };
   }
 }
 
-const regexCache = new Map<string, RegExp>();
-
-function getCachedRegExp(pattern: string): RegExp {
-  let re = regexCache.get(pattern);
-  if (!re) {
-    assertSafeRegexPattern(pattern);
-    try {
-      re = new RegExp(pattern);
-    } catch (err) {
-      throw new CelEvalError(
-        `Invalid regex pattern '${pattern}': ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-    if (regexCache.size > 512) regexCache.clear();
-    regexCache.set(pattern, re);
+/**
+ * Compile a regex pattern into a Thompson NFA with guaranteed linear-time O(states * subject)
+ * matching and strict pattern/state ceilings so catastrophic backtracking is impossible.
+ */
+function compileLinearRegex(pattern: string): CompiledLinearRegex {
+  if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
+    throw new CelEvalError(`Regex pattern exceeds maximum length (${MAX_REGEX_PATTERN_LENGTH})`);
   }
-  return re;
+  const ast = new LinearRegexParser(pattern).parse();
+  const states: NfaState[] = [];
+
+  const addState = (state: NfaState): number => {
+    if (states.length >= MAX_REGEX_STATES) {
+      throw new CelEvalError(`Regex pattern exceeds maximum NFA state limit (${MAX_REGEX_STATES})`);
+    }
+    states.push(state);
+    return states.length - 1;
+  };
+
+  const makeEps = (): number => addState({ kind: "eps", out: -1 });
+
+  const patch = (idx: number, target: number): void => {
+    const s = states[idx]!;
+    if (s.kind === "eps" || s.kind === "startAnchor" || s.kind === "endAnchor" || s.kind === "char") {
+      s.out = target;
+    }
+  };
+
+  const build = (node: RegexAst): NfaFragment => {
+    switch (node.kind) {
+      case "empty": {
+        const s = makeEps();
+        return { start: s, end: s };
+      }
+      case "startAnchor": {
+        const s = addState({ kind: "startAnchor", out: -1 });
+        const end = makeEps();
+        patch(s, end);
+        return { start: s, end };
+      }
+      case "endAnchor": {
+        const s = addState({ kind: "endAnchor", out: -1 });
+        const end = makeEps();
+        patch(s, end);
+        return { start: s, end };
+      }
+      case "char": {
+        const s = addState({ kind: "char", pred: node.pred, out: -1 });
+        const end = makeEps();
+        patch(s, end);
+        return { start: s, end };
+      }
+      case "concat": {
+        let frag = build(node.parts[0]!);
+        for (let i = 1; i < node.parts.length; i++) {
+          const next = build(node.parts[i]!);
+          patch(frag.end, next.start);
+          frag = { start: frag.start, end: next.end };
+        }
+        return frag;
+      }
+      case "alt": {
+        const end = makeEps();
+        let curStart = build(node.branches[node.branches.length - 1]!);
+        patch(curStart.end, end);
+        for (let i = node.branches.length - 2; i >= 0; i--) {
+          const left = build(node.branches[i]!);
+          patch(left.end, end);
+          const split = addState({ kind: "split", out1: left.start, out2: curStart.start });
+          curStart = { start: split, end };
+        }
+        return curStart;
+      }
+      case "repeat": {
+        const parts: NfaFragment[] = [];
+        for (let i = 0; i < node.min; i++) {
+          parts.push(build(node.atom));
+        }
+        if (node.max === undefined) {
+          const body = build(node.atom);
+          const end = makeEps();
+          const split = addState({ kind: "split", out1: body.start, out2: end });
+          patch(body.end, split);
+          parts.push({ start: split, end });
+        } else {
+          for (let i = node.min; i < node.max; i++) {
+            const body = build(node.atom);
+            const end = makeEps();
+            const split = addState({ kind: "split", out1: body.start, out2: end });
+            patch(body.end, end);
+            parts.push({ start: split, end });
+          }
+        }
+        if (parts.length === 0) {
+          const s = makeEps();
+          return { start: s, end: s };
+        }
+        let acc = parts[0]!;
+        for (let i = 1; i < parts.length; i++) {
+          patch(acc.end, parts[i]!.start);
+          acc = { start: acc.start, end: parts[i]!.end };
+        }
+        return acc;
+      }
+    }
+  };
+
+  const body = build(ast);
+  const matchState = addState({ kind: "match" });
+  patch(body.end, matchState);
+  return { states, start: body.start, matchState };
+}
+
+function testLinearRegex(compiled: CompiledLinearRegex, subject: string): boolean {
+  const { states, start, matchState } = compiled;
+  const seen = new Int32Array(states.length);
+  let gen = 1;
+  let current: number[] = [];
+  let next: number[] = [];
+  const stack: number[] = [];
+
+  const addClosure = (target: number[], rootId: number, pos: number, len: number): void => {
+    stack.length = 0;
+    stack.push(rootId);
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (id < 0 || seen[id] === gen) continue;
+      seen[id] = gen;
+      const s = states[id]!;
+      switch (s.kind) {
+        case "eps":
+          stack.push(s.out);
+          break;
+        case "split":
+          stack.push(s.out2, s.out1);
+          break;
+        case "startAnchor":
+          if (pos === 0) stack.push(s.out);
+          break;
+        case "endAnchor":
+          if (pos === len) stack.push(s.out);
+          break;
+        case "char":
+        case "match":
+          target.push(id);
+          break;
+      }
+    }
+  };
+
+  const len = subject.length;
+  for (let pos = 0; pos <= len; pos++) {
+    // Seed unanchored start state at every position using the current generation
+    // so states already present in `current` are never duplicated (current.length <= states.length).
+    addClosure(current, start, pos, len);
+    for (let i = 0; i < current.length; i++) {
+      if (current[i] === matchState) return true;
+    }
+    if (pos === len) break;
+    const code = subject.charCodeAt(pos);
+    next.length = 0;
+    gen++;
+    for (let i = 0; i < current.length; i++) {
+      const s = states[current[i]!]!;
+      if (s.kind === "char" && s.pred(code)) {
+        addClosure(next, s.out, pos + 1, len);
+      }
+    }
+    const tmp = current;
+    current = next;
+    next = tmp;
+  }
+  return false;
+}
+
+const regexCache = new Map<string, CompiledLinearRegex>();
+
+function getCachedLinearRegex(pattern: string): CompiledLinearRegex {
+  let compiled = regexCache.get(pattern);
+  if (!compiled) {
+    compiled = compileLinearRegex(pattern);
+    if (regexCache.size > 512) regexCache.clear();
+    regexCache.set(pattern, compiled);
+  }
+  return compiled;
 }
 
 const ipCache = new Map<string, CelIpAddress>();
@@ -919,7 +1222,7 @@ export function validateCelExpression(
     const free = new Set<string>();
     collectFreeIdentifiers(ast, new Set(), free);
     for (const ident of free) {
-      if (!(ident in declaredParameters)) {
+      if (!Object.hasOwn(declaredParameters, ident)) {
         throw new CelEvalError(
           `Undeclared parameter '${ident}' referenced in CEL expression '${expression}'`,
         );
@@ -1401,7 +1704,7 @@ function evalCelAst(
               `Regex subject exceeds maximum length (${MAX_REGEX_SUBJECT_LENGTH})`,
             );
           }
-          return getCachedRegExp(arg0).test(target);
+          return testLinearRegex(getCachedLinearRegex(arg0), target);
         case "size":
           if (typeof target === "string" || Array.isArray(target)) return target.length;
           if (isCelMap(target)) return Object.keys(target).length;

@@ -2,6 +2,7 @@ import { describe, expect, it, test } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import {
+  asReadonlyTupleIndex,
   cel,
   checkStrict,
   cond,
@@ -22,6 +23,7 @@ import {
   reduceModel,
   t,
   toOpenFgaJson,
+  TupleIndex,
   UnauthorizedError,
   validateModel,
   Warded,
@@ -534,16 +536,44 @@ describe("Entity handles, typed model evolution, CEL builder, and Warded clients
         { ts: { __cel: "timestamp", ms: 9999999999999 } },
       ).outcome,
     ).toBe("error");
+    // Linear-time Thompson NFA handles pathological backtracking patterns fast without ReDoS
+    // and rejects unsupported lookarounds, backreferences, and oversized state graphs.
+    const t0 = performance.now();
+    for (const pat of ["(a+)+$", "((a|aa))+$", "^(a|aa){25}$"]) {
+      expect(
+        evaluateConditionExpression(
+          {
+            name: "nfa_linear",
+            parameters: { s: { typeName: "string" }, pat: { typeName: "string" } },
+            expression: "s.matches(pat)",
+          },
+          { s: "a".repeat(30) + "!", pat },
+        ),
+      ).toEqual({ outcome: "unsatisfied" });
+    }
     expect(
       evaluateConditionExpression(
         {
-          name: "redos",
+          name: "nfa_match",
           parameters: { s: { typeName: "string" }, pat: { typeName: "string" } },
           expression: "s.matches(pat)",
         },
-        { s: "aaaaaaaaaaaaaaaaaaaaaaaa!", pat: "(a+)+$" },
-      ).outcome,
-    ).toBe("error");
+        { s: "a".repeat(30), pat: "^(a|aa){25}$" },
+      ),
+    ).toEqual({ outcome: "satisfied" });
+    expect(performance.now() - t0).toBeLessThan(200);
+    for (const badPat of ["(?=a)", "(a)\\1", "a{2000}"]) {
+      expect(
+        evaluateConditionExpression(
+          {
+            name: "nfa_reject",
+            parameters: { s: { typeName: "string" }, pat: { typeName: "string" } },
+            expression: "s.matches(pat)",
+          },
+          { s: "aa", pat: badPat },
+        ).outcome,
+      ).toBe("error");
+    }
     expect(
       evaluateConditionExpression(
         { name: "tz", parameters: { ts: { typeName: "timestamp" } }, expression: "ts == ts" },
@@ -642,5 +672,47 @@ describe("Entity handles, typed model evolution, CEL builder, and Warded clients
         "member",
       ).allowed,
     ).toBe(true);
+
+    // 7. validateModel reports malformed CEL conditions as validation issues instead of throwing
+    const badCelModel = parseDsl(
+      `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with bad_cel]\ncondition bad_cel(s: string) {\n  s == "unterminated\n}\n`,
+    );
+    const badCelIssues = validateModel(badCelModel);
+    expect(badCelIssues.length).toBeGreaterThan(0);
+    expect(badCelIssues[0]).toContain("bad_cel");
+
+    // 8. ReadonlyTupleIndex facade does not leak mutable buckets or arrays
+    const idx = new TupleIndex();
+    for (const tuple of mutableTuples) idx.add(tuple);
+    const ro = asReadonlyTupleIndex(idx);
+    expect("getBucket" in ro).toBe(false);
+    const copied = ro.getTuples({ typeName: "organization", id: "acme" }, "member") as unknown[];
+    copied.pop();
+    expect(ro.getTuples({ typeName: "organization", id: "acme" }, "member").length).toBe(2);
+
+    // 9. batchCheck rejects duplicate/empty correlationId and handles __proto__ safely
+    await expect(
+      authz.batchCheck({
+        tenantId: "acme",
+        checks: [
+          { correlationId: "dup", user: user("alice"), target: organization("acme").owner },
+          { correlationId: "dup", user: user("bob"), target: organization("acme").owner },
+        ],
+      }),
+    ).rejects.toBeInstanceOf(WardedValidationError);
+    await expect(
+      authz.batchCheck({
+        tenantId: "acme",
+        checks: [{ correlationId: "", user: user("alice"), target: organization("acme").owner }],
+      }),
+    ).rejects.toBeInstanceOf(WardedValidationError);
+    const protoBatch = await authz.batchCheck({
+      tenantId: "acme",
+      checks: [
+        { correlationId: "__proto__", user: user("alice"), target: organization("acme").owner },
+      ],
+    });
+    expect(Object.getPrototypeOf(protoBatch.results)).toBeNull();
+    expect(protoBatch.results["__proto__"]).toEqual({ allowed: false, outcome: "denied" });
   });
 });

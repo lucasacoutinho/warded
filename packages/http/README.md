@@ -28,7 +28,7 @@ const app = createWardedWebHandler(WardedMemoryLive, {
 // Call `await app.dispose()` on shutdown.
 ```
 
-Built-in `preSharedKeys` and `oidc` credentials authorize access to all `/stores/*` routes (leaving `/health` and `/openapi.json` public). For per-store tenancy or scopes, enforce claims inside a custom `verifyToken(token, request)` callback or an upstream gateway. OIDC verification requires `audience` and `https:` URLs by default.
+Built-in `preSharedKeys` and `oidc` credentials authorize access to all `/stores/*` routes (leaving `/health` and `/openapi.json` public). Custom `verifyToken(token, request)` runs only as a fallback when neither `preSharedKeys` nor `oidc` matches, so applications enforcing per-store tenancy or scopes in `verifyToken` should configure it as the sole verifier (or enforce store scope in an upstream gateway). OIDC verification requires `audience` and `https:` URLs by default.
 
 ## Main exports
 

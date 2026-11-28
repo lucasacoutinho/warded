@@ -445,14 +445,14 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
           })
           .pipe(Effect.catch((e) => mapWardedError("batchCheck", e)));
 
-        const result: Record<
+        const result = Object.create(null) as Record<
           string,
           {
             readonly allowed?: boolean;
             readonly outcome?: "allowed" | "denied" | "cycle" | "depthExceeded" | "conditionError";
             readonly error?: { readonly code: number; readonly message: string };
           }
-        > = {};
+        >;
         for (const [k, v] of Object.entries(res.results)) {
           result[k] = "error" in v ? { error: v.error } : { allowed: v.allowed, outcome: v.outcome };
         }
@@ -634,23 +634,27 @@ export const WardedHttpApiLive = HttpApiBuilder.layer(WardedHttpApi, {
   openapiPath: "/openapi.json",
 }).pipe(Layer.provide(Layer.mergeAll(WardedSystemGroupLive, WardedStoresGroupLive)));
 
+export interface WardedAuthErrorEvent {
+  readonly kind: "oidc_unavailable" | "verify_token_error";
+  readonly pathname: string;
+  readonly message: string;
+  readonly cause?: unknown;
+}
+
 export interface WardedWebHandlerOptions {
   /**
    * Optional bearer authentication for `/stores*` endpoints (leaving `/health` and `/openapi.json` public).
    * Note: built-in `preSharedKeys` and `oidc` credentials authorize access to all `/stores/*` routes.
-   * For per-store authorization, enforce scope inside a custom `verifyToken` callback or upstream gateway.
+   * `verifyToken` runs only as a fallback when `preSharedKeys`/`oidc` do not match; to enforce
+   * per-store authorization inside `verifyToken`, configure it as the sole verifier without
+   * `preSharedKeys` or `oidc` (or enforce per-store scope in an upstream gateway).
    */
   readonly auth?: {
     readonly preSharedKeys?: readonly string[];
     readonly oidc?: OidcJwksConfig;
     readonly verifyToken?: (token: string, request: Request) => boolean | Promise<boolean>;
     /** Structured callback invoked on authentication infrastructure failures (never receives bearer tokens). */
-    readonly onAuthError?: (event: {
-      readonly kind: "oidc_unavailable" | "verify_token_error";
-      readonly pathname: string;
-      readonly message: string;
-      readonly cause?: unknown;
-    }) => void;
+    readonly onAuthError?: (event: WardedAuthErrorEvent) => void;
   };
   /** Suppress Effect's default router logger. Defaults to `false`. */
   readonly disableLogger?: boolean;
@@ -678,30 +682,44 @@ export const createWardedWebHandler = <E>(
   wardedLayer: Layer.Layer<Warded, E>,
   options?: WardedWebHandlerOptions,
 ) => {
-  const webApp = HttpRouter.toWebHandler(
-    WardedHttpApiLive.pipe(
-      Layer.provide(HttpServer.layerServices),
-      Layer.provideMerge(wardedLayer),
-    ),
-    { disableLogger: options?.disableLogger ?? false },
-  );
-
-  if (!options?.auth) {
-    return webApp;
-  }
-
-  const preSharedKeys = options.auth.preSharedKeys ?? [];
+  const preSharedKeys = options?.auth?.preSharedKeys ?? [];
   for (const key of preSharedKeys) {
     if (typeof key !== "string" || key.trim().length === 0) {
       throw new Error("Warded HTTP auth 'preSharedKeys' entries must be non-empty strings");
     }
   }
+  const oidcVerifier = options?.auth?.oidc ? createOidcJwksVerifier(options.auth.oidc) : undefined;
+
+  const webApp = (() => {
+    try {
+      return HttpRouter.toWebHandler(
+        WardedHttpApiLive.pipe(
+          Layer.provide(HttpServer.layerServices),
+          Layer.provideMerge(wardedLayer),
+        ),
+        { disableLogger: options?.disableLogger ?? false },
+      );
+    } catch (err) {
+      void oidcVerifier?.dispose();
+      throw err;
+    }
+  })();
+
+  if (!options?.auth) {
+    return webApp;
+  }
+
   const hashedKeysPromise: Promise<readonly Uint8Array[]> | undefined =
     preSharedKeys.length > 0 ? Promise.all(preSharedKeys.map(sha256Bytes)) : undefined;
-
-  const oidcVerifier = options.auth.oidc ? createOidcJwksVerifier(options.auth.oidc) : undefined;
   const verifyToken = options.auth.verifyToken;
-  const onAuthError = options.auth.onAuthError;
+  const reportAuthError = (event: WardedAuthErrorEvent): void => {
+    if (!options.auth?.onAuthError) return;
+    try {
+      options.auth.onAuthError(event);
+    } catch {
+      // Preserve auth response status even if telemetry hook throws.
+    }
+  };
 
   return {
     dispose: async () => {
@@ -733,7 +751,7 @@ export const createWardedWebHandler = <E>(
           if (oidcRes.ok) {
             ok = true;
           } else if (oidcRes.kind === "unavailable") {
-            onAuthError?.({
+            reportAuthError({
               kind: "oidc_unavailable",
               pathname: url.pathname,
               message: oidcRes.message,
@@ -749,7 +767,7 @@ export const createWardedWebHandler = <E>(
           try {
             ok = Boolean(await verifyToken(token, request));
           } catch (cause) {
-            onAuthError?.({
+            reportAuthError({
               kind: "verify_token_error",
               pathname: url.pathname,
               message: cause instanceof Error ? cause.message : String(cause),

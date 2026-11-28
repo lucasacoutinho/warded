@@ -100,6 +100,10 @@ export type BetterAuthOrgEvent =
       readonly creatorRole: string | readonly string[];
     }
   | {
+      readonly kind: "organizationDeleted";
+      readonly organizationId: string;
+    }
+  | {
       readonly kind: "memberCreated";
       readonly organizationId: string;
       readonly userId: string;
@@ -190,6 +194,9 @@ export function mapBetterAuthEventToDelta(
         deletes: [],
       };
     }
+
+    case "organizationDeleted":
+      return { tenantId, writes: [], deletes: [] };
 
     case "memberCreated": {
       const user = `${cfg.userType}:${event.userId}`;

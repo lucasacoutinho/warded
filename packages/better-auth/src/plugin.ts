@@ -128,6 +128,17 @@ export interface WardedBetterAuthOptions extends RoleMappingOptions {
    * fails to sync a role change or revocation, allowing apps to enqueue durable replay.
    */
   readonly onSyncError?: (event: BetterAuthOrgEvent, error: unknown) => void | Promise<void>;
+  /**
+   * Optional callback invoked when an unexpected internal error is caught in session
+   * permission endpoints or helpers before returning a generic 500 response.
+   */
+  readonly onError?: (error: unknown) => void;
+  /**
+   * Optional custom cleanup hook for `afterDeleteOrganization`. Required when a custom
+   * `resolveTenantId` maps multiple organizations into one shared Warded tenant and
+   * domain resources outside direct org/team links must also be purged.
+   */
+  readonly onDeleteOrganizationCleanup?: (organizationId: string, tenantId: string) => Promise<void>;
 }
 
 export const createEffectWardedSync =
@@ -149,6 +160,8 @@ export interface EffectWardedAdapterOptions extends RoleMappingOptions {
   readonly allowClientContextKeys?: readonly string[];
   readonly allowClientContextualTuples?: boolean;
   readonly onSyncError?: (event: BetterAuthOrgEvent, error: unknown) => void | Promise<void>;
+  readonly onError?: (error: unknown) => void;
+  readonly onDeleteOrganizationCleanup?: (organizationId: string, tenantId: string) => Promise<void>;
 }
 
 /**
@@ -180,6 +193,47 @@ export const createEffectWardedAdapter = (
   };
 };
 
+const reportSyncError = async (
+  options: WardedBetterAuthOptions,
+  event: BetterAuthOrgEvent,
+  error: unknown,
+): Promise<void> => {
+  if (!options.onSyncError) return;
+  try {
+    await options.onSyncError(event, error);
+  } catch {
+    // Preserve the original synchronization failure even if the error hook throws.
+  }
+};
+
+const runWithSyncErrorReporting = async <T>(
+  event: BetterAuthOrgEvent,
+  options: WardedBetterAuthOptions,
+  fn: () => Promise<T>,
+): Promise<T> => {
+  try {
+    return await fn();
+  } catch (err) {
+    await reportSyncError(options, event, err);
+    throw err;
+  }
+};
+
+const dedupeTupleInputs = (tuples: readonly TupleInput[]): TupleInput[] => {
+  const seen = new Set<string>();
+  const out: TupleInput[] = [];
+  for (const t of tuples) {
+    const obj = typeof t.object === "string" ? t.object : formatObjectRef(t.object);
+    const usr = typeof t.user === "string" ? t.user : formatUserRef(t.user);
+    const key = `${obj}\0${t.relation}\0${usr}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(t);
+    }
+  }
+  return out;
+};
+
 export const syncBetterAuthEvent = async (
   event: BetterAuthOrgEvent,
   options: WardedBetterAuthOptions,
@@ -188,19 +242,16 @@ export const syncBetterAuthEvent = async (
   if (delta.writes.length === 0 && delta.deletes.length === 0) {
     return undefined;
   }
-  try {
+  return runWithSyncErrorReporting(event, options, async () => {
     if (options.ensureModel && delta.writes.length > 0) {
       await options.ensureModel(delta.tenantId);
     }
-    return await options.writeTuples({
+    return options.writeTuples({
       tenantId: delta.tenantId,
       writes: delta.writes,
       deletes: delta.deletes,
     });
-  } catch (err) {
-    await options.onSyncError?.(event, err);
-    throw err;
-  }
+  });
 };
 
 /**
@@ -250,8 +301,8 @@ export const syncBetterAuthEventInTx = <E, R>(
 const readAllMatchingTuples = async (
   readTuples: NonNullable<WardedBetterAuthOptions["readTuples"]>,
   baseReq: Omit<ReadRequest, "continuationToken" | "pageSize">,
-): Promise<TupleInput[]> => {
-  const out: TupleInput[] = [];
+): Promise<Array<{ readonly user: string; readonly relation: string; readonly object: string }>> => {
+  const out: Array<{ readonly user: string; readonly relation: string; readonly object: string }> = [];
   let token: string | undefined;
   do {
     const page = await readTuples({
@@ -291,10 +342,6 @@ export function createOrganizationSyncHooks(options: WardedBetterAuthOptions) {
         readonly role: string;
       };
     }) => {
-      const tenantId = toTenantId(data.organization.id);
-      if (options.ensureModel) {
-        await options.ensureModel(tenantId);
-      }
       await syncBetterAuthEvent(
         {
           kind: "organizationCreated",
@@ -307,21 +354,60 @@ export function createOrganizationSyncHooks(options: WardedBetterAuthOptions) {
     },
 
     afterDeleteOrganization: async (data: { readonly organization: { readonly id: string } }) => {
-      if (!options.readTuples) return;
-      const tenantId = toTenantId(data.organization.id);
-      const orgRef = `${cfg.organizationType}:${data.organization.id}`;
-      const onOrg = await readAllMatchingTuples(options.readTuples, {
-        tenantId,
-        object: orgRef,
+      const event: BetterAuthOrgEvent = {
+        kind: "organizationDeleted",
+        organizationId: data.organization.id,
+      };
+      await runWithSyncErrorReporting(event, options, async () => {
+        const tenantId = toTenantId(data.organization.id);
+        if (options.onDeleteOrganizationCleanup) {
+          await options.onDeleteOrganizationCleanup(data.organization.id, tenantId);
+          return;
+        }
+        if (!options.readTuples) return;
+        // Default 1:1 organization-to-tenant mapping: purge every tuple in the tenant so
+        // nested team, group, and domain resource grants cannot outlive the organization.
+        if (!options.resolveTenantId) {
+          const allTenantTuples = await readAllMatchingTuples(options.readTuples, { tenantId });
+          if (allTenantTuples.length > 0) {
+            await options.writeTuples({ tenantId, deletes: allTenantTuples });
+          }
+          return;
+        }
+        // Custom resolveTenantId may share a tenant across organizations: delete tuples
+        // referencing this organization plus any child teams attached to it.
+        const orgRef = `${cfg.organizationType}:${data.organization.id}`;
+        const onOrg = await readAllMatchingTuples(options.readTuples, {
+          tenantId,
+          object: orgRef,
+        });
+        const fromOrg = await readAllMatchingTuples(options.readTuples, {
+          tenantId,
+          user: orgRef,
+        });
+        const childTeamDeletes: TupleInput[] = [];
+        const teamPrefix = `${cfg.teamType}:`;
+        const seenTeams = new Set<string>();
+        for (const tuple of fromOrg) {
+          if (tuple.object.startsWith(teamPrefix) && !seenTeams.has(tuple.object)) {
+            seenTeams.add(tuple.object);
+            childTeamDeletes.push(
+              ...(await readAllMatchingTuples(options.readTuples, {
+                tenantId,
+                object: tuple.object,
+              })),
+              ...(await readAllMatchingTuples(options.readTuples, {
+                tenantId,
+                user: `${tuple.object}#${cfg.teamMemberRelation}`,
+              })),
+            );
+          }
+        }
+        const deletes = dedupeTupleInputs([...onOrg, ...fromOrg, ...childTeamDeletes]);
+        if (deletes.length > 0) {
+          await options.writeTuples({ tenantId, deletes });
+        }
       });
-      const fromOrg = await readAllMatchingTuples(options.readTuples, {
-        tenantId,
-        user: orgRef,
-      });
-      const deletes = [...onOrg, ...fromOrg];
-      if (deletes.length > 0) {
-        await options.writeTuples({ tenantId, deletes });
-      }
     },
 
     afterAddMember: async (data: {
@@ -404,11 +490,6 @@ export function createOrganizationSyncHooks(options: WardedBetterAuthOptions) {
         readonly organizationId: string;
       };
     }) => {
-      // Better Auth's organization plugin with teams enabled creates the default team
-      // before firing `afterCreateOrganization`, so ensure the tenant model exists here too.
-      if (options.ensureModel) {
-        await options.ensureModel(toTenantId(data.team.organizationId));
-      }
       await syncBetterAuthEvent(
         {
           kind: "teamCreated",
@@ -425,24 +506,32 @@ export function createOrganizationSyncHooks(options: WardedBetterAuthOptions) {
         readonly organizationId: string;
       };
     }) => {
-      await syncBetterAuthEvent(
-        {
-          kind: "teamDeleted",
-          organizationId: data.team.organizationId,
-          teamId: data.team.id,
-        },
-        options,
-      );
-      if (options.readTuples) {
-        const tenantId = toTenantId(data.team.organizationId);
-        const teamTuples = await readAllMatchingTuples(options.readTuples, {
-          tenantId,
-          object: `${cfg.teamType}:${data.team.id}`,
-        });
-        if (teamTuples.length > 0) {
-          await options.writeTuples({ tenantId, deletes: teamTuples });
+      const event: BetterAuthOrgEvent = {
+        kind: "teamDeleted",
+        organizationId: data.team.organizationId,
+        teamId: data.team.id,
+      };
+      await runWithSyncErrorReporting(event, options, async () => {
+        const delta = mapBetterAuthEventToDelta(event, options);
+        const tenantId = delta.tenantId;
+        const allDeletes: TupleInput[] = [...delta.deletes];
+        if (options.readTuples) {
+          const teamRef = `${cfg.teamType}:${data.team.id}`;
+          const teamTuples = await readAllMatchingTuples(options.readTuples, {
+            tenantId,
+            object: teamRef,
+          });
+          const teamMemberGrants = await readAllMatchingTuples(options.readTuples, {
+            tenantId,
+            user: `${teamRef}#${cfg.teamMemberRelation}`,
+          });
+          allDeletes.push(...teamTuples, ...teamMemberGrants);
         }
-      }
+        const deletes = dedupeTupleInputs(allDeletes);
+        if (deletes.length > 0) {
+          await options.writeTuples({ tenantId, deletes });
+        }
+      });
     },
 
     afterAddTeamMember: async (data: {
@@ -545,7 +634,16 @@ const resolveEndpointScope = async (
   return { userId: session.user.id, tenantId: requestedTenantId };
 };
 
-const mapWardedToApiError = (err: unknown): never => {
+const reportEndpointError = (options: WardedBetterAuthOptions | undefined, err: unknown): void => {
+  if (!options?.onError) return;
+  try {
+    options.onError(err);
+  } catch {
+    // Preserve API error response even if the observer callback throws.
+  }
+};
+
+const mapWardedToApiError = (err: unknown, options?: WardedBetterAuthOptions): never => {
   if (err instanceof APIError) throw err;
   if (err instanceof WardedValidationError || err instanceof ResolutionTooComplexError) {
     throw new APIError("BAD_REQUEST", { message: err.message });
@@ -553,7 +651,11 @@ const mapWardedToApiError = (err: unknown): never => {
   if (err instanceof UnauthorizedError) {
     throw new APIError("FORBIDDEN", { message: err.message });
   }
-  throw new APIError("INTERNAL_SERVER_ERROR", { message: "Authorization check failed" });
+  reportEndpointError(options, err);
+  throw new APIError("INTERNAL_SERVER_ERROR", {
+    message: "Authorization check failed",
+    cause: err,
+  });
 };
 
 /**
@@ -581,7 +683,7 @@ export async function checkSessionPermission(
       ...(params.contextualTuples !== undefined ? { contextualTuples: params.contextualTuples } : {}),
     });
   } catch (err) {
-    return mapWardedToApiError(err);
+    return mapWardedToApiError(err, options);
   }
 }
 
@@ -676,33 +778,48 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
     return tuples;
   };
 
+  const filterClientContext = (
+    clientContext?: Readonly<Record<string, unknown>>,
+  ): Record<string, unknown> | undefined => {
+    if (clientContext === undefined) return undefined;
+    const entries = Object.entries(clientContext);
+    if (entries.length === 0) return undefined;
+    const filtered = Object.create(null) as Record<string, unknown>;
+    for (const [k, v] of entries) {
+      if (!allowedClientKeys.has(k)) {
+        throw new APIError("FORBIDDEN", {
+          message: `Forbidden: client-supplied context key '${k}' is not permitted`,
+        });
+      }
+      filtered[k] = v;
+    }
+    return filtered;
+  };
+
+  const mergeContextMaps = (
+    ...maps: readonly (Readonly<Record<string, unknown>> | undefined)[]
+  ): Readonly<Record<string, unknown>> | undefined => {
+    let out: Record<string, unknown> | undefined;
+    for (const m of maps) {
+      if (!m) continue;
+      if (!out) out = Object.create(null) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(m)) {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+
   const resolveEndpointContext = async (
     session: SessionLike,
     tenantId: string,
     clientContext?: Readonly<Record<string, unknown>>,
   ): Promise<Readonly<Record<string, unknown>> | undefined> => {
-    let filteredClient: Record<string, unknown> | undefined;
-    if (clientContext !== undefined) {
-      const entries = Object.entries(clientContext);
-      if (entries.length > 0) {
-        filteredClient = {};
-        for (const [k, v] of entries) {
-          if (!allowedClientKeys.has(k)) {
-            throw new APIError("FORBIDDEN", {
-              message: `Forbidden: client-supplied context key '${k}' is not permitted`,
-            });
-          }
-          filteredClient[k] = v;
-        }
-      }
-    }
+    const filteredClient = filterClientContext(clientContext);
     const serverContext = options.resolveContext
       ? await options.resolveContext(session, { tenantId })
       : undefined;
-    if (filteredClient && serverContext) {
-      return { ...filteredClient, ...serverContext };
-    }
-    return serverContext ?? filteredClient;
+    return mergeContextMaps(filteredClient, serverContext);
   };
 
   return {
@@ -742,7 +859,7 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
             });
             return ctx.json(res);
           } catch (err) {
-            return mapWardedToApiError(err);
+            return mapWardedToApiError(err, options);
           }
         },
       ),
@@ -784,7 +901,7 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
               consistencyToken: res.consistencyToken,
             });
           } catch (err) {
-            return mapWardedToApiError(err);
+            return mapWardedToApiError(err, options);
           }
         },
       ),
@@ -812,21 +929,34 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
           const sharedTuples = sanitizeClientContextualTuples(
             ctx.body.contextualTuples as readonly TupleInput[] | undefined,
           );
-          const sharedContext = await resolveEndpointContext(session, tenantId, ctx.body.context);
+          const sharedClientContext = filterClientContext(ctx.body.context);
+          const serverContext = options.resolveContext
+            ? await options.resolveContext(session, { tenantId })
+            : undefined;
 
+          const seenCorrelationIds = new Set<string>();
           const preparedChecks: BatchCheckItem[] = [];
           for (const item of ctx.body.checks) {
+            if (item.correlationId.length === 0) {
+              throw new APIError("BAD_REQUEST", {
+                message: "Batch check 'correlationId' must be a non-empty string",
+              });
+            }
+            if (seenCorrelationIds.has(item.correlationId)) {
+              throw new APIError("BAD_REQUEST", {
+                message: `Duplicate batch check correlationId '${item.correlationId}'`,
+              });
+            }
+            seenCorrelationIds.add(item.correlationId);
             const itemTuples = sanitizeClientContextualTuples(
               item.contextualTuples as readonly TupleInput[] | undefined,
             );
-            const itemContext =
-              item.context !== undefined
-                ? await resolveEndpointContext(session, tenantId, item.context)
-                : undefined;
-            const mergedCtx =
-              sharedContext && itemContext
-                ? { ...sharedContext, ...itemContext }
-                : (itemContext ?? sharedContext);
+            const itemClientContext = filterClientContext(item.context);
+            const mergedCtx = mergeContextMaps(
+              sharedClientContext,
+              itemClientContext,
+              serverContext,
+            );
             const mergedTuples =
               sharedTuples && itemTuples
                 ? [...sharedTuples, ...itemTuples]
@@ -844,7 +974,7 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
           if (options.batchCheck) {
             try {
               const batch = await options.batchCheck({ tenantId, checks: preparedChecks });
-              const results: Record<string, boolean> = {};
+              const results = Object.create(null) as Record<string, boolean>;
               for (const [key, entry] of Object.entries(batch.results)) {
                 results[key] = "allowed" in entry ? entry.allowed : false;
               }
@@ -854,7 +984,7 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
                 consistencyToken: batch.consistencyToken,
               });
             } catch (err) {
-              return mapWardedToApiError(err);
+              return mapWardedToApiError(err, options);
             }
           }
 
@@ -865,8 +995,8 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
             });
           }
 
-          const results: Record<string, boolean> = {};
-          const details: Record<string, BatchCheckSingleResult> = {};
+          const results = Object.create(null) as Record<string, boolean>;
+          const details = Object.create(null) as Record<string, BatchCheckSingleResult>;
           let consistencyToken = 0;
           await Promise.all(
             preparedChecks.map(async (item) => {
@@ -886,14 +1016,13 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
                 if (res.consistencyToken > consistencyToken) consistencyToken = res.consistencyToken;
               } catch (err) {
                 results[item.correlationId] = false;
-                const code =
-                  err instanceof WardedValidationError || err instanceof ResolutionTooComplexError
-                    ? err.code
-                    : 5000;
-                const message =
-                  err instanceof WardedValidationError || err instanceof ResolutionTooComplexError
-                    ? err.message
-                    : "Authorization check failed";
+                const isClientError =
+                  err instanceof WardedValidationError || err instanceof ResolutionTooComplexError;
+                if (!isClientError) {
+                  reportEndpointError(options, err);
+                }
+                const code = isClientError ? err.code : 5000;
+                const message = isClientError ? err.message : "Authorization check failed";
                 details[item.correlationId] = { error: { code, message } };
               }
             }),
@@ -1095,7 +1224,7 @@ export function createWardedBetterAuth<M extends TypedAuthModel<any, any>>(
             : {}),
         });
       } catch (err) {
-        return mapWardedToApiError(err);
+        return mapWardedToApiError(err, adapter);
       }
     },
   };

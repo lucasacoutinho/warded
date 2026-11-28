@@ -12,7 +12,16 @@ For embedded Postgres in tests or local development, install `@electric-sql/pgli
 
 ## Plain TypeScript client
 
-Provision migrations and RLS policies once as the schema owner, then connect at runtime using a non-owner `NOSUPERUSER NOBYPASSRLS` role with `enforceRls: true`:
+Provision migrations and RLS policies once as the schema owner, grant DML privileges on the tables and sequences to your non-owner `NOSUPERUSER NOBYPASSRLS` application role, and then connect at runtime with `enforceRls: true`:
+
+```sql
+-- Run once as the schema owner after migrations:
+GRANT USAGE ON SCHEMA public TO warded_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON
+	warded_stores, warded_tenants, warded_models, warded_tuples, warded_changelog, warded_assertions
+	TO warded_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO warded_app;
+```
 
 ```ts
 import { createPgWarded } from "@warded/pg";
