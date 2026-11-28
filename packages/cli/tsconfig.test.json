@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "include": ["test/**/*.ts"],
+  "references": [
+    { "path": "./tsconfig.json" },
+    { "path": "../warded" },
+    { "path": "../http" }
+  ],
+  "compilerOptions": {
+    "noEmit": true,
+    "rewriteRelativeImportExtensions": false,
+    "types": ["node"]
+  }
+}

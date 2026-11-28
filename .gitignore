@@ -1,0 +1,8 @@
+node_modules/
+dist/
+lib/
+*.tsbuildinfo
+.env
+.env.*
+lean/.lake/
+coverage/

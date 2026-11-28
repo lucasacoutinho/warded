@@ -1,0 +1,555 @@
+import { PGlite } from "@electric-sql/pglite";
+import { createPgWarded, migrateWarded, mutateTuplesInTx, WardedPgLive } from "@warded/pg";
+import { betterAuth } from "better-auth";
+import { memoryAdapter } from "better-auth/adapters/memory";
+import { APIError } from "better-auth/api";
+import { createAuthClient } from "better-auth/client";
+import { organization } from "better-auth/plugins/organization";
+import * as PgDrizzle from "drizzle-orm/postgres/effect";
+import { DrizzlePostgresClient } from "drizzle-orm/postgres/client/effect/pglite";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as ManagedRuntime from "effect/ManagedRuntime";
+import { describe, expect, test } from "vitest";
+import { entity, extendModel, formatObjectRef, r, reduceModel, Warded, WardedMemoryLive } from "warded";
+import {
+  assertSessionPermission,
+  BETTER_AUTH_DEFAULT_MODEL,
+  betterAuthEntities,
+  createEffectWardedAdapter,
+  createEffectWardedSync,
+  createOrganizationSyncHooks,
+  createWardedBetterAuth,
+  syncBetterAuthEventInTx,
+  wardedBetterAuthPlugin,
+  wardedClient,
+} from "../src/index.ts";
+
+describe("@warded/better-auth", () => {
+  test("syncs organization member, role update, team creation, and revocation into Warded", async () => {
+    const program = Effect.gen(function* () {
+      const warded = yield* Warded;
+      yield* warded.setModel("org_1", BETTER_AUTH_DEFAULT_MODEL);
+
+      const options = {
+        writeTuples: createEffectWardedSync(warded),
+      };
+
+      const plugin = wardedBetterAuthPlugin(options);
+      expect(plugin.id).toBe("warded");
+
+      const hooks = createOrganizationSyncHooks(options);
+
+      // Add Alice as owner and create team_eng under org_1
+      yield* Effect.promise(() =>
+        hooks.afterAddMember({
+          member: { organizationId: "org_1", userId: "alice", role: "owner" },
+        }),
+      );
+      yield* Effect.promise(() =>
+        hooks.afterCreateTeam({
+          team: { id: "team_eng", organizationId: "org_1" },
+        }),
+      );
+      yield* Effect.promise(() =>
+        hooks.afterAddTeamMember({
+          team: { id: "team_eng", organizationId: "org_1" },
+          teamMember: { userId: "bob" },
+        }),
+      );
+
+      // Owner inherits admin -> member on org_1 AND admin from organization on team_eng
+      const aliceTeamMember = yield* warded.check({
+        tenantId: "org_1",
+        user: "user:alice",
+        relation: "member",
+        object: "team:team_eng",
+      });
+      expect(aliceTeamMember.allowed).toBe(true);
+
+      const bobTeamMember = yield* warded.check({
+        tenantId: "org_1",
+        user: "user:bob",
+        relation: "member",
+        object: "team:team_eng",
+      });
+      expect(bobTeamMember.allowed).toBe(true);
+
+      // Downgrade Alice from owner to member -> loses admin on org_1 and loses team_eng access
+      yield* Effect.promise(() =>
+        hooks.afterUpdateMemberRole({
+          member: { organizationId: "org_1", userId: "alice", role: "member" },
+          previousRole: "owner",
+        }),
+      );
+
+      const aliceAdminAfter = yield* warded.check({
+        tenantId: "org_1",
+        user: "user:alice",
+        relation: "admin",
+        object: "organization:org_1",
+      });
+      expect(aliceAdminAfter.allowed).toBe(false);
+
+      const aliceOrgMemberAfter = yield* warded.check({
+        tenantId: "org_1",
+        user: "user:alice",
+        relation: "member",
+        object: "organization:org_1",
+      });
+      expect(aliceOrgMemberAfter.allowed).toBe(true);
+
+      const aliceTeamAfterDowngrade = yield* warded.check({
+        tenantId: "org_1",
+        user: "user:alice",
+        relation: "member",
+        object: "team:team_eng",
+      });
+      expect(aliceTeamAfterDowngrade.allowed).toBe(false);
+
+      // Remove Alice from org_1 -> immediate full revocation
+      yield* Effect.promise(() =>
+        hooks.afterRemoveMember({
+          member: { organizationId: "org_1", userId: "alice", role: "member" },
+        }),
+      );
+
+      const aliceAfterRemoval = yield* warded.check({
+        tenantId: "org_1",
+        user: "user:alice",
+        relation: "member",
+        object: "organization:org_1",
+      });
+      expect(aliceAfterRemoval.allowed).toBe(false);
+    }).pipe(Effect.provide(WardedMemoryLive));
+
+    await Effect.runPromise(program);
+  });
+
+  test(
+    "end-to-end runtime integration: real Better Auth + organization plugin + WardedPgLive (Drizzle RC + PGlite)",
+    { timeout: 15_000 },
+    async () => {
+    const pglite = new PGlite();
+    const pgClientLayer = DrizzlePostgresClient.layer(pglite);
+    const appLayer = WardedPgLive.pipe(Layer.provideMerge(pgClientLayer));
+    const runtime = ManagedRuntime.make(appLayer);
+
+    try {
+      const wardedService = await runtime.runPromise(
+        Effect.gen(function* () {
+          yield* migrateWarded();
+          return yield* Warded;
+        }),
+      );
+
+      const adapter = createEffectWardedAdapter(wardedService);
+      const dbData: Record<string, unknown[]> = {
+        user: [],
+        session: [],
+        account: [],
+        verification: [],
+        organization: [],
+        member: [],
+        invitation: [],
+        team: [],
+        teamMember: [],
+      };
+
+      const auth = betterAuth({
+        baseURL: "http://localhost:3000",
+        secret: "warded-test-secret-0123456789abcdef",
+        database: memoryAdapter(dbData),
+        emailAndPassword: { enabled: true },
+        plugins: [
+          organization({
+            teams: { enabled: true },
+            organizationHooks: createOrganizationSyncHooks(adapter),
+          }),
+          wardedBetterAuthPlugin(adapter),
+        ],
+      });
+
+      // 1. Sign up Alice & Bob via real Better Auth API
+      const aliceSignUp = await auth.api.signUpEmail({
+        body: { email: "alice@acme.test", password: "password123!", name: "Alice" },
+        returnHeaders: true,
+      });
+      const aliceCookie = aliceSignUp.headers.get("set-cookie")?.split(";")[0] ?? "";
+      const aliceHeaders = new Headers({ cookie: aliceCookie });
+      const aliceId = aliceSignUp.response.user.id;
+
+      const bobSignUp = await auth.api.signUpEmail({
+        body: { email: "bob@acme.test", password: "password123!", name: "Bob" },
+        returnHeaders: true,
+      });
+      const bobCookie = bobSignUp.headers.get("set-cookie")?.split(";")[0] ?? "";
+      const bobHeaders = new Headers({ cookie: bobCookie });
+      const bobId = bobSignUp.response.user.id;
+
+      // 2. Alice creates organization "Acme" -> triggers afterCreateOrganization -> auto-provisions model & owner tuple in Postgres!
+      const org = await auth.api.createOrganization({
+        body: { name: "Acme", slug: "acme" },
+        headers: aliceHeaders,
+      });
+      expect(org?.id).toBeDefined();
+      const orgId = org!.id;
+
+      // 3. Add Bob as member -> triggers afterAddMember -> syncs member tuple to Postgres
+      const bobMember = await auth.api.addMember({
+        body: { userId: bobId, organizationId: orgId, role: "member" },
+      });
+      expect(bobMember?.id).toBeDefined();
+
+      // 4. Alice creates team "Core" and adds Bob -> triggers afterCreateTeam & afterAddTeamMember
+      const team = await auth.api.createTeam({
+        body: { name: "Core", organizationId: orgId },
+        headers: aliceHeaders,
+      });
+      expect(team?.id).toBeDefined();
+      const teamId = team!.id;
+
+      await auth.api.addTeamMember({
+        body: { teamId, userId: bobId },
+        headers: aliceHeaders,
+      });
+
+      // 5. Call real Better Auth plugin endpoints (`POST /api/auth/warded/check` & `/warded/list-objects`)
+      const postWarded = async (path: string, headers: Headers, body: unknown) => {
+        const reqHeaders = new Headers(headers);
+        reqHeaders.set("content-type", "application/json");
+        const res = await auth.handler(
+          new Request(`http://localhost:3000/api/auth${path}`, {
+            method: "POST",
+            headers: reqHeaders,
+            body: JSON.stringify(body),
+          }),
+        );
+        expect(res.status).toBe(200);
+        return (await res.json()) as Record<string, unknown>;
+      };
+
+      // Alice (org owner) inherits team:core#member via `admin from organization`
+      const aliceTeamCheck = await postWarded("/warded/check", aliceHeaders, {
+        tenantId: orgId,
+        relation: "member",
+        object: `team:${teamId}`,
+      });
+      expect(aliceTeamCheck.allowed).toBe(true);
+
+      const aliceTeams = await postWarded("/warded/list-objects", aliceHeaders, {
+        tenantId: orgId,
+        type: "team",
+        relation: "member",
+      });
+      // Better Auth auto-creates a default team per organization plus our "Core" team
+      expect(aliceTeams.objects).toContain(`team:${teamId}`);
+
+      // Bob is a member of org and team, but NOT an admin of org
+      const bobMemberCheck = await postWarded("/warded/check", bobHeaders, {
+        tenantId: orgId,
+        relation: "member",
+        object: `organization:${orgId}`,
+      });
+      expect(bobMemberCheck.allowed).toBe(true);
+
+      const bobAdminBefore = await postWarded("/warded/check", bobHeaders, {
+        tenantId: orgId,
+        relation: "admin",
+        object: `organization:${orgId}`,
+      });
+      expect(bobAdminBefore.allowed).toBe(false);
+
+      // assertSessionPermission throws APIError("FORBIDDEN") for Bob on admin
+      await expect(
+        assertSessionPermission(
+          adapter,
+          { user: { id: bobId }, session: { activeOrganizationId: orgId } },
+          { relation: "admin", object: `organization:${orgId}` },
+        ),
+      ).rejects.toBeInstanceOf(APIError);
+
+      // 6. Promote Bob to admin via Better Auth -> triggers afterUpdateMemberRole -> Bob gains admin!
+      await auth.api.updateMemberRole({
+        body: { organizationId: orgId, memberId: bobMember!.id, role: "admin" },
+        headers: aliceHeaders,
+      });
+
+      const bobAdminAfter = await postWarded("/warded/check", bobHeaders, {
+        tenantId: orgId,
+        relation: "admin",
+        object: `organization:${orgId}`,
+      });
+      expect(bobAdminAfter.allowed).toBe(true);
+
+      // 7. Remove Bob from org -> triggers afterRemoveMember -> immediate revocation!
+      await auth.api.removeMember({
+        body: { organizationId: orgId, memberIdOrEmail: bobMember!.id },
+        headers: aliceHeaders,
+      });
+
+      const bobAfterRemoval = await postWarded("/warded/check", bobHeaders, {
+        tenantId: orgId,
+        relation: "member",
+        object: `organization:${orgId}`,
+      });
+      expect(bobAfterRemoval.allowed).toBe(false);
+
+      // 8. Delete organization -> triggers afterDeleteOrganization -> cleans up org tuples in Postgres!
+      await auth.api.deleteOrganization({
+        body: { organizationId: orgId },
+        headers: aliceHeaders,
+      });
+
+      const aliceAfterOrgDelete = await runtime.runPromise(
+        wardedService.check({
+          tenantId: orgId,
+          user: `user:${aliceId}`,
+          relation: "owner",
+          object: `organization:${orgId}`,
+        }),
+      );
+      expect(aliceAfterOrgDelete.allowed).toBe(false);
+
+      // 9. Transactional SCIM group sync inside Drizzle tx (commit + atomic rollback)
+      await runtime.runPromise(
+        Effect.gen(function* () {
+          const db = yield* PgDrizzle.makeWithDefaults();
+          yield* wardedService.setModel("scim_org", BETTER_AUTH_DEFAULT_MODEL);
+
+          yield* db.transaction((tx) =>
+            Effect.gen(function* () {
+              yield* syncBetterAuthEventInTx(
+                { kind: "scimGroupCreated", organizationId: "scim_org", groupId: "eng" },
+                (tid, batch) => mutateTuplesInTx(tx, tid, batch),
+              );
+              yield* syncBetterAuthEventInTx(
+                {
+                  kind: "scimGroupMemberAdded",
+                  organizationId: "scim_org",
+                  groupId: "eng",
+                  userId: "carol",
+                },
+                (tid, batch) => mutateTuplesInTx(tx, tid, batch),
+              );
+            }),
+          );
+
+          const carolInScimGroup = yield* wardedService.check({
+            tenantId: "scim_org",
+            user: "user:carol",
+            relation: "member",
+            object: "group:eng",
+          });
+          expect(carolInScimGroup.allowed).toBe(true);
+
+          // Rollback SCIM member addition when domain transaction fails
+          const rolledBack = yield* Effect.exit(
+            db.transaction((tx) =>
+              Effect.gen(function* () {
+                yield* syncBetterAuthEventInTx(
+                  {
+                    kind: "scimGroupMemberAdded",
+                    organizationId: "scim_org",
+                    groupId: "eng",
+                    userId: "dave",
+                  },
+                  (tid, batch) => mutateTuplesInTx(tx, tid, batch),
+                );
+                return yield* Effect.fail("rollback");
+              }),
+            ),
+          );
+          expect(rolledBack._tag).toBe("Failure");
+
+          const daveAfterRollback = yield* wardedService.check({
+            tenantId: "scim_org",
+            user: "user:dave",
+            relation: "member",
+            object: "group:eng",
+          });
+          expect(daveAfterRollback.allowed).toBe(false);
+        }),
+      );
+    } finally {
+      await runtime.dispose();
+      await pglite.close();
+    }
+  });
+
+  test(
+    "non-Effect integration: entity handles + extendModel + createPgWarded + createWardedBetterAuth + reduceModel",
+    { timeout: 15_000 },
+    async () => {
+      const { user, organization: orgEntity, team } = betterAuthEntities;
+
+      // Also verify reducing BETTER_AUTH_DEFAULT_MODEL to org-only works cleanly
+      const orgOnly = reduceModel(BETTER_AUTH_DEFAULT_MODEL, {
+        omitTypes: ["group", "team"],
+      });
+      expect(orgOnly.types.map((td) => td.name)).toEqual(["user", "organization"]);
+
+      const document = entity("document", {
+        organization: r.direct(orgEntity),
+        blocked: r.direct(user),
+        viewer: r
+          .direct(user, team.member)
+          .or(orgEntity.member.from("organization"))
+          .butNot("blocked"),
+      });
+
+      const appModel = extendModel(BETTER_AUTH_DEFAULT_MODEL, { document });
+
+      const pglite = new PGlite();
+      const authz = createWardedBetterAuth(
+        await createPgWarded(appModel, { pglite, migrate: true }),
+      );
+
+      try {
+        const dbData: Record<string, unknown[]> = {
+          user: [],
+          session: [],
+          account: [],
+          verification: [],
+          organization: [],
+          member: [],
+          invitation: [],
+          team: [],
+          teamMember: [],
+        };
+
+        const auth = betterAuth({
+          baseURL: "http://localhost:3000",
+          secret: "warded-non-effect-secret-0123456789",
+          database: memoryAdapter(dbData),
+          emailAndPassword: { enabled: true },
+          plugins: [
+            organization({
+              teams: { enabled: true },
+              organizationHooks: authz.organizationHooks,
+            }),
+            authz.plugin,
+          ],
+        });
+
+        const aliceSignUp = await auth.api.signUpEmail({
+          body: { email: "alice@non-effect.test", password: "password123!", name: "Alice" },
+          returnHeaders: true,
+        });
+        const aliceHeaders = new Headers({
+          cookie: aliceSignUp.headers.get("set-cookie")?.split(";")[0] ?? "",
+        });
+
+        const bobSignUp = await auth.api.signUpEmail({
+          body: { email: "bob@non-effect.test", password: "password123!", name: "Bob" },
+          returnHeaders: true,
+        });
+        const bobHeaders = new Headers({
+          cookie: bobSignUp.headers.get("set-cookie")?.split(";")[0] ?? "",
+        });
+
+        // Alice creates an organization; authz provisions appModel + owner tuple in Postgres
+        const org = await auth.api.createOrganization({
+          body: { name: "Acme", slug: "acme" },
+          headers: aliceHeaders,
+        });
+        const orgId = org!.id;
+
+        // Set active organization on Alice's session so authz.can/allowed need no explicit tenantId
+        await auth.api.setActiveOrganization({
+          body: { organizationId: orgId },
+          headers: aliceHeaders,
+        });
+
+        // Attach a document to the organization using zero-string `.grant()`
+        await authz.write({
+          tenantId: orgId,
+          writes: [document("q4").organization.grant(orgEntity(orgId))],
+        });
+
+        const aliceSession = await auth.api.getSession({ headers: aliceHeaders });
+        const bobSession = await auth.api.getSession({ headers: bobHeaders });
+
+        // Zero-string server-side permission checks using activeOrganizationId automatically
+        const aliceCan = await authz.can(aliceSession, document("q4").viewer);
+        expect(aliceCan.allowed).toBe(true);
+
+        await expect(authz.allowed(aliceSession, document("q4").viewer)).resolves.toMatchObject({
+          allowed: true,
+        });
+
+        const aliceDocs = await authz.listObjects(aliceSession, document.viewer);
+        expect(aliceDocs.objects.map(formatObjectRef)).toEqual(["document:q4"]);
+
+        // Real Better Auth frontend client (`createAuthClient` + `wardedClient(appModel)`):
+        // zero raw fetch, zero URL strings, zero `"document:" + id` concatenation!
+        const aliceCookie = aliceHeaders.get("cookie") ?? "";
+        const authClient = createAuthClient({
+          baseURL: "http://localhost:3000",
+          fetchOptions: {
+            customFetchImpl: (input, init) => {
+              const req = new Request(input, init);
+              req.headers.set("cookie", aliceCookie);
+              return auth.handler(req);
+            },
+          },
+          plugins: [wardedClient(appModel)],
+        });
+
+        const clientCan = await authClient.authz.can(document("q4").viewer);
+        expect(clientCan.error).toBeNull();
+        expect(clientCan.data?.allowed).toBe(true);
+
+        const clientBatch = await authClient.authz.batchCan({
+          canView: document("q4").viewer,
+          isBlocked: document("q4").blocked,
+        });
+        expect(clientBatch.error).toBeNull();
+        expect(clientBatch.data?.results).toEqual({ canView: true, isBlocked: false });
+
+        const clientList = await authClient.authz.listObjects(document.viewer);
+        expect(clientList.error).toBeNull();
+        expect(clientList.data?.objects).toEqual(["document:q4"]);
+        expect(clientList.data?.ids).toEqual(["q4"]);
+
+        // Server-side Better Auth endpoint API works directly with request headers
+        const apiCheck = await auth.api.wardedCheck({
+          headers: aliceHeaders,
+          body: { object: "document:q4", relation: "viewer" },
+        });
+        expect(apiCheck.allowed).toBe(true);
+
+        // Bob is not in the org -> authz.allowed() throws Better Auth APIError("FORBIDDEN")
+        await expect(
+          authz.allowed(bobSession, document("q4").viewer, { tenantId: orgId }),
+        ).rejects.toBeInstanceOf(APIError);
+
+        // Unauthenticated request -> authz.allowed() throws Better Auth APIError("UNAUTHORIZED")
+        await expect(
+          authz.allowed(null, document("q4").viewer, { tenantId: orgId }),
+        ).rejects.toBeInstanceOf(APIError);
+
+        // Compile-time checks: invalid relations rejected on both server `authz` and frontend `authClient.authz`
+        const _typeCheck = () => {
+          authz.can(aliceSession, {
+            object: "document:q4",
+            // @ts-expect-error "owner" is not a relation on "document"
+            relation: "owner",
+          });
+          authClient.authz.can({
+            object: "document:q4",
+            // @ts-expect-error "owner" is not a relation on "document"
+            relation: "owner",
+          });
+          const unknownEntity = entity("ghost", { view: r.direct(user) });
+          // @ts-expect-error "ghost" is not part of appModel
+          authClient.authz.can(unknownEntity("1").view);
+        };
+        expect(typeof _typeCheck).toBe("function");
+      } finally {
+        await authz.dispose();
+        await pglite.close();
+      }
+    },
+  );
+});

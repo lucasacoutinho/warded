@@ -1,0 +1,30 @@
+{
+  "name": "warded-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.28.10",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "postinstall": "effect-tsgo patch --typescript --no-oxlint --skip-missing",
+    "lean:build": "cd lean && lake build",
+    "lean:verify": "cd lean && lake build && lake env lean Warded/Verify.lean",
+    "build": "tsc -b",
+    "typecheck": "tsc -b && pnpm -r --parallel run typecheck",
+    "test": "vitest run",
+    "test:conformance": "vitest run packages/warded/test/openfga-conformance.test.ts packages/warded/test/abac-conformance.test.ts",
+    "test:differential": "vitest run packages/warded/test/differential.test.ts",
+    "db:generate": "pnpm --filter @warded/pg db:generate",
+    "bench": "pnpm build && node packages/pg/scripts/bench.mts"
+  },
+  "devDependencies": {
+    "@effect/tsgo": "catalog:",
+    "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "yaml": "catalog:"
+  }
+}

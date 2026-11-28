@@ -1,0 +1,474 @@
+import { readFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { dirname, resolve } from "node:path";
+import { createWardedWebHandler, type WardedWebHandlerOptions } from "@warded/http";
+import type * as Layer from "effect/Layer";
+import YAML from "yaml";
+import {
+  checkStrict,
+  composeModularDsl,
+  formatDsl,
+  formatObjectRef,
+  formatUserRef,
+  fromOpenFgaJson,
+  listObjectsStrict,
+  listUsersStrict,
+  normalizeTuple,
+  parseDsl,
+  parseObjectRef,
+  parseUserFilter,
+  parseUserRef,
+  toOpenFgaJson,
+  validateModel,
+  WardedMemoryLive,
+  type AuthModel,
+  type OpenFgaAuthorizationModelJson,
+  type Tuple,
+  type TupleInput,
+  type Warded,
+} from "warded";
+
+export function loadAuthModelFromFiles(filePaths: readonly string[]): AuthModel {
+  if (filePaths.length === 0) {
+    throw new Error("At least one model file path is required");
+  }
+  if (filePaths.length === 1) {
+    const raw = readFileSync(filePaths[0]!, "utf8").trim();
+    if (raw.startsWith("{")) {
+      return fromOpenFgaJson(JSON.parse(raw) as OpenFgaAuthorizationModelJson);
+    }
+    return parseDsl(raw);
+  }
+  const sources = filePaths.map((p) => readFileSync(p, "utf8"));
+  return composeModularDsl(sources);
+}
+
+export function validateModelFiles(filePaths: readonly string[]): {
+  readonly valid: boolean;
+  readonly issues: readonly string[];
+  readonly model?: AuthModel;
+} {
+  try {
+    const model = loadAuthModelFromFiles(filePaths);
+    const issues = validateModel(model);
+    return { valid: issues.length === 0, issues, model };
+  } catch (err) {
+    return {
+      valid: false,
+      issues: [err instanceof Error ? err.message : String(err)],
+    };
+  }
+}
+
+export function transformModelFiles(
+  filePaths: readonly string[],
+  target: "json" | "dsl",
+): string {
+  const model = loadAuthModelFromFiles(filePaths);
+  const issues = validateModel(model);
+  if (issues.length > 0) {
+    throw new Error(`Invalid model: ${issues.join("; ")}`);
+  }
+  return target === "json" ? JSON.stringify(toOpenFgaJson(model), null, 2) : formatDsl(model);
+}
+
+interface FgaYamlTestFile {
+  readonly name?: string;
+  readonly model?: string;
+  readonly model_file?: string;
+  readonly tuples?: readonly TupleInput[];
+  readonly tests?: readonly {
+    readonly name?: string;
+    readonly check?: readonly {
+      readonly user: string;
+      readonly object: string;
+      readonly assertions: Readonly<Record<string, boolean>>;
+      readonly context?: Readonly<Record<string, unknown>>;
+      readonly contextual_tuples?: readonly TupleInput[];
+    }[];
+    readonly list_objects?: readonly {
+      readonly user: string;
+      readonly type: string;
+      readonly assertions: Readonly<Record<string, readonly string[]>>;
+      readonly context?: Readonly<Record<string, unknown>>;
+      readonly contextual_tuples?: readonly TupleInput[];
+    }[];
+    readonly list_users?: readonly {
+      readonly object: string;
+      readonly user_filter: readonly { readonly type: string; readonly relation?: string }[];
+      readonly assertions: Readonly<Record<string, readonly string[]>>;
+      readonly context?: Readonly<Record<string, unknown>>;
+      readonly contextual_tuples?: readonly TupleInput[];
+    }[];
+  }[];
+}
+
+export interface FgaTestFailure {
+  readonly testName: string;
+  readonly detail: string;
+}
+
+export interface FgaTestSummary {
+  readonly passed: number;
+  readonly failed: number;
+  readonly failures: readonly FgaTestFailure[];
+}
+
+const parseTupleInputs = (inputs?: readonly TupleInput[]): Tuple[] => {
+  const out: Tuple[] = [];
+  for (const item of inputs ?? []) {
+    const norm = normalizeTuple(item);
+    if (!norm) throw new Error(`Invalid tuple in test file: ${JSON.stringify(item)}`);
+    out.push(norm);
+  }
+  return out;
+};
+
+/**
+ * Run an OpenFGA `.fga.yaml` test file locally against Warded's verified evaluator.
+ */
+export function runFgaTestFile(yamlPath: string): FgaTestSummary {
+  const absPath = resolve(yamlPath);
+  const parsed = YAML.parse(readFileSync(absPath, "utf8")) as FgaYamlTestFile;
+  const model = parsed.model
+    ? parseDsl(parsed.model)
+    : parsed.model_file
+      ? loadAuthModelFromFiles([resolve(dirname(absPath), parsed.model_file)])
+      : (() => {
+          throw new Error("Test file must declare either 'model' or 'model_file'");
+        })();
+
+  const modelIssues = validateModel(model);
+  if (modelIssues.length > 0) {
+    return {
+      passed: 0,
+      failed: 1,
+      failures: [{ testName: "model_validation", detail: modelIssues.join("; ") }],
+    };
+  }
+
+  const storedTuples = parseTupleInputs(parsed.tuples);
+  let passed = 0;
+  let failed = 0;
+  const failures: FgaTestFailure[] = [];
+
+  for (const testCase of parsed.tests ?? []) {
+    const name = testCase.name ?? "unnamed";
+
+    for (const chk of testCase.check ?? []) {
+      const user = parseUserRef(chk.user);
+      const object = parseObjectRef(chk.object);
+      const contextual = parseTupleInputs(chk.contextual_tuples);
+      for (const [relation, expected] of Object.entries(chk.assertions)) {
+        try {
+          if (!user || !object) throw new Error(`Invalid user/object (${chk.user}, ${chk.object})`);
+          const res = checkStrict(
+            model,
+            storedTuples,
+            user,
+            object,
+            relation,
+            contextual,
+            undefined,
+            chk.context,
+          );
+          if (res.allowed === expected) {
+            passed++;
+          } else {
+            failed++;
+            failures.push({
+              testName: name,
+              detail: `check(${chk.user}, ${relation}, ${chk.object}): expected ${expected}, got ${res.allowed}`,
+            });
+          }
+        } catch (err) {
+          failed++;
+          failures.push({
+            testName: name,
+            detail: `check(${chk.user}, ${relation}, ${chk.object}) threw: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+    }
+
+    for (const lo of testCase.list_objects ?? []) {
+      const user = parseUserRef(lo.user);
+      const contextual = parseTupleInputs(lo.contextual_tuples);
+      for (const [relation, expectedList] of Object.entries(lo.assertions)) {
+        try {
+          if (!user) throw new Error(`Invalid user '${lo.user}'`);
+          const got = listObjectsStrict(
+            model,
+            storedTuples,
+            user,
+            lo.type,
+            relation,
+            contextual,
+            undefined,
+            lo.context,
+          )
+            .map(formatObjectRef)
+            .sort();
+          const exp = [...expectedList].sort();
+          if (JSON.stringify(got) === JSON.stringify(exp)) {
+            passed++;
+          } else {
+            failed++;
+            failures.push({
+              testName: name,
+              detail: `list_objects(${lo.user}, ${relation}, ${lo.type}): expected ${JSON.stringify(exp)}, got ${JSON.stringify(got)}`,
+            });
+          }
+        } catch (err) {
+          failed++;
+          failures.push({
+            testName: name,
+            detail: `list_objects(${lo.user}, ${relation}, ${lo.type}) threw: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+    }
+
+    for (const lu of testCase.list_users ?? []) {
+      const object = parseObjectRef(lu.object);
+      const contextual = parseTupleInputs(lu.contextual_tuples);
+      const filters = lu.user_filter.map((f) => {
+        const parsedFilter = parseUserFilter(
+          f.relation !== undefined ? { typeName: f.type, relation: f.relation } : { typeName: f.type },
+        );
+        if (!parsedFilter) throw new Error(`Invalid filter ${JSON.stringify(f)}`);
+        return parsedFilter;
+      });
+      for (const [relation, expectedList] of Object.entries(lu.assertions)) {
+        try {
+          if (!object) throw new Error(`Invalid object '${lu.object}'`);
+          const got = listUsersStrict(
+            model,
+            storedTuples,
+            object,
+            relation,
+            filters,
+            contextual,
+            undefined,
+            lu.context,
+          )
+            .map(formatUserRef)
+            .sort();
+          const exp = [...expectedList].sort();
+          if (JSON.stringify(got) === JSON.stringify(exp)) {
+            passed++;
+          } else {
+            failed++;
+            failures.push({
+              testName: name,
+              detail: `list_users(${lu.object}, ${relation}): expected ${JSON.stringify(exp)}, got ${JSON.stringify(got)}`,
+            });
+          }
+        } catch (err) {
+          failed++;
+          failures.push({
+            testName: name,
+            detail: `list_users(${lu.object}, ${relation}) threw: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+    }
+  }
+
+  return { passed, failed, failures };
+}
+
+async function readNodeRequestBody(req: IncomingMessage): Promise<Uint8Array | undefined> {
+  if (req.method === "GET" || req.method === "HEAD") return undefined;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer));
+  }
+  return chunks.length > 0 ? new Uint8Array(Buffer.concat(chunks)) : undefined;
+}
+
+export interface RunningWardedServer {
+  readonly url: string;
+  readonly port: number;
+  readonly close: () => Promise<void>;
+}
+
+/**
+ * Start a standalone Node HTTP server exposing Warded's OpenFGA 1.1 API + `/openapi.json` + `/health`.
+ */
+export async function startWardedNodeServer<E = never>(options?: {
+  readonly port?: number;
+  readonly host?: string;
+  readonly wardedLayer?: Layer.Layer<Warded, E>;
+  readonly webOptions?: WardedWebHandlerOptions;
+}): Promise<RunningWardedServer> {
+  const host = options?.host ?? "127.0.0.1";
+  const requestedPort = options?.port ?? 8080;
+  const webApp = createWardedWebHandler(
+    options?.wardedLayer ?? WardedMemoryLive,
+    options?.webOptions,
+  );
+
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    try {
+      const origin = `http://${req.headers.host ?? `${host}:${requestedPort}`}`;
+      const url = new URL(req.url ?? "/", origin);
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else if (v !== undefined) {
+          headers.set(k, v);
+        }
+      }
+      const body = await readNodeRequestBody(req);
+      const init: RequestInit = { method: req.method ?? "GET", headers };
+      if (body !== undefined) {
+        init.body = Buffer.from(body);
+      }
+      const webRes = await webApp.handler(new Request(url, init));
+      res.statusCode = webRes.status;
+      webRes.headers.forEach((value, key) => {
+        res.setHeader(key, value);
+      });
+      const buf = Buffer.from(await webRes.arrayBuffer());
+      res.end(buf);
+    } catch (err) {
+      res.statusCode = 500;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ code: 5000, message: err instanceof Error ? err.message : String(err) }));
+    }
+  });
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(requestedPort, host, () => resolveListen());
+  });
+
+  const addr = server.address() as AddressInfo;
+  const url = `http://${host}:${addr.port}`;
+
+  return {
+    url,
+    port: addr.port,
+    close: async () => {
+      await new Promise<void>((resolveClose, rejectClose) => {
+        server.close((err) => (err ? rejectClose(err) : resolveClose()));
+      });
+      await webApp.dispose();
+    },
+  };
+}
+
+export async function runCli(
+  argv: readonly string[],
+  io: { readonly stdout: (s: string) => void; readonly stderr: (s: string) => void } = {
+    stdout: (s) => process.stdout.write(s + "\n"),
+    stderr: (s) => process.stderr.write(s + "\n"),
+  },
+): Promise<number> {
+  const [cmd, sub, ...rest] = argv;
+
+  if (!cmd || cmd === "--help" || cmd === "-h") {
+    io.stdout(
+      [
+        "warded — Lean 4 verified OpenFGA 1.1 / Zanzibar authorization CLI",
+        "",
+        "Commands:",
+        "  warded model validate <file.fga|model.json> [...moduleFiles]",
+        "  warded model transform <file.fga|model.json> [--to json|dsl]",
+        "  warded model test <suite.fga.yaml>",
+        "  warded serve [--port 8080] [--host 127.0.0.1] [--api-key <token>] [--oidc-issuer <url>] [--oidc-audience <aud>] [--oidc-jwks-uri <url>]",
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (cmd === "model" && sub === "validate") {
+    const res = validateModelFiles(rest);
+    if (!res.valid) {
+      for (const issue of res.issues) io.stderr(`ERROR: ${issue}`);
+      return 1;
+    }
+    io.stdout(`OK: valid authorization model (${res.model!.types.length} types)`);
+    return 0;
+  }
+
+  if (cmd === "model" && sub === "transform") {
+    const toIdx = rest.indexOf("--to");
+    const target = toIdx !== -1 ? (rest[toIdx + 1] as "json" | "dsl") : "json";
+    const files = rest.filter((_, i) => i !== toIdx && i !== toIdx + 1);
+    if (target !== "json" && target !== "dsl") {
+      io.stderr(`ERROR: --to must be 'json' or 'dsl', got '${String(target)}'`);
+      return 1;
+    }
+    try {
+      io.stdout(transformModelFiles(files, target));
+      return 0;
+    } catch (err) {
+      io.stderr(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+  }
+
+  if (cmd === "model" && sub === "test") {
+    const yamlPath = rest[0];
+    if (!yamlPath) {
+      io.stderr("ERROR: specify a .fga.yaml test file");
+      return 1;
+    }
+    const summary = runFgaTestFile(yamlPath);
+    for (const f of summary.failures) {
+      io.stderr(`FAIL [${f.testName}]: ${f.detail}`);
+    }
+    io.stdout(`Assertions: ${summary.passed} passed, ${summary.failed} failed`);
+    return summary.failed === 0 ? 0 : 1;
+  }
+
+  if (cmd === "serve") {
+    const allArgs = [sub, ...rest].filter((x): x is string => x !== undefined);
+    const getFlag = (name: string): string | undefined => {
+      const idx = allArgs.indexOf(name);
+      return idx !== -1 ? allArgs[idx + 1] : undefined;
+    };
+    const port = Number.parseInt(getFlag("--port") ?? "8080", 10);
+    const host = getFlag("--host") ?? "127.0.0.1";
+    const apiKey = getFlag("--api-key");
+    const oidcIssuer = getFlag("--oidc-issuer");
+    const oidcAudience = getFlag("--oidc-audience");
+    const oidcJwksUri = getFlag("--oidc-jwks-uri");
+    const authConfig =
+      apiKey || oidcIssuer
+        ? {
+            ...(apiKey ? { preSharedKeys: [apiKey] } : {}),
+            ...(oidcIssuer
+              ? {
+                  oidc: {
+                    issuer: oidcIssuer,
+                    ...(oidcAudience ? { audience: oidcAudience } : {}),
+                    ...(oidcJwksUri ? { jwksUri: oidcJwksUri } : {}),
+                  },
+                }
+              : {}),
+          }
+        : undefined;
+    const server = await startWardedNodeServer({
+      port,
+      host,
+      ...(authConfig ? { webOptions: { auth: authConfig } } : {}),
+    });
+    io.stdout(`Warded server listening on ${server.url} (OpenAPI: ${server.url}/openapi.json)`);
+    await new Promise<void>((resolveWait) => {
+      const stop = () => {
+        void server.close().finally(resolveWait);
+      };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+    });
+    return 0;
+  }
+
+  io.stderr(`Unknown command: ${argv.join(" ")}`);
+  return 1;
+}

@@ -1,0 +1,67 @@
+{
+  "type": "diff",
+  "version": "10",
+  "dialect": "postgres",
+  "id": "9e04adfc-ad5f-400f-baf1-91776fefde18",
+  "prevIds": [
+    "02a076b9-3242-4cb3-91b4-140b5e0f1864"
+  ],
+  "footprints": [
+    {
+      "statementType": "drop_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_tuples",
+        "warded_tuples_tenant_object_rel_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_tuples_tenant_object_rel_idx",
+        "n|idx|public.warded_tuples_tenant_object_rel_idx",
+        "e|idx|public.warded_tuples_tenant_object_rel_idx",
+        "n|rel|public.warded_tuples_tenant_object_rel_idx"
+      ],
+      "reads": [
+        "e|tbl|public.warded_tuples",
+        "n|sch|public",
+        "e|col|public.warded_tuples.tenant_id",
+        "e|col|public.warded_tuples.object_type",
+        "e|col|public.warded_tuples.object_id",
+        "e|col|public.warded_tuples.relation"
+      ],
+      "sharedWrites": []
+    },
+    {
+      "statementType": "drop_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_tuples",
+        "warded_tuples_tenant_object_type_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_tuples_tenant_object_type_idx",
+        "n|idx|public.warded_tuples_tenant_object_type_idx",
+        "e|idx|public.warded_tuples_tenant_object_type_idx",
+        "n|rel|public.warded_tuples_tenant_object_type_idx"
+      ],
+      "reads": [
+        "e|tbl|public.warded_tuples",
+        "n|sch|public",
+        "e|col|public.warded_tuples.tenant_id",
+        "e|col|public.warded_tuples.object_type"
+      ],
+      "sharedWrites": []
+    }
+  ],
+  "deltas": [
+    {
+      "op": "drop",
+      "key": "indexes\u0000[\"public\",\"warded_tuples_tenant_object_rel_idx\"]"
+    },
+    {
+      "op": "drop",
+      "key": "indexes\u0000[\"public\",\"warded_tuples_tenant_object_type_idx\"]"
+    }
+  ]
+}

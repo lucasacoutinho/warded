@@ -1,0 +1,481 @@
+import { describe, expect, it, test } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
+import {
+  cel,
+  cond,
+  createWarded,
+  defineModel,
+  diffModels,
+  entity,
+  extendModel,
+  formatDsl,
+  formatObjectRef,
+  formatUserRef,
+  fromOpenFgaJson,
+  ModelParseError,
+  ModelValidationError,
+  parseDsl,
+  r,
+  reduceModel,
+  t,
+  toOpenFgaJson,
+  UnauthorizedError,
+  Warded,
+  WardedMemoryLive,
+} from "../src/index.ts";
+
+const activeGrant = cond("active_grant", {
+  params: {
+    now: t.timestamp(),
+    expires_at: t.timestamp(),
+    ip: t.ipaddress(),
+    roles: t.list(t.string()),
+  },
+  expr: (p) =>
+    p.now
+      .lt(p.expires_at)
+      .and(p.ip.inCidr("10.0.0.0/8"))
+      .and(p.roles.exists("role", (role) => role.eq("eng"))),
+});
+
+const user = entity("user");
+
+const organization = entity("organization", {
+  owner: r.direct(user),
+  admin: r.direct(user).or("owner"),
+  member: r.direct(user).or("admin"),
+});
+
+const team = entity("team", {
+  org: r.direct(organization),
+  member: r.direct(user).or(organization.admin.from("org")),
+});
+
+const document = entity("document", {
+  org: r.direct(organization),
+  team: r.direct(team),
+  blocked: r.direct(user),
+  viewer: r
+    .direct(user, user.wildcard, team.member, user.when(activeGrant))
+    .or(organization.member.from("org"))
+    .butNot("blocked"),
+});
+
+const SAAS_MODEL = defineModel({ user, organization, team, document });
+
+describe("Entity handles, typed model evolution, CEL builder, and Warded clients", () => {
+  test("produces pure JSON-serializable AuthModel identical to OpenFGA DSL & JSON", () => {
+    const roundtripped = JSON.parse(JSON.stringify(SAAS_MODEL));
+    expect(roundtripped).toEqual(SAAS_MODEL);
+
+    const dsl = formatDsl(SAAS_MODEL);
+    expect(dsl).toContain("type document");
+    expect(dsl).toContain("condition active_grant(");
+    expect(dsl).toContain("in_cidr");
+
+    const reparsedFromDsl = parseDsl(dsl);
+    expect(reparsedFromDsl.types).toEqual(SAAS_MODEL.types);
+    expect(Object.keys(reparsedFromDsl.conditions ?? {})).toEqual(["active_grant"]);
+
+    const reparsedFromJson = fromOpenFgaJson(toOpenFgaJson(SAAS_MODEL));
+    expect(reparsedFromJson.types).toEqual(SAAS_MODEL.types);
+    expect(reparsedFromJson.conditions).toEqual(SAAS_MODEL.conditions);
+  });
+
+  test("supports self-recursive entities (nested folders) and eager CEL validation", async () => {
+    expect(() =>
+      cond("broken_var", {
+        params: { now: t.timestamp() },
+        expr: "now < undeclared_expiry",
+      }),
+    ).toThrow(ModelParseError);
+
+    expect(() =>
+      cond("broken_syntax", {
+        params: { x: t.int() },
+        expr: "x ==",
+      }),
+    ).toThrow(ModelParseError);
+
+    const afterCutoff = cond("after_cutoff", {
+      params: { now: t.timestamp() },
+      expr: (p) =>
+        cel.and(p.now.gte(cel.timestamp("2026-01-01T00:00:00Z")), p.now.getFullYear().eq(2026)),
+    });
+    expect(afterCutoff.def.expression).toContain('timestamp("2026-01-01T00:00:00Z")');
+
+    const folder = entity("folder", (self) => ({
+      parent: r.direct(self),
+      viewer: r.direct(user).or(self.rel("viewer").from("parent")),
+    }));
+    const folderModel = defineModel({ user, folder });
+
+    const authz = createWarded(folderModel);
+    await authz.syncModel("acme");
+    await authz.write({
+      tenantId: "acme",
+      writes: [
+        folder("root").viewer.grant(user("alice")),
+        folder("child").parent.grant(folder("root")),
+      ],
+    });
+
+    const canViewChild = await authz.check({
+      tenantId: "acme",
+      user: user("alice"),
+      target: folder("child").viewer,
+    });
+    expect(canViewChild.allowed).toBe(true);
+  });
+
+  it.effect("runs zero-string end-to-end operations via Warded.forModel()", () =>
+    Effect.gen(function* () {
+      const authz = yield* Warded.forModel(SAAS_MODEL);
+      yield* authz.syncModel("acme");
+
+      const { consistencyToken } = yield* authz.write({
+        tenantId: "acme",
+        writes: [
+          organization("acme").owner.grant(user("alice")),
+          document("q4").org.grant(organization("acme")),
+          team("core").org.grant(organization("acme")),
+          team("core").member.grant(user("carol")),
+          document("roadmap").viewer.grant(team("core").member),
+          document("secret").viewer.grant(
+            user("bob"),
+            activeGrant({ expires_at: "2026-12-31T00:00:00Z" }),
+          ),
+        ],
+      });
+
+      // Inherited TTU + computed relation check with entity target handle
+      const aliceQ4 = yield* authz.check({
+        tenantId: "acme",
+        target: document("q4").viewer,
+        user: user("alice"),
+        minConsistencyToken: consistencyToken,
+      });
+      expect(aliceQ4.allowed).toBe(true);
+
+      // Userset indirection check via `allowed()`
+      const carolRoadmap = yield* authz.allowed({
+        tenantId: "acme",
+        target: document("roadmap").viewer,
+        user: user("carol"),
+      });
+      expect(carolRoadmap.allowed).toBe(true);
+
+      // Typed CEL condition check (satisfied vs unsatisfied)
+      const bobAllowed = yield* authz.check({
+        tenantId: "acme",
+        target: document("secret").viewer,
+        user: user("bob"),
+        context: {
+          now: "2026-06-01T00:00:00Z",
+          ip: "10.20.30.40",
+          roles: ["viewer", "eng"],
+        },
+      });
+      expect(bobAllowed.allowed).toBe(true);
+
+      const bobWrongIp = yield* authz.check({
+        tenantId: "acme",
+        target: document("secret").viewer,
+        user: user("bob"),
+        context: {
+          now: "2026-06-01T00:00:00Z",
+          ip: "192.168.1.1",
+          roles: ["eng"],
+        },
+      });
+      expect(bobWrongIp.allowed).toBe(false);
+
+      // Exclusion (`butNot("blocked")`) denies alice and causes `allowed()` to fail with UnauthorizedError
+      yield* authz.write({
+        tenantId: "acme",
+        writes: [document("q4").blocked.grant(user("alice"))],
+      });
+      const deniedErr = yield* Effect.flip(
+        authz.allowed({
+          tenantId: "acme",
+          target: document("q4").viewer,
+          user: user("alice"),
+        }),
+      );
+      expect(deniedErr).toBeInstanceOf(UnauthorizedError);
+
+      // batchCheck with entity targets
+      const batch = yield* authz.batchCheck({
+        tenantId: "acme",
+        checks: [
+          { correlationId: "c1", target: document("q4").viewer, user: user("alice") },
+          { correlationId: "c2", target: document("roadmap").viewer, user: user("carol") },
+        ],
+      });
+      expect(batch.results["c1"]).toMatchObject({ allowed: false });
+      expect(batch.results["c2"]).toMatchObject({ allowed: true });
+
+      // listObjects + streamListObjects with `target: document.viewer`
+      const listed = yield* authz.listObjects({
+        tenantId: "acme",
+        user: user("carol"),
+        target: document.viewer,
+      });
+      expect(listed.objects.map(formatObjectRef)).toEqual(["document:roadmap"]);
+
+      const streamed = yield* Stream.runCollect(
+        authz.streamListObjects({
+          tenantId: "acme",
+          user: user("carol"),
+          target: document.viewer,
+        }),
+      );
+      expect(streamed.map(formatObjectRef)).toEqual(["document:roadmap"]);
+
+      // listUsers with entity filter handles (`filters: [user]`)
+      const users = yield* authz.listUsers({
+        tenantId: "acme",
+        target: document("roadmap").viewer,
+        filters: [user],
+      });
+      expect(users.users.map(formatUserRef).sort()).toEqual(["user:alice", "user:carol"]);
+
+      // expand with entity target
+      const expanded = yield* authz.expand({
+        tenantId: "acme",
+        target: document("roadmap").viewer,
+      });
+      expect(expanded.tree.kind).toBe("difference");
+    }).pipe(Effect.provide(WardedMemoryLive)),
+  );
+
+  test("extendModel, reduceModel, and diffModels evolve schemas safely and enforce Lean O11 fail-closed", async () => {
+    const base = defineModel({ user, organization });
+
+    const billingCond = cond("same_region", {
+      params: { region: t.string(), expected: t.string() },
+      expr: (p) => p.region.eq(p.expected),
+    });
+
+    const invoice = entity("invoice", {
+      org: r.direct(organization),
+      viewer: r
+        .direct(user.when(billingCond))
+        .or(r.rel("billing_admin", { from: "org" })),
+    });
+
+    // 1. Extend base model with a new relation on `organization` + a new `invoice` entity
+    const extended = extendModel(base, {
+      organization: {
+        billing_admin: r.direct(user).or("owner"),
+      },
+      invoice,
+    });
+
+    const extDiff = diffModels(base, extended);
+    expect(extDiff.breaking).toBe(false);
+    expect(extDiff.addedTypes).toEqual(["invoice"]);
+    expect(extDiff.addedRelations).toEqual([{ typeName: "organization", relation: "billing_admin" }]);
+    expect(extDiff.addedConditions).toEqual(["same_region"]);
+
+    // 2. Reduce `SAAS_MODEL` by dropping `team` + `document.blocked` while rewriting `document.viewer`
+    const reduced = reduceModel(SAAS_MODEL, {
+      omitTypes: ["team"],
+      omitRelations: {
+        document: ["team", "blocked"],
+      },
+      replace: {
+        document: {
+          viewer: r.direct(user, user.wildcard).or(organization.member.from("org")),
+        },
+      },
+    });
+
+    const redDiff = diffModels(SAAS_MODEL, reduced);
+    expect(redDiff.breaking).toBe(true);
+    expect(redDiff.removedTypes).toEqual(["team"]);
+    expect(redDiff.removedRelations).toContainEqual({ typeName: "document", relation: "blocked" });
+    expect(redDiff.changedRewrites).toContainEqual({ typeName: "document", relation: "viewer" });
+
+    // Runtime rejection if reducing leaves a dangling reference
+    expect(() =>
+      reduceModel(SAAS_MODEL, {
+        omitTypes: ["team"],
+      } as any),
+    ).toThrow(ModelValidationError);
+
+    // 3. Live fail-closed verification (Lean O11):
+    // Grant via team#member under SAAS_MODEL, then publish `reduced` -> leftover team tuple stops granting access!
+    const authz = createWarded(SAAS_MODEL);
+    await authz.syncModel("acme");
+    await authz.write({
+      tenantId: "acme",
+      writes: [
+        team("core").member.grant(user("carol")),
+        document("roadmap").viewer.grant(team("core").member),
+        document("roadmap").viewer.grant(user("alice")),
+      ],
+    });
+    expect(
+      (await authz.check({ tenantId: "acme", user: user("carol"), target: document("roadmap").viewer }))
+        .allowed,
+    ).toBe(true);
+
+    // Publish reduced model onto the same tenant (simulating schema contraction in production)
+    await authz.raw.writeAuthorizationModel("acme", reduced).pipe(Effect.runPromise);
+
+    // Leftover team#member tuple is ignored (fail-closed!), while direct user tuple still works
+    expect(
+      (await authz.check({ tenantId: "acme", user: user("carol"), target: document("roadmap").viewer }))
+        .allowed,
+    ).toBe(false);
+    expect(
+      (await authz.check({ tenantId: "acme", user: user("alice"), target: document("roadmap").viewer }))
+        .allowed,
+    ).toBe(true);
+  });
+
+  test("plain async createWarded(model) works with zero Effect code and unwraps UnauthorizedError", async () => {
+    const authz = createWarded(SAAS_MODEL);
+    try {
+      await authz.syncModel("acme");
+      const { consistencyToken } = await authz.write({
+        tenantId: "acme",
+        writes: [
+          organization("acme").owner.grant(user("alice")),
+          document("q4").org.grant(organization("acme")),
+          document("public").viewer.grant(user.wildcard),
+        ],
+      });
+
+      const res = await authz.check({
+        tenantId: "acme",
+        target: document("q4").viewer,
+        user: user("alice"),
+        minConsistencyToken: consistencyToken,
+      });
+      expect(res.allowed).toBe(true);
+
+      const pubRes = await authz.allowed({
+        tenantId: "acme",
+        target: document("public").viewer,
+        user: user("anyone"),
+      });
+      expect(pubRes.allowed).toBe(true);
+
+      const streamed: string[] = [];
+      for await (const obj of authz.streamListObjects({
+        tenantId: "acme",
+        user: user("alice"),
+        target: document.viewer,
+      })) {
+        streamed.push(formatObjectRef(obj));
+      }
+      expect(streamed.sort()).toEqual(["document:public", "document:q4"]);
+
+      // UnauthorizedError is thrown directly (not wrapped in FiberFailure)
+      await expect(
+        authz.allowed({
+          tenantId: "acme",
+          target: document("q4").viewer,
+          user: user("intruder"),
+        }),
+      ).rejects.toBeInstanceOf(UnauthorizedError);
+    } finally {
+      await authz.dispose();
+    }
+  });
+
+  test("compile-time type checks reject invalid grants, models, reductions, and queries", () => {
+    const _typeAssertions = (
+      authz: ReturnType<typeof createWarded<typeof SAAS_MODEL>>,
+    ) => {
+      // 1. Entity `.grant(...)` rejects wrong user type and wrong condition
+      // @ts-expect-error organization#owner only allows user, not document
+      organization("acme").owner.grant(document("q4"));
+      // @ts-expect-error organization#owner does not accept a condition
+      organization("acme").owner.grant(user("alice"), activeGrant());
+      // @ts-expect-error expires_at must be a timestamp string, not number
+      document("q4").viewer.grant(user("bob"), activeGrant({ expires_at: 12345 }));
+
+      // 2. Model definition catches unknown direct target, unknown computed relation, unknown userset, unknown tupleset
+      defineModel({
+        user: {},
+        doc: {
+          // @ts-expect-error "usr" is not a defined type
+          viewer: r.direct("usr"),
+        },
+      });
+
+      defineModel({
+        user: {},
+        doc: {
+          owner: r.direct("user"),
+          // @ts-expect-error "ownr" does not exist on doc
+          viewer: r.direct("user").or("ownr"),
+        },
+      });
+
+      defineModel({
+        user: {},
+        team: { member: r.direct("user") },
+        doc: {
+          // @ts-expect-error "team#membr" is not a valid userset relation
+          viewer: r.direct("team#membr"),
+        },
+      });
+
+      defineModel({
+        user: {},
+        org: { member: r.direct("user") },
+        doc: {
+          org: r.direct("org"),
+          // @ts-expect-error "orgg" is not a relation on doc
+          viewer: r.rel("member", { from: "orgg" }),
+        },
+      });
+
+      // 3. `reduceModel` rejects dangling references at compile time
+      reduceModel(
+        SAAS_MODEL,
+        // @ts-expect-error omitting "team" leaves dangling reference in document.team & document.viewer
+        { omitTypes: ["team"] },
+      );
+
+      // 4. Typed CEL builder rejects wrong methods on parameter types
+      cond("bad_cel", {
+        params: { now: t.timestamp(), ip: t.ipaddress() },
+        expr: (p) =>
+          // @ts-expect-error timestamp does not have inCidr()
+          p.now.inCidr("10.0.0.0/8"),
+      });
+
+      // 5. Correlated check / allowed / listObjects / listUsers reject mismatches
+      authz.check({
+        tenantId: "acme",
+        object: "document:q4",
+        // @ts-expect-error "owner" does not exist on "document"
+        relation: "owner",
+        user: user("alice"),
+      });
+
+      authz.listObjects({
+        tenantId: "acme",
+        user: user("alice"),
+        type: "document",
+        // @ts-expect-error "owner" is not a relation on "document"
+        relation: "owner",
+      });
+
+      authz.listUsers({
+        tenantId: "acme",
+        target: document("q4").viewer,
+        // @ts-expect-error "ghost" is not a type in the model
+        filters: ["ghost"],
+      });
+    };
+
+    expect(typeof _typeAssertions).toBe("function");
+  });
+});

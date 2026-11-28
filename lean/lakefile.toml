@@ -1,0 +1,10 @@
+name = "warded"
+version = "0.1.0"
+defaultTargets = ["Warded", "warded-oracle"]
+
+[[lean_lib]]
+name = "Warded"
+
+[[lean_exe]]
+name = "warded-oracle"
+root = "Warded.Oracle"

@@ -1,0 +1,1022 @@
+{
+  "type": "base",
+  "version": "10",
+  "dialect": "postgres",
+  "id": "02a076b9-3242-4cb3-91b4-140b5e0f1864",
+  "prevIds": [
+    "00000000-0000-0000-0000-000000000000"
+  ],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "warded_assertions"
+      ],
+      "writes": [
+        "s|tbl|public.warded_assertions",
+        "n|tbl|public.warded_assertions",
+        "e|tbl|public.warded_assertions",
+        "n|rel|public.warded_assertions",
+        "n|type|public.warded_assertions",
+        "n|rel|public.warded_assertions_pk"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "warded_changelog"
+      ],
+      "writes": [
+        "s|tbl|public.warded_changelog",
+        "n|tbl|public.warded_changelog",
+        "e|tbl|public.warded_changelog",
+        "n|rel|public.warded_changelog",
+        "n|type|public.warded_changelog",
+        "n|rel|public.warded_changelog_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "warded_models"
+      ],
+      "writes": [
+        "s|tbl|public.warded_models",
+        "n|tbl|public.warded_models",
+        "e|tbl|public.warded_models",
+        "n|rel|public.warded_models",
+        "n|type|public.warded_models",
+        "n|rel|public.warded_models_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "warded_stores"
+      ],
+      "writes": [
+        "s|tbl|public.warded_stores",
+        "n|tbl|public.warded_stores",
+        "e|tbl|public.warded_stores",
+        "n|rel|public.warded_stores",
+        "n|type|public.warded_stores",
+        "n|rel|public.warded_stores_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "warded_tenants"
+      ],
+      "writes": [
+        "s|tbl|public.warded_tenants",
+        "n|tbl|public.warded_tenants",
+        "e|tbl|public.warded_tenants",
+        "n|rel|public.warded_tenants",
+        "n|type|public.warded_tenants",
+        "n|rel|public.warded_tenants_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "warded_tuples"
+      ],
+      "writes": [
+        "s|tbl|public.warded_tuples",
+        "n|tbl|public.warded_tuples",
+        "e|tbl|public.warded_tuples",
+        "n|rel|public.warded_tuples",
+        "n|type|public.warded_tuples",
+        "n|rel|public.warded_tuples_pk"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_changelog",
+        "warded_changelog_tenant_seq_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_changelog_tenant_seq_idx",
+        "n|idx|public.warded_changelog_tenant_seq_idx",
+        "e|idx|public.warded_changelog_tenant_seq_idx",
+        "n|rel|public.warded_changelog_tenant_seq_idx"
+      ],
+      "reads": [
+        "n|tbl|public.warded_changelog",
+        "n|sch|public",
+        "n|col|public.warded_changelog.tenant_id",
+        "n|col|public.warded_changelog.sequence"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_changelog",
+        "warded_changelog_tenant_type_seq_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_changelog_tenant_type_seq_idx",
+        "n|idx|public.warded_changelog_tenant_type_seq_idx",
+        "e|idx|public.warded_changelog_tenant_type_seq_idx",
+        "n|rel|public.warded_changelog_tenant_type_seq_idx"
+      ],
+      "reads": [
+        "n|tbl|public.warded_changelog",
+        "n|sch|public",
+        "n|col|public.warded_changelog.tenant_id",
+        "n|col|public.warded_changelog.object_type",
+        "n|col|public.warded_changelog.sequence"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_models",
+        "warded_models_tenant_id_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_models_tenant_id_idx",
+        "n|idx|public.warded_models_tenant_id_idx",
+        "e|idx|public.warded_models_tenant_id_idx",
+        "n|rel|public.warded_models_tenant_id_idx"
+      ],
+      "reads": [
+        "n|tbl|public.warded_models",
+        "n|sch|public",
+        "n|col|public.warded_models.tenant_id",
+        "n|col|public.warded_models.id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_stores",
+        "warded_stores_name_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_stores_name_idx",
+        "n|idx|public.warded_stores_name_idx",
+        "e|idx|public.warded_stores_name_idx",
+        "n|rel|public.warded_stores_name_idx"
+      ],
+      "reads": [
+        "n|tbl|public.warded_stores",
+        "n|sch|public",
+        "n|col|public.warded_stores.name"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_tuples",
+        "warded_tuples_tenant_object_rel_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_tuples_tenant_object_rel_idx",
+        "n|idx|public.warded_tuples_tenant_object_rel_idx",
+        "e|idx|public.warded_tuples_tenant_object_rel_idx",
+        "n|rel|public.warded_tuples_tenant_object_rel_idx"
+      ],
+      "reads": [
+        "n|tbl|public.warded_tuples",
+        "n|sch|public",
+        "n|col|public.warded_tuples.tenant_id",
+        "n|col|public.warded_tuples.object_type",
+        "n|col|public.warded_tuples.object_id",
+        "n|col|public.warded_tuples.relation"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_tuples",
+        "warded_tuples_tenant_object_type_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_tuples_tenant_object_type_idx",
+        "n|idx|public.warded_tuples_tenant_object_type_idx",
+        "e|idx|public.warded_tuples_tenant_object_type_idx",
+        "n|rel|public.warded_tuples_tenant_object_type_idx"
+      ],
+      "reads": [
+        "n|tbl|public.warded_tuples",
+        "n|sch|public",
+        "n|col|public.warded_tuples.tenant_id",
+        "n|col|public.warded_tuples.object_type"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_tuples",
+        "warded_tuples_tenant_user_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_tuples_tenant_user_idx",
+        "n|idx|public.warded_tuples_tenant_user_idx",
+        "e|idx|public.warded_tuples_tenant_user_idx",
+        "n|rel|public.warded_tuples_tenant_user_idx"
+      ],
+      "reads": [
+        "n|tbl|public.warded_tuples",
+        "n|sch|public",
+        "n|col|public.warded_tuples.tenant_id",
+        "n|col|public.warded_tuples.user_raw"
+      ]
+    }
+  ],
+  "ddl": [
+    {
+      "schema": "public",
+      "name": "warded_assertions",
+      "isRlsEnabled": false,
+      "entityType": "tables"
+    },
+    {
+      "schema": "public",
+      "name": "warded_changelog",
+      "isRlsEnabled": false,
+      "entityType": "tables"
+    },
+    {
+      "schema": "public",
+      "name": "warded_models",
+      "isRlsEnabled": false,
+      "entityType": "tables"
+    },
+    {
+      "schema": "public",
+      "name": "warded_stores",
+      "isRlsEnabled": false,
+      "entityType": "tables"
+    },
+    {
+      "schema": "public",
+      "name": "warded_tenants",
+      "isRlsEnabled": false,
+      "entityType": "tables"
+    },
+    {
+      "schema": "public",
+      "name": "warded_tuples",
+      "isRlsEnabled": false,
+      "entityType": "tables"
+    },
+    {
+      "schema": "public",
+      "table": "warded_assertions",
+      "name": "tenant_id",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_assertions",
+      "name": "model_id",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_assertions",
+      "name": "assertions_json",
+      "type": "jsonb",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_assertions",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "sequence",
+      "type": "bigserial",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "tenant_id",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "operation",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "object_type",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "object_id",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "relation",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "user_raw",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "condition_name",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "condition_context",
+      "type": "jsonb",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_models",
+      "name": "id",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_models",
+      "name": "tenant_id",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_models",
+      "name": "model_json",
+      "type": "jsonb",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_models",
+      "name": "dsl",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_models",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_stores",
+      "name": "id",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_stores",
+      "name": "name",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_stores",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_stores",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tenants",
+      "name": "tenant_id",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tenants",
+      "name": "version",
+      "type": "bigint",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "0",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tenants",
+      "name": "updated_at",
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "tenant_id",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "object_type",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "object_id",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "relation",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "user_raw",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "condition_name",
+      "type": "text",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "condition_context",
+      "type": "jsonb",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "created_at",
+      "type": "timestamp with time zone",
+      "typeSchema": null,
+      "notNull": true,
+      "dimensions": 0,
+      "default": "now()",
+      "generated": null,
+      "identity": null,
+      "entityType": "columns"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "warded_changelog_tenant_seq_idx",
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "tenant_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "sequence",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "entityType": "indexes"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "warded_changelog_tenant_type_seq_idx",
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "tenant_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "object_type",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "sequence",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "entityType": "indexes"
+    },
+    {
+      "schema": "public",
+      "table": "warded_models",
+      "name": "warded_models_tenant_id_idx",
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "tenant_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "entityType": "indexes"
+    },
+    {
+      "schema": "public",
+      "table": "warded_stores",
+      "name": "warded_stores_name_idx",
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "name",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "entityType": "indexes"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "warded_tuples_tenant_object_rel_idx",
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "tenant_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "object_type",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "object_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "relation",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "entityType": "indexes"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "warded_tuples_tenant_object_type_idx",
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "tenant_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "object_type",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "entityType": "indexes"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "warded_tuples_tenant_user_idx",
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "tenant_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "user_raw",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "entityType": "indexes"
+    },
+    {
+      "schema": "public",
+      "table": "warded_assertions",
+      "name": "warded_assertions_pk",
+      "columns": [
+        "tenant_id",
+        "model_id"
+      ],
+      "nameExplicit": true,
+      "entityType": "pks"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tuples",
+      "name": "warded_tuples_pk",
+      "columns": [
+        "tenant_id",
+        "object_type",
+        "object_id",
+        "relation",
+        "user_raw"
+      ],
+      "nameExplicit": true,
+      "entityType": "pks"
+    },
+    {
+      "schema": "public",
+      "table": "warded_changelog",
+      "name": "warded_changelog_pkey",
+      "columns": [
+        "sequence"
+      ],
+      "nameExplicit": false,
+      "entityType": "pks"
+    },
+    {
+      "schema": "public",
+      "table": "warded_models",
+      "name": "warded_models_pkey",
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "entityType": "pks"
+    },
+    {
+      "schema": "public",
+      "table": "warded_stores",
+      "name": "warded_stores_pkey",
+      "columns": [
+        "id"
+      ],
+      "nameExplicit": false,
+      "entityType": "pks"
+    },
+    {
+      "schema": "public",
+      "table": "warded_tenants",
+      "name": "warded_tenants_pkey",
+      "columns": [
+        "tenant_id"
+      ],
+      "nameExplicit": false,
+      "entityType": "pks"
+    }
+  ]
+}

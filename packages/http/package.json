@@ -1,0 +1,55 @@
+{
+  "name": "@warded/http",
+  "version": "0.1.0",
+  "description": "OpenFGA 1.1 compatible Effect v4 HttpApi server, OpenAPI 3.1 spec, OIDC/JWKS auth, and typed client for Warded.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lucasacoutinho/warded.git",
+    "directory": "packages/http"
+  },
+  "homepage": "https://github.com/lucasacoutinho/warded#readme",
+  "bugs": {
+    "url": "https://github.com/lucasacoutinho/warded/issues"
+  },
+  "keywords": [
+    "warded",
+    "openfga",
+    "http",
+    "openapi",
+    "jwks",
+    "oidc",
+    "effect"
+  ],
+  "files": [
+    "lib",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/index.js",
+      "default": "./lib/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "effect": "catalog:",
+    "warded": "workspace:*"
+  },
+  "devDependencies": {
+    "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

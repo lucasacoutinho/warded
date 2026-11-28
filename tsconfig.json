@@ -1,0 +1,10 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/warded" },
+    { "path": "./packages/pg" },
+    { "path": "./packages/http" },
+    { "path": "./packages/better-auth" },
+    { "path": "./packages/cli" }
+  ]
+}

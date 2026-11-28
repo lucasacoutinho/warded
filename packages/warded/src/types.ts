@@ -1,0 +1,264 @@
+export interface ObjectRef {
+  readonly typeName: string;
+  readonly id: string;
+}
+
+export type UserRef =
+  | { readonly kind: "direct"; readonly ref: ObjectRef }
+  | { readonly kind: "wildcard"; readonly typeName: string }
+  | { readonly kind: "userset"; readonly object: ObjectRef; readonly relation: string };
+
+export interface TupleCondition {
+  readonly name: string;
+  readonly context?: Readonly<Record<string, unknown>>;
+}
+
+export interface Tuple {
+  readonly object: ObjectRef;
+  readonly relation: string;
+  readonly user: UserRef;
+  readonly condition?: TupleCondition;
+}
+
+export interface TenantTuple {
+  readonly tenantId: string;
+  readonly tuple: Tuple;
+}
+
+export type DirectRestriction =
+  | { readonly kind: "direct"; readonly typeName: string; readonly conditionName?: string }
+  | { readonly kind: "wildcard"; readonly typeName: string; readonly conditionName?: string }
+  | {
+      readonly kind: "userset";
+      readonly typeName: string;
+      readonly relation: string;
+      readonly conditionName?: string;
+    };
+
+export type UsersetExpr =
+  | { readonly kind: "this" }
+  | { readonly kind: "computed"; readonly relation: string }
+  | { readonly kind: "ttu"; readonly tupleset: string; readonly computedUserset: string }
+  | { readonly kind: "union"; readonly lhs: UsersetExpr; readonly rhs: UsersetExpr }
+  | { readonly kind: "intersection"; readonly lhs: UsersetExpr; readonly rhs: UsersetExpr }
+  | { readonly kind: "exclusion"; readonly base: UsersetExpr; readonly subtract: UsersetExpr };
+
+export interface RelationDef {
+  readonly name: string;
+  readonly rewrite: UsersetExpr;
+  readonly directRestrictions: readonly DirectRestriction[];
+}
+
+export interface TypeDef {
+  readonly name: string;
+  readonly relations: readonly RelationDef[];
+}
+
+export interface ConditionParamType {
+  readonly typeName: string;
+  readonly genericTypes?: readonly ConditionParamType[];
+}
+
+export interface ConditionDef {
+  readonly name: string;
+  readonly parameters: Readonly<Record<string, ConditionParamType>>;
+  readonly expression: string;
+}
+
+export interface AuthModel {
+  readonly types: readonly TypeDef[];
+  readonly conditions?: Readonly<Record<string, ConditionDef>>;
+}
+
+export interface ModelRecord {
+  readonly id: string;
+  readonly tenantId: string;
+  readonly model: AuthModel;
+  readonly dsl?: string;
+  readonly createdAt: string;
+}
+
+export interface StoreRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type ConsistencyPreference = "UNSPECIFIED" | "MINIMIZE_LATENCY" | "HIGHER_CONSISTENCY";
+
+export interface CheckNode {
+  readonly object: ObjectRef;
+  readonly relation: string;
+}
+
+/** Result of evaluating a tuple condition against runtime context. */
+export type CondOutcome = "satisfied" | "unsatisfied" | "error";
+
+export type CondEval = (tuple: Tuple) => CondOutcome;
+
+/**
+ * 5-valued Kleene cycle-, depth-, and condition-error-aware check outcome.
+ * Mirrors `Warded.CheckOutcome` in `lean/Warded/Types.lean`.
+ */
+export type CheckOutcome = "allowed" | "denied" | "cycle" | "depthExceeded" | "conditionError";
+
+export type ExpandTree =
+  | { readonly kind: "leaf"; readonly users: readonly UserRef[] }
+  | { readonly kind: "computed"; readonly relation: string }
+  | {
+      readonly kind: "ttu";
+      readonly tupleset: string;
+      readonly computedUserset: string;
+      readonly targets: readonly ObjectRef[];
+    }
+  | { readonly kind: "union"; readonly lhs: ExpandTree; readonly rhs: ExpandTree }
+  | { readonly kind: "intersection"; readonly lhs: ExpandTree; readonly rhs: ExpandTree }
+  | { readonly kind: "difference"; readonly base: ExpandTree; readonly subtract: ExpandTree };
+
+export interface UserFilter {
+  readonly typeName: string;
+  readonly relation?: string;
+}
+
+export interface TupleInput {
+  readonly user: string | UserRef;
+  readonly relation: string;
+  readonly object: string | ObjectRef;
+  readonly condition?: TupleCondition;
+}
+
+export type TupleChangeOperation = "TUPLE_OPERATION_WRITE" | "TUPLE_OPERATION_DELETE";
+
+export interface TupleChange {
+  readonly sequence: number;
+  readonly operation: TupleChangeOperation;
+  readonly tuple: Tuple;
+  readonly timestamp: string;
+}
+
+export interface AssertionInput {
+  readonly user: string | UserRef;
+  readonly relation: string;
+  readonly object: string | ObjectRef;
+  readonly expectation: boolean;
+  readonly contextualTuples?: readonly TupleInput[];
+  readonly context?: Readonly<Record<string, unknown>>;
+}
+
+export interface AssertionResult {
+  readonly assertion: AssertionInput;
+  readonly passed: boolean;
+  readonly actual?: boolean;
+  readonly error?: string;
+}
+
+export const objectRefEq = (a: ObjectRef, b: ObjectRef): boolean =>
+  a.typeName === b.typeName && a.id === b.id;
+
+export const userRefEq = (a: UserRef, b: UserRef): boolean => {
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "direct":
+      return objectRefEq(a.ref, (b as Extract<UserRef, { kind: "direct" }>).ref);
+    case "wildcard":
+      return a.typeName === (b as Extract<UserRef, { kind: "wildcard" }>).typeName;
+    case "userset": {
+      const other = b as Extract<UserRef, { kind: "userset" }>;
+      return objectRefEq(a.object, other.object) && a.relation === other.relation;
+    }
+  }
+};
+
+/**
+ * Tuple key equality matches OpenFGA's primary key `(object, relation, user)`:
+ * only one tuple per `(object, relation, user)` may exist in a store regardless of condition.
+ */
+export const tupleKeyEq = (a: Tuple, b: Tuple): boolean =>
+  objectRefEq(a.object, b.object) && a.relation === b.relation && userRefEq(a.user, b.user);
+
+export const tupleEq = (a: Tuple, b: Tuple): boolean =>
+  tupleKeyEq(a, b) && (a.condition?.name ?? undefined) === (b.condition?.name ?? undefined);
+
+export const formatObjectRef = (ref: ObjectRef): string => `${ref.typeName}:${ref.id}`;
+
+export const formatUserRef = (ref: UserRef): string => {
+  switch (ref.kind) {
+    case "direct":
+      return formatObjectRef(ref.ref);
+    case "wildcard":
+      return `${ref.typeName}:*`;
+    case "userset":
+      return `${formatObjectRef(ref.object)}#${ref.relation}`;
+  }
+};
+
+export const parseObjectRef = (raw: string): ObjectRef | undefined => {
+  const idx = raw.indexOf(":");
+  if (idx <= 0 || idx === raw.length - 1) return undefined;
+  if (raw.includes("#")) return undefined;
+  const typeName = raw.slice(0, idx);
+  const id = raw.slice(idx + 1);
+  if (id === "*" || typeName.includes(":") || id.includes(":")) return undefined;
+  return { typeName, id };
+};
+
+export const parseUserRef = (raw: string): UserRef | undefined => {
+  const hashIdx = raw.indexOf("#");
+  if (hashIdx !== -1) {
+    const objPart = raw.slice(0, hashIdx);
+    const relation = raw.slice(hashIdx + 1);
+    if (!relation || relation.includes("#") || relation.includes(":")) return undefined;
+    const obj = parseObjectRef(objPart);
+    if (!obj) return undefined;
+    return { kind: "userset", object: obj, relation };
+  }
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx <= 0 || colonIdx === raw.length - 1) return undefined;
+  const typeName = raw.slice(0, colonIdx);
+  const id = raw.slice(colonIdx + 1);
+  if (typeName.includes(":") || id.includes(":")) return undefined;
+  if (id === "*") {
+    return { kind: "wildcard", typeName };
+  }
+  return { kind: "direct", ref: { typeName, id } };
+};
+
+export const parseUserFilter = (raw: string | UserFilter): UserFilter | undefined => {
+  if (typeof raw !== "string") return raw;
+  const hashIdx = raw.indexOf("#");
+  if (hashIdx === -1) {
+    return raw.length > 0 ? { typeName: raw } : undefined;
+  }
+  const typeName = raw.slice(0, hashIdx);
+  const relation = raw.slice(hashIdx + 1);
+  if (!typeName || !relation) return undefined;
+  return { typeName, relation };
+};
+
+export const normalizeObjectRef = (input: string | ObjectRef): ObjectRef | undefined =>
+  typeof input === "string" ? parseObjectRef(input) : { typeName: input.typeName, id: input.id };
+
+export const normalizeUserRef = (input: string | UserRef): UserRef | undefined => {
+  if (typeof input === "string") return parseUserRef(input);
+  if (input.kind === "direct") {
+    return { kind: "direct", ref: { typeName: input.ref.typeName, id: input.ref.id } };
+  }
+  if (input.kind === "wildcard") {
+    return { kind: "wildcard", typeName: input.typeName };
+  }
+  return {
+    kind: "userset",
+    object: { typeName: input.object.typeName, id: input.object.id },
+    relation: input.relation,
+  };
+};
+
+export const normalizeTuple = (input: TupleInput): Tuple | undefined => {
+  const object = normalizeObjectRef(input.object);
+  const user = normalizeUserRef(input.user);
+  if (!object || !user || !input.relation) return undefined;
+  return input.condition !== undefined
+    ? { object, relation: input.relation, user, condition: input.condition }
+    : { object, relation: input.relation, user };
+};
