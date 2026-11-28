@@ -1,7 +1,5 @@
 import { DrizzlePostgresClient as DrizzleDefaultClient } from "drizzle-orm/postgres/client/effect";
 import { DrizzlePostgresClient as DrizzlePgliteClient } from "drizzle-orm/postgres/client/effect/pglite";
-
-export type PGliteInstance = Parameters<typeof DrizzlePgliteClient.layer>[0];
 import * as PgDrizzle from "drizzle-orm/postgres/effect";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -23,6 +21,8 @@ import {
   WardedPgRlsLive,
 } from "./store.ts";
 
+export type PGliteInstance = Parameters<typeof DrizzlePgliteClient.layer>[0];
+
 export interface PgWardedBaseOptions {
   /** Run Drizzle SQL migrations automatically during `createPgWarded`. Defaults to `false`. */
   readonly migrate?: boolean;
@@ -30,10 +30,11 @@ export interface PgWardedBaseOptions {
   readonly migrationsFolder?: string;
   /**
    * Wrap every tenant query in a transaction binding `app.tenant_id` via `set_config`
-   * so Postgres Row-Level Security policies apply under non-superuser roles.
+   * so Postgres Row-Level Security policies apply under non-superuser roles (and table
+   * owners once `enableTenantRls` applies `FORCE ROW LEVEL SECURITY`).
    */
   readonly enforceRls?: boolean;
-  /** Apply Warded's Postgres Row-Level Security policies on startup (`enableTenantRls`). */
+  /** Apply Warded's Postgres Row-Level Security policies on startup (`enableTenantRls`, requires table owner). */
   readonly enableRls?: boolean;
 }
 
@@ -46,7 +47,7 @@ export interface PgWardedUrlOptions extends PgWardedBaseOptions {
 }
 
 export interface PgWardedPgliteOptions extends PgWardedBaseOptions {
-  /** Existing PGlite instance (ideal for local dev, tests, and embedded Postgres). */
+  /** Existing PGlite instance for local development, tests, or embedded Postgres. */
   readonly pglite: PGliteInstance;
 }
 

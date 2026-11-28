@@ -455,4 +455,83 @@ describe("@warded/http (OpenFGA-compatible Effect HttpApi + OpenAPI 3.1 + Client
       await app.dispose();
     }
   });
+
+  test("hardens HTTP boundaries: OIDC 503 outage, config validation, batch cap, and strict query parsing", async () => {
+    // Reject empty pre-shared keys and insecure non-HTTPS OIDC issuer
+    expect(() =>
+      createWardedWebHandler(WardedMemoryLive, { auth: { preSharedKeys: ["  "] } }),
+    ).toThrow();
+    expect(() =>
+      createWardedWebHandler(WardedMemoryLive, {
+        auth: { oidc: { issuer: "http://insecure.test", audience: "warded" } },
+      }),
+    ).toThrow();
+
+    // OIDC discovery outage returns 503 Service Unavailable (not misleading 401)
+    const authErrors: string[] = [];
+    const outageApp = createWardedWebHandler(WardedMemoryLive, {
+      disableLogger: true,
+      auth: {
+        oidc: {
+          issuer: "https://down.example.test",
+          audience: "warded-api",
+          fetch: (async () => new Response("down", { status: 502 })) as typeof fetch,
+        },
+        onAuthError: (ev) => authErrors.push(ev.kind),
+      },
+    });
+    try {
+      const b64url = (obj: unknown) =>
+        Buffer.from(JSON.stringify(obj)).toString("base64url");
+      const sampleJwt = `${b64url({ alg: "ES256", typ: "JWT", kid: "k-1" })}.${b64url({
+        iss: "https://down.example.test",
+        aud: "warded-api",
+        exp: Math.floor(Date.now() / 1000) + 300,
+      })}.AAAA`;
+      const res = await outageApp.handler(
+        new Request("http://warded.local/stores", {
+          headers: { authorization: `Bearer ${sampleJwt}` },
+        }),
+      );
+      expect(res.status).toBe(503);
+      expect(authErrors).toContain("oidc_unavailable");
+    } finally {
+      await outageApp.dispose();
+    }
+
+    // Strict query pagination and batch check size cap (max 100)
+    const app = createWardedWebHandler(WardedMemoryLive, { disableLogger: true });
+    try {
+      const badPageRes = await app.handler(new Request("http://warded.local/stores?page_size=abc"));
+      expect(badPageRes.status).toBe(400);
+
+      const badTokenRes = await app.handler(
+        new Request("http://warded.local/stores?continuation_token=notanumber"),
+      );
+      expect(badTokenRes.status).toBe(400);
+
+      const storeRes = await app.handler(
+        new Request("http://warded.local/stores", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name: "CapStore" }),
+        }),
+      );
+      const { id: storeId } = (await storeRes.json()) as { id: string };
+      const tooManyChecks = Array.from({ length: 101 }, (_, i) => ({
+        correlation_id: `c${i}`,
+        tuple_key: { user: "user:a", relation: "viewer", object: "doc:1" },
+      }));
+      const capRes = await app.handler(
+        new Request(`http://warded.local/stores/${storeId}/batch-check`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ checks: tooManyChecks }),
+        }),
+      );
+      expect(capRes.status).toBe(400);
+    } finally {
+      await app.dispose();
+    }
+  });
 });

@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import { CheckCache } from "./cache.ts";
 import {
@@ -45,6 +46,7 @@ import {
   ModelStore,
   StoreRegistry,
   TupleStore,
+  WardedBackendFastPath,
   type ListStoresOptions,
   type PaginationOptions,
   type ReadChangesOptions,
@@ -53,6 +55,7 @@ import {
 import {
   formatObjectRef,
   formatUserRef,
+  isValidRefSegment,
   normalizeObjectRef,
   normalizeTuple,
   normalizeUserRef,
@@ -200,7 +203,7 @@ export interface WardedServiceShape {
     options?: ListStoresOptions,
   ) => Effect.Effect<
     { readonly stores: readonly StoreRecord[]; readonly continuationToken?: string },
-    StoreError
+    WardedValidationError | StoreError
   >;
   readonly deleteStore: (storeId: string) => Effect.Effect<boolean, StoreError>;
   readonly writeAuthorizationModel: (
@@ -220,7 +223,7 @@ export interface WardedServiceShape {
     pagination?: PaginationOptions,
   ) => Effect.Effect<
     { readonly models: readonly ModelRecord[]; readonly continuationToken?: string },
-    StoreError
+    WardedValidationError | StoreError
   >;
   readonly getModel: (
     tenantId: string,
@@ -242,7 +245,7 @@ export interface WardedServiceShape {
     req: ReadChangesRequest,
   ) => Effect.Effect<
     { readonly changes: readonly TupleChange[]; readonly continuationToken?: string },
-    StoreError
+    WardedValidationError | StoreError
   >;
   readonly check: (
     req: CheckRequest,
@@ -310,88 +313,197 @@ export class Warded extends Context.Service<Warded, WardedServiceShape>()("warde
     Effect.map(Warded, (service) => service.forModel(model));
 }
 
+const parseTupleInputs = (
+  inputs: readonly TupleInput[] | undefined,
+  errorCode: 2000 | 2027,
+  label: string,
+): Tuple[] | WardedValidationError => {
+  if (!inputs || inputs.length === 0) return [];
+  const out: Tuple[] = new Array(inputs.length);
+  for (let i = 0; i < inputs.length; i++) {
+    const item = inputs[i]!;
+    const tuple = normalizeTuple(item);
+    if (!tuple) {
+      return new WardedValidationError({
+        code: errorCode,
+        message: `Invalid ${label}: ${JSON.stringify(item)}`,
+      });
+    }
+    out[i] = tuple;
+  }
+  return out;
+};
+
 const parseContextual = (
   inputs?: readonly TupleInput[],
-): Effect.Effect<readonly Tuple[], WardedValidationError> =>
-  Effect.try({
-    try: () => {
-      if (!inputs || inputs.length === 0) return [];
-      return inputs.map((item) => {
-        const tuple = normalizeTuple(item);
-        if (!tuple) {
-          throw new WardedValidationError({
-            code: 2027,
-            message: `Invalid contextual tuple: ${JSON.stringify(item)}`,
-          });
-        }
-        return tuple;
-      });
-    },
-    catch: (e) =>
-      e instanceof WardedValidationError
-        ? e
-        : new WardedValidationError({ code: 2027, message: String(e) }),
-  });
+): Effect.Effect<readonly Tuple[], WardedValidationError> => {
+  const res = parseTupleInputs(inputs, 2027, "contextual tuple");
+  return res instanceof WardedValidationError ? Effect.fail(res) : Effect.succeed(res);
+};
 
-const parseWriteTuples = (
-  inputs?: readonly TupleInput[],
-): Effect.Effect<readonly Tuple[], WardedValidationError> =>
-  Effect.try({
-    try: () => {
-      if (!inputs || inputs.length === 0) return [];
-      return inputs.map((item) => {
-        const tuple = normalizeTuple(item);
-        if (!tuple) {
-          throw new WardedValidationError({
-            code: 2000,
-            message: `Invalid tuple: ${JSON.stringify(item)}`,
-          });
-        }
-        return tuple;
-      });
-    },
-    catch: (e) =>
-      e instanceof WardedValidationError
-        ? e
-        : new WardedValidationError({ code: 2000, message: String(e) }),
+const mapUnexpectedEvalError = (
+  e: unknown,
+): WardedValidationError | ResolutionTooComplexError | StoreError => {
+  if (
+    e instanceof WardedValidationError ||
+    e instanceof ResolutionTooComplexError ||
+    e instanceof StoreError
+  ) {
+    return e;
+  }
+  return new StoreError({
+    message: `Unexpected authorization evaluation error: ${e instanceof Error ? e.message : String(e)}`,
+    cause: e,
   });
+};
 
 const wrapEvalErrors = <A>(
   fn: () => A,
-): Effect.Effect<A, WardedValidationError | ResolutionTooComplexError> =>
+): Effect.Effect<A, WardedValidationError | ResolutionTooComplexError | StoreError> =>
   Effect.try({
     try: fn,
-    catch: (e) => {
-      if (e instanceof WardedValidationError || e instanceof ResolutionTooComplexError) {
-        return e;
-      }
-      return new WardedValidationError({ code: 2000, message: String(e) });
-    },
+    catch: mapUnexpectedEvalError,
   });
 
 const hasRuntimeContext = (ctx?: Readonly<Record<string, unknown>>): boolean =>
   ctx !== undefined && Object.keys(ctx).length > 0;
+
+interface PreparedCheckRequest {
+  readonly tenantId: string;
+  readonly user: UserRef;
+  readonly object: ObjectRef;
+  readonly relation: string;
+  readonly userRaw: string;
+  readonly objectRaw: string;
+  readonly contextual: readonly Tuple[];
+  readonly context?: Readonly<Record<string, unknown>>;
+  readonly modelId?: string;
+  readonly minConsistencyToken?: number;
+  readonly maxDepth: number;
+  readonly canCache: boolean;
+}
+
+const prepareCheckRequest = (req: CheckRequest): PreparedCheckRequest | WardedValidationError => {
+  const user = normalizeUserRef(req.user);
+  const object = normalizeObjectRef(req.object);
+  if (!user || !object || !isValidRefSegment(req.relation)) {
+    return new WardedValidationError({
+      code: 2000,
+      message: `Invalid check request tuple (${String(req.user)}, ${req.relation}, ${String(req.object)})`,
+    });
+  }
+  if (
+    req.minConsistencyToken !== undefined &&
+    (!Number.isSafeInteger(req.minConsistencyToken) || req.minConsistencyToken < 0)
+  ) {
+    return new WardedValidationError({
+      code: 2000,
+      message: `Invalid minConsistencyToken '${String(req.minConsistencyToken)}'`,
+    });
+  }
+  const contextual = parseTupleInputs(req.contextualTuples, 2027, "contextual tuple");
+  if (contextual instanceof WardedValidationError) return contextual;
+
+  const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
+  const bypassCache = req.consistency === "HIGHER_CONSISTENCY";
+  const canCache = !bypassCache && contextual.length === 0 && !hasRuntimeContext(req.context);
+  return {
+    tenantId: req.tenantId,
+    user,
+    object,
+    relation: req.relation,
+    userRaw: formatUserRef(user),
+    objectRaw: formatObjectRef(object),
+    contextual,
+    ...(req.context !== undefined ? { context: req.context } : {}),
+    ...(req.modelId !== undefined ? { modelId: req.modelId } : {}),
+    ...(req.minConsistencyToken !== undefined ? { minConsistencyToken: req.minConsistencyToken } : {}),
+    maxDepth,
+    canCache,
+  };
+};
+
+const verifyMinConsistency = (
+  version: number,
+  minConsistencyToken?: number,
+): WardedValidationError | undefined => {
+  if (minConsistencyToken !== undefined && version < minConsistencyToken) {
+    return new WardedValidationError({
+      code: 2000,
+      message: `Store consistency token (${version}) is behind requested minConsistencyToken (${minConsistencyToken})`,
+    });
+  }
+  return undefined;
+};
+
+const modelNotFoundError = (tenantId: string, modelId?: string): WardedValidationError =>
+  new WardedValidationError({
+    code: 2000,
+    message: modelId
+      ? `Authorization model '${modelId}' not found for tenant '${tenantId}'`
+      : `No authorization model registered for tenant '${tenantId}'`,
+  });
+
+const validateWritesAgainstModel = (
+  model: AuthModel,
+  writes: readonly Tuple[],
+): WardedValidationError | StoreError | undefined => {
+  try {
+    for (let i = 0; i < writes.length; i++) {
+      validateTupleAgainstModel(model, writes[i]!, 2000);
+    }
+    return undefined;
+  } catch (e) {
+    if (e instanceof WardedValidationError || e instanceof StoreError) return e;
+    return new StoreError({
+      message: `Unexpected error validating tuples: ${e instanceof Error ? e.message : String(e)}`,
+      cause: e,
+    });
+  }
+};
 
 export const makeWardedService = Effect.gen(function* () {
   const storeRegistry = yield* StoreRegistry;
   const tupleStore = yield* TupleStore;
   const modelStore = yield* ModelStore;
   const assertionsStore = yield* AssertionsStore;
+  const fastPath = Option.getOrUndefined(yield* Effect.serviceOption(WardedBackendFastPath));
+
   const cache = new CheckCache();
-  // Authorization models are immutable by `(tenantId, modelId)`, safe to cache across requests.
-  const immutableModelCache = new Map<string, ModelRecord>();
+  // Authorization models are immutable by `(tenantId, modelId)`.
+  const immutableModelCache = new Map<string, Map<string, ModelRecord>>();
+  let cachedModelCount = 0;
+
+  const getCachedModel = (tenantId: string, modelId: string): ModelRecord | undefined =>
+    immutableModelCache.get(tenantId)?.get(modelId);
+
   const cacheModelRecord = (record: ModelRecord): void => {
-    const key = `${record.tenantId}\0${record.id}`;
-    if (immutableModelCache.size >= 2048 && !immutableModelCache.has(key)) {
-      const oldest = immutableModelCache.keys().next().value;
-      if (oldest !== undefined) immutableModelCache.delete(oldest);
+    let tenantMap = immutableModelCache.get(record.tenantId);
+    if (!tenantMap) {
+      tenantMap = new Map();
+      immutableModelCache.set(record.tenantId, tenantMap);
     }
-    immutableModelCache.set(key, record);
+    const existed = tenantMap.has(record.id);
+    if (!existed && cachedModelCount >= 2048) {
+      for (const [tid, m] of immutableModelCache) {
+        const oldest = m.keys().next().value;
+        if (oldest !== undefined) {
+          m.delete(oldest);
+          cachedModelCount--;
+          if (m.size === 0) immutableModelCache.delete(tid);
+          break;
+        }
+      }
+    }
+    tenantMap.set(record.id, record);
+    if (!existed) cachedModelCount++;
   };
+
   const invalidateTenantModels = (tenantId: string): void => {
-    const prefix = `${tenantId}\0`;
-    for (const k of immutableModelCache.keys()) {
-      if (k.startsWith(prefix)) immutableModelCache.delete(k);
+    const tenantMap = immutableModelCache.get(tenantId);
+    if (tenantMap) {
+      cachedModelCount -= tenantMap.size;
+      immutableModelCache.delete(tenantId);
     }
   };
 
@@ -399,37 +511,288 @@ export const makeWardedService = Effect.gen(function* () {
     tenantId: string,
     modelId: string,
   ): Effect.Effect<ModelRecord, WardedValidationError | StoreError> => {
-    const cached = immutableModelCache.get(`${tenantId}\0${modelId}`);
+    const cached = getCachedModel(tenantId, modelId);
     if (cached) return Effect.succeed(cached);
     return Effect.flatMap(modelStore.getModel(tenantId, modelId), (record) => {
-      if (!record) {
-        return Effect.fail(
-          new WardedValidationError({
-            code: 2000,
-            message: `Authorization model '${modelId}' not found for tenant '${tenantId}'`,
-          }),
-        );
-      }
+      if (!record) return Effect.fail(modelNotFoundError(tenantId, modelId));
       cacheModelRecord(record);
       return Effect.succeed(record);
     });
   };
 
-  const requireModelRecord = (tenantId: string, modelId?: string) => {
+  const requireModelRecord = (
+    tenantId: string,
+    modelId?: string,
+  ): Effect.Effect<ModelRecord, WardedValidationError | StoreError> => {
     if (modelId !== undefined) return resolveModelById(tenantId, modelId);
     return Effect.flatMap(modelStore.getModel(tenantId, undefined), (record) => {
-      if (!record) {
-        return Effect.fail(
-          new WardedValidationError({
-            code: 2000,
-            message: `No authorization model registered for tenant '${tenantId}'`,
-          }),
-        );
-      }
+      if (!record) return Effect.fail(modelNotFoundError(tenantId));
       cacheModelRecord(record);
       return Effect.succeed(record);
     });
   };
+
+  const lookupCachedVerdict = (
+    prepared: PreparedCheckRequest,
+    modelId: string,
+    version: number,
+  ): CheckResponse | undefined => {
+    if (!prepared.canCache) return undefined;
+    const hit = cache.lookupRaw(
+      prepared.tenantId,
+      modelId,
+      prepared.userRaw,
+      prepared.objectRaw,
+      prepared.relation,
+      prepared.maxDepth,
+      version,
+      prepared.minConsistencyToken ?? 0,
+    );
+    if (!hit) return undefined;
+    return {
+      allowed: hit.allowed,
+      outcome: hit.outcome,
+      consistencyToken: hit.version,
+      cached: true,
+    };
+  };
+
+  const storeCachedVerdict = (
+    prepared: PreparedCheckRequest,
+    modelId: string,
+    version: number,
+    res: { readonly allowed: boolean; readonly outcome: CheckOutcome },
+  ): void => {
+    if (!prepared.canCache) return;
+    cache.putRaw(prepared.userRaw, prepared.objectRaw, {
+      tenantId: prepared.tenantId,
+      modelId,
+      user: prepared.user,
+      object: prepared.object,
+      relation: prepared.relation,
+      maxDepth: prepared.maxDepth,
+      version,
+      outcome: res.outcome,
+      allowed: res.allowed,
+    });
+  };
+
+  const checkMemorySync = (
+    req: CheckRequest,
+    getSnapSync: NonNullable<typeof tupleStore.getSnapshotIndexSync>,
+    getModelSync: NonNullable<typeof modelStore.getModelSync>,
+  ): Effect.Effect<CheckResponse, WardedValidationError | ResolutionTooComplexError | StoreError> =>
+    Effect.suspend(() => {
+      const prepared = prepareCheckRequest(req);
+      if (prepared instanceof WardedValidationError) return Effect.fail(prepared);
+
+      const modelRecord = getModelSync(prepared.tenantId, prepared.modelId);
+      if (!modelRecord) return Effect.fail(modelNotFoundError(prepared.tenantId, prepared.modelId));
+
+      const { index, version } = getSnapSync(prepared.tenantId);
+      const consistencyErr = verifyMinConsistency(version, prepared.minConsistencyToken);
+      if (consistencyErr) return Effect.fail(consistencyErr);
+
+      const hit = lookupCachedVerdict(prepared, modelRecord.id, version);
+      if (hit) return Effect.succeed(hit);
+
+      try {
+        const res = checkStrictWithIndex(
+          modelRecord.model,
+          index,
+          prepared.user,
+          prepared.object,
+          prepared.relation,
+          prepared.contextual,
+          prepared.maxDepth,
+          prepared.context,
+        );
+        storeCachedVerdict(prepared, modelRecord.id, version, res);
+        return Effect.succeed({
+          allowed: res.allowed,
+          outcome: res.outcome,
+          consistencyToken: version,
+          cached: false,
+        });
+      } catch (e) {
+        return Effect.fail(mapUnexpectedEvalError(e));
+      }
+    });
+
+  const checkMemoryAsync = (
+    prepared: PreparedCheckRequest,
+    getSnapshotIndex: NonNullable<typeof tupleStore.getSnapshotIndex>,
+  ): Effect.Effect<CheckResponse, WardedValidationError | ResolutionTooComplexError | StoreError> =>
+    Effect.gen(function* () {
+      const modelRecord = yield* requireModelRecord(prepared.tenantId, prepared.modelId);
+      const { index, version } = yield* getSnapshotIndex(prepared.tenantId);
+      const consistencyErr = verifyMinConsistency(version, prepared.minConsistencyToken);
+      if (consistencyErr) return yield* Effect.fail(consistencyErr);
+
+      const hit = lookupCachedVerdict(prepared, modelRecord.id, version);
+      if (hit) return hit;
+
+      const res = yield* wrapEvalErrors(() =>
+        checkStrictWithIndex(
+          modelRecord.model,
+          index,
+          prepared.user,
+          prepared.object,
+          prepared.relation,
+          prepared.contextual,
+          prepared.maxDepth,
+          prepared.context,
+        ),
+      );
+      storeCachedVerdict(prepared, modelRecord.id, version, res);
+      return {
+        allowed: res.allowed,
+        outcome: res.outcome,
+        consistencyToken: version,
+        cached: false,
+      };
+    });
+
+  const checkWithFastPath = (
+    prepared: PreparedCheckRequest,
+    readCheckBootstrap: NonNullable<typeof fastPath>["readCheckBootstrap"] & Function,
+    readVersionAndLatestModelId: NonNullable<typeof fastPath>["readVersionAndLatestModelId"],
+  ): Effect.Effect<CheckResponse, WardedValidationError | ResolutionTooComplexError | StoreError> =>
+    Effect.gen(function* () {
+      if (prepared.canCache && cache.hasTenant(prepared.tenantId) && readVersionAndLatestModelId) {
+        const meta = yield* readVersionAndLatestModelId(
+          prepared.tenantId,
+          prepared.modelId === undefined,
+        );
+        const consistencyErr = verifyMinConsistency(meta.version, prepared.minConsistencyToken);
+        if (consistencyErr) return yield* Effect.fail(consistencyErr);
+
+        const effectiveModelId = prepared.modelId ?? meta.modelId;
+        if (effectiveModelId !== undefined) {
+          const hit = lookupCachedVerdict(prepared, effectiveModelId, meta.version);
+          if (hit) return hit;
+        }
+      }
+
+      const boot = yield* readCheckBootstrap(
+        prepared.tenantId,
+        prepared.object,
+        prepared.relation,
+        prepared.modelId,
+      );
+      const effectiveModelId = prepared.modelId ?? boot.modelId;
+      if (!effectiveModelId) {
+        return yield* Effect.fail(modelNotFoundError(prepared.tenantId));
+      }
+      const modelRecord = yield* resolveModelById(prepared.tenantId, effectiveModelId);
+
+      const hit = lookupCachedVerdict(prepared, modelRecord.id, boot.version);
+      if (hit) return hit;
+
+      const indexed = yield* checkStrictEffect(
+        modelRecord.model,
+        (o, r) => tupleStore.readTuplesByObjectRelation(prepared.tenantId, o, r),
+        prepared.user,
+        prepared.object,
+        prepared.relation,
+        prepared.contextual,
+        prepared.maxDepth,
+        prepared.context,
+        [{ object: prepared.object, relation: prepared.relation, tuples: boot.tuples }],
+      );
+
+      let finalRes: { readonly allowed: boolean; readonly outcome: CheckOutcome } = indexed;
+      let finalVersion = boot.version;
+
+      // Root bucket + version came from one SQL MVCC statement; re-verify only when extra hops ran.
+      if (indexed.fetchedBuckets > 1) {
+        const versionAfter = yield* tupleStore.getVersion(prepared.tenantId);
+        if (versionAfter !== boot.version) {
+          const snapshot = yield* tupleStore.readTuples(prepared.tenantId);
+          finalRes = yield* wrapEvalErrors(() =>
+            checkStrict(
+              modelRecord.model,
+              snapshot.tuples,
+              prepared.user,
+              prepared.object,
+              prepared.relation,
+              prepared.contextual,
+              prepared.maxDepth,
+              prepared.context,
+            ),
+          );
+          finalVersion = snapshot.version;
+        }
+      }
+
+      const consistencyErr = verifyMinConsistency(finalVersion, prepared.minConsistencyToken);
+      if (consistencyErr) return yield* Effect.fail(consistencyErr);
+
+      storeCachedVerdict(prepared, modelRecord.id, finalVersion, finalRes);
+      return {
+        allowed: finalRes.allowed,
+        outcome: finalRes.outcome,
+        consistencyToken: finalVersion,
+        cached: false,
+      };
+    });
+
+  const checkGenericRemote = (
+    prepared: PreparedCheckRequest,
+  ): Effect.Effect<CheckResponse, WardedValidationError | ResolutionTooComplexError | StoreError> =>
+    Effect.gen(function* () {
+      const modelRecord = yield* requireModelRecord(prepared.tenantId, prepared.modelId);
+      const versionBefore = yield* tupleStore.getVersion(prepared.tenantId);
+
+      const hit = lookupCachedVerdict(prepared, modelRecord.id, versionBefore);
+      if (hit) return hit;
+
+      const indexed = yield* checkStrictEffect(
+        modelRecord.model,
+        (o, r) => tupleStore.readTuplesByObjectRelation(prepared.tenantId, o, r),
+        prepared.user,
+        prepared.object,
+        prepared.relation,
+        prepared.contextual,
+        prepared.maxDepth,
+        prepared.context,
+      );
+
+      let finalRes: { readonly allowed: boolean; readonly outcome: CheckOutcome } = indexed;
+      let finalVersion = versionBefore;
+
+      // Non-atomic version + bucket read: always confirm version stayed stable across bucket reads.
+      if (indexed.fetchedBuckets > 0) {
+        const versionAfter = yield* tupleStore.getVersion(prepared.tenantId);
+        if (versionAfter !== versionBefore) {
+          const snapshot = yield* tupleStore.readTuples(prepared.tenantId);
+          finalRes = yield* wrapEvalErrors(() =>
+            checkStrict(
+              modelRecord.model,
+              snapshot.tuples,
+              prepared.user,
+              prepared.object,
+              prepared.relation,
+              prepared.contextual,
+              prepared.maxDepth,
+              prepared.context,
+            ),
+          );
+          finalVersion = snapshot.version;
+        }
+      }
+
+      const consistencyErr = verifyMinConsistency(finalVersion, prepared.minConsistencyToken);
+      if (consistencyErr) return yield* Effect.fail(consistencyErr);
+
+      storeCachedVerdict(prepared, modelRecord.id, finalVersion, finalRes);
+      return {
+        allowed: finalRes.allowed,
+        outcome: finalRes.outcome,
+        consistencyToken: finalVersion,
+        cached: false,
+      };
+    });
 
   const writeAuthorizationModel: WardedServiceShape["writeAuthorizationModel"] = (
     tenantId,
@@ -446,473 +809,23 @@ export const makeWardedService = Effect.gen(function* () {
     });
 
   const check: WardedServiceShape["check"] = (req) => {
-    // Zero-yield synchronous fast path for in-memory stores
     if (tupleStore.getSnapshotIndexSync && modelStore.getModelSync) {
-      const getSnapSync = tupleStore.getSnapshotIndexSync;
-      const getModelSync = modelStore.getModelSync;
-      return Effect.suspend<
-        CheckResponse,
-        WardedValidationError | ResolutionTooComplexError | StoreError,
-        never
-      >(() => {
-        if (!req.relation) {
-          return Effect.fail(
-            new WardedValidationError({
-              code: 2000,
-              message: `Invalid check request tuple (${String(req.user)}, ${req.relation}, ${String(req.object)})`,
-            }),
-          );
-        }
-        const modelRecord = getModelSync(req.tenantId, req.modelId);
-        if (!modelRecord) {
-          const uCheck = normalizeUserRef(req.user);
-          const oCheck = normalizeObjectRef(req.object);
-          if (!uCheck || !oCheck) {
-            return Effect.fail(
-              new WardedValidationError({
-                code: 2000,
-                message: `Invalid check request tuple (${String(req.user)}, ${req.relation}, ${String(req.object)})`,
-              }),
-            );
-          }
-          return Effect.fail(
-            new WardedValidationError({
-              code: 2000,
-              message: req.modelId
-                ? `Authorization model '${req.modelId}' not found for tenant '${req.tenantId}'`
-                : `No authorization model registered for tenant '${req.tenantId}'`,
-            }),
-          );
-        }
-
-        const hasCtxTuples = req.contextualTuples !== undefined && req.contextualTuples.length > 0;
-        const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
-        const bypassCache = req.consistency === "HIGHER_CONSISTENCY";
-        const canCache = !bypassCache && !hasCtxTuples && !hasRuntimeContext(req.context);
-        const { index, version } = getSnapSync(req.tenantId);
-
-        let userRaw = "";
-        let objectRaw = "";
-        if (canCache && typeof req.user === "string" && typeof req.object === "string") {
-          userRaw = req.user;
-          objectRaw = req.object;
-          const hit = cache.lookupRaw(
-            req.tenantId,
-            modelRecord.id,
-            userRaw,
-            objectRaw,
-            req.relation,
-            maxDepth,
-            version,
-            req.minConsistencyToken ?? 0,
-          );
-          if (hit) {
-            return Effect.succeed({
-              allowed: hit.allowed,
-              outcome: hit.outcome,
-              consistencyToken: hit.version,
-              cached: true,
-            });
-          }
-        }
-
-        const user = normalizeUserRef(req.user);
-        const object = normalizeObjectRef(req.object);
-        if (!user || !object) {
-          return Effect.fail(
-            new WardedValidationError({
-              code: 2000,
-              message: `Invalid check request tuple (${String(req.user)}, ${req.relation}, ${String(req.object)})`,
-            }),
-          );
-        }
-
-        if (canCache && (typeof req.user !== "string" || typeof req.object !== "string")) {
-          userRaw = typeof req.user === "string" ? req.user : formatUserRef(user);
-          objectRaw = typeof req.object === "string" ? req.object : formatObjectRef(object);
-          const hit = cache.lookupRaw(
-            req.tenantId,
-            modelRecord.id,
-            userRaw,
-            objectRaw,
-            req.relation,
-            maxDepth,
-            version,
-            req.minConsistencyToken ?? 0,
-          );
-          if (hit) {
-            return Effect.succeed({
-              allowed: hit.allowed,
-              outcome: hit.outcome,
-              consistencyToken: hit.version,
-              cached: true,
-            });
-          }
-        }
-
-        let contextual: readonly Tuple[] = [];
-        if (hasCtxTuples) {
-          const parsed: Tuple[] = [];
-          for (let i = 0; i < req.contextualTuples!.length; i++) {
-            const item = req.contextualTuples![i]!;
-            const tuple = normalizeTuple(item);
-            if (!tuple) {
-              return Effect.fail(
-                new WardedValidationError({
-                  code: 2027,
-                  message: `Invalid contextual tuple: ${JSON.stringify(item)}`,
-                }),
-              );
-            }
-            parsed.push(tuple);
-          }
-          contextual = parsed;
-        }
-
-        try {
-          const res = checkStrictWithIndex(
-            modelRecord.model,
-            index,
-            user,
-            object,
-            req.relation,
-            contextual,
-            maxDepth,
-            req.context,
-          );
-          if (canCache) {
-            cache.putRaw(userRaw, objectRaw, {
-              tenantId: req.tenantId,
-              modelId: modelRecord.id,
-              user,
-              object,
-              relation: req.relation,
-              maxDepth,
-              version,
-              outcome: res.outcome,
-              allowed: res.allowed,
-            });
-          }
-          return Effect.succeed({
-            allowed: res.allowed,
-            outcome: res.outcome,
-            consistencyToken: version,
-            cached: false,
-          });
-        } catch (e) {
-          if (e instanceof WardedValidationError || e instanceof ResolutionTooComplexError) {
-            return Effect.fail(e);
-          }
-          return Effect.fail(new WardedValidationError({ code: 2000, message: String(e) }));
-        }
-      });
+      return checkMemorySync(req, tupleStore.getSnapshotIndexSync, modelStore.getModelSync);
     }
-
-    return Effect.gen(function* () {
-      const user = normalizeUserRef(req.user);
-      const object = normalizeObjectRef(req.object);
-      if (!user || !object || !req.relation) {
-        return yield* Effect.fail(
-          new WardedValidationError({
-            code: 2000,
-            message: `Invalid check request tuple (${String(req.user)}, ${req.relation}, ${String(req.object)})`,
-          }),
-        );
-      }
-      const hasCtxTuples = req.contextualTuples !== undefined && req.contextualTuples.length > 0;
-      const contextual = hasCtxTuples ? yield* parseContextual(req.contextualTuples) : [];
-      const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
-      const bypassCache = req.consistency === "HIGHER_CONSISTENCY";
-      const canCache = !bypassCache && contextual.length === 0 && !hasRuntimeContext(req.context);
-
-      // Fast path when store exposes a live O(1) TupleIndex (async)
+    return Effect.suspend(() => {
+      const prepared = prepareCheckRequest(req);
+      if (prepared instanceof WardedValidationError) return Effect.fail(prepared);
       if (tupleStore.getSnapshotIndex) {
-        const modelRecord = yield* requireModelRecord(req.tenantId, req.modelId);
-        const { index, version } = yield* tupleStore.getSnapshotIndex(req.tenantId);
-        const userRaw = canCache
-          ? typeof req.user === "string"
-            ? req.user
-            : formatUserRef(user)
-          : "";
-        const objectRaw = canCache
-          ? typeof req.object === "string"
-            ? req.object
-            : formatObjectRef(object)
-          : "";
-        if (canCache) {
-          const hit = cache.lookupRaw(
-            req.tenantId,
-            modelRecord.id,
-            userRaw,
-            objectRaw,
-            req.relation,
-            maxDepth,
-            version,
-            req.minConsistencyToken ?? 0,
-          );
-          if (hit) {
-            return {
-              allowed: hit.allowed,
-              outcome: hit.outcome,
-              consistencyToken: hit.version,
-              cached: true,
-            };
-          }
-        }
-        const res = yield* wrapEvalErrors(() =>
-          checkStrictWithIndex(
-            modelRecord.model,
-            index,
-            user,
-            object,
-            req.relation,
-            contextual,
-            maxDepth,
-            req.context,
-          ),
+        return checkMemoryAsync(prepared, tupleStore.getSnapshotIndex);
+      }
+      if (fastPath?.readCheckBootstrap) {
+        return checkWithFastPath(
+          prepared,
+          fastPath.readCheckBootstrap,
+          fastPath.readVersionAndLatestModelId,
         );
-        if (canCache) {
-          cache.putRaw(userRaw, objectRaw, {
-            tenantId: req.tenantId,
-            modelId: modelRecord.id,
-            user,
-            object,
-            relation: req.relation,
-            maxDepth,
-            version,
-            outcome: res.outcome,
-            allowed: res.allowed,
-          });
-        }
-        return {
-          allowed: res.allowed,
-          outcome: res.outcome,
-          consistencyToken: version,
-          cached: false,
-        };
       }
-
-      // Single-roundtrip MVCC-atomic bootstrap path for SQL stores (e.g. @warded/pg)
-      if (tupleStore.readCheckBootstrap) {
-        const userRaw = canCache
-          ? typeof req.user === "string"
-            ? req.user
-            : formatUserRef(user)
-          : "";
-        const objectRaw = canCache
-          ? typeof req.object === "string"
-            ? req.object
-            : formatObjectRef(object)
-          : "";
-
-        if (canCache && cache.hasTenant(req.tenantId) && tupleStore.readVersionAndLatestModelId) {
-          const meta = yield* tupleStore.readVersionAndLatestModelId(
-            req.tenantId,
-            req.modelId === undefined,
-          );
-          const effectiveModelId = req.modelId ?? meta.modelId;
-          if (effectiveModelId !== undefined) {
-            const hit = cache.lookupRaw(
-              req.tenantId,
-              effectiveModelId,
-              userRaw,
-              objectRaw,
-              req.relation,
-              maxDepth,
-              meta.version,
-              req.minConsistencyToken ?? 0,
-            );
-            if (hit) {
-              return {
-                allowed: hit.allowed,
-                outcome: hit.outcome,
-                consistencyToken: hit.version,
-                cached: true,
-              };
-            }
-          }
-        }
-
-        const boot = yield* tupleStore.readCheckBootstrap(
-          req.tenantId,
-          object,
-          req.relation,
-          req.modelId,
-        );
-        const effectiveModelId = req.modelId ?? boot.modelId;
-        if (!effectiveModelId) {
-          return yield* Effect.fail(
-            new WardedValidationError({
-              code: 2000,
-              message: `No authorization model registered for tenant '${req.tenantId}'`,
-            }),
-          );
-        }
-        const modelRecord = yield* resolveModelById(req.tenantId, effectiveModelId);
-
-        if (canCache) {
-          const hit = cache.lookupRaw(
-            req.tenantId,
-            modelRecord.id,
-            userRaw,
-            objectRaw,
-            req.relation,
-            maxDepth,
-            boot.version,
-            req.minConsistencyToken ?? 0,
-          );
-          if (hit) {
-            return {
-              allowed: hit.allowed,
-              outcome: hit.outcome,
-              consistencyToken: hit.version,
-              cached: true,
-            };
-          }
-        }
-
-        const prefetched = new Map<string, readonly Tuple[]>();
-        prefetched.set(`${object.typeName}:${object.id}#${req.relation}`, boot.tuples);
-
-        let finalRes: { readonly allowed: boolean; readonly outcome: CheckOutcome };
-        let finalVersion = boot.version;
-
-        const indexed = yield* checkStrictEffect(
-          modelRecord.model,
-          (o, r) => tupleStore.readTuplesByObjectRelation(req.tenantId, o, r),
-          user,
-          object,
-          req.relation,
-          contextual,
-          maxDepth,
-          req.context,
-          prefetched,
-        );
-        finalRes = indexed;
-
-        if (indexed.fetchedBuckets > 1) {
-          const versionAfter = yield* tupleStore.getVersion(req.tenantId);
-          if (versionAfter !== boot.version) {
-            const snapshot = yield* tupleStore.readTuples(req.tenantId);
-            finalRes = yield* wrapEvalErrors(() =>
-              checkStrict(
-                modelRecord.model,
-                snapshot.tuples,
-                user,
-                object,
-                req.relation,
-                contextual,
-                maxDepth,
-                req.context,
-              ),
-            );
-            finalVersion = snapshot.version;
-          }
-        }
-
-        if (canCache) {
-          cache.putRaw(userRaw, objectRaw, {
-            tenantId: req.tenantId,
-            modelId: modelRecord.id,
-            user,
-            object,
-            relation: req.relation,
-            maxDepth,
-            version: finalVersion,
-            outcome: finalRes.outcome,
-            allowed: finalRes.allowed,
-          });
-        }
-
-        return {
-          allowed: finalRes.allowed,
-          outcome: finalRes.outcome,
-          consistencyToken: finalVersion,
-          cached: false,
-        };
-      }
-
-      // Generic remote store path: fetch version ONCE and reuse across cache check & O14 traversal
-      const modelRecord = yield* requireModelRecord(req.tenantId, req.modelId);
-      const versionBefore = yield* tupleStore.getVersion(req.tenantId);
-      if (canCache) {
-        const hit = cache.lookup({
-          tenantId: req.tenantId,
-          modelId: modelRecord.id,
-          user,
-          object,
-          relation: req.relation,
-          maxDepth,
-          currentVersion: versionBefore,
-          ...(req.minConsistencyToken !== undefined
-            ? { minToken: req.minConsistencyToken }
-            : {}),
-        });
-        if (hit) {
-          return {
-            allowed: hit.allowed,
-            outcome: hit.outcome,
-            consistencyToken: hit.version,
-            cached: true,
-          };
-        }
-      }
-
-      let finalRes: { readonly allowed: boolean; readonly outcome: CheckOutcome };
-      let finalVersion = versionBefore;
-
-      const indexed = yield* checkStrictEffect(
-        modelRecord.model,
-        (o, r) => tupleStore.readTuplesByObjectRelation(req.tenantId, o, r),
-        user,
-        object,
-        req.relation,
-        contextual,
-        maxDepth,
-        req.context,
-      );
-      finalRes = indexed;
-
-      if (indexed.fetchedBuckets > 1) {
-        const versionAfter = yield* tupleStore.getVersion(req.tenantId);
-        if (versionAfter !== versionBefore) {
-          const snapshot = yield* tupleStore.readTuples(req.tenantId);
-          finalRes = yield* wrapEvalErrors(() =>
-            checkStrict(
-              modelRecord.model,
-              snapshot.tuples,
-              user,
-              object,
-              req.relation,
-              contextual,
-              maxDepth,
-              req.context,
-            ),
-          );
-          finalVersion = snapshot.version;
-        }
-      }
-
-      if (canCache) {
-        cache.put({
-          tenantId: req.tenantId,
-          modelId: modelRecord.id,
-          user,
-          object,
-          relation: req.relation,
-          maxDepth,
-          version: finalVersion,
-          outcome: finalRes.outcome,
-          allowed: finalRes.allowed,
-        });
-      }
-
-      return {
-        allowed: finalRes.allowed,
-        outcome: finalRes.outcome,
-        consistencyToken: finalVersion,
-        cached: false,
-      };
+      return checkGenericRemote(prepared);
     });
   };
 
@@ -922,13 +835,23 @@ export const makeWardedService = Effect.gen(function* () {
     listStores: (options) => storeRegistry.listStores(options),
     deleteStore: (storeId) =>
       Effect.gen(function* () {
-        const existed = yield* storeRegistry.deleteStore(storeId);
+        if (fastPath?.deleteStoreAtomic) {
+          const existed = yield* fastPath.deleteStoreAtomic(storeId);
+          if (existed) {
+            invalidateTenantModels(storeId);
+            cache.invalidateTenant(storeId);
+          }
+          return existed;
+        }
+        const existing = yield* storeRegistry.getStore(storeId);
+        if (!existing) return false;
         yield* tupleStore.purgeTenant(storeId);
         yield* modelStore.purgeTenant(storeId);
         yield* assertionsStore.purgeTenant(storeId);
+        const deleted = yield* storeRegistry.deleteStore(storeId);
         invalidateTenantModels(storeId);
         cache.invalidateTenant(storeId);
-        return existed;
+        return deleted;
       }),
 
     writeAuthorizationModel,
@@ -943,63 +866,15 @@ export const makeWardedService = Effect.gen(function* () {
     getModel: (tenantId, modelId) =>
       modelStore.getModel(tenantId, modelId).pipe(Effect.map((r) => r?.model)),
 
-    write: (req) => {
-      if (modelStore.getModelSync) {
-        const getModelSync = modelStore.getModelSync;
-        return Effect.suspend<
-          { readonly consistencyToken: number },
-          WardedValidationError | TupleConflictError | StoreError,
-          never
-        >(() => {
-          const writes: Tuple[] = [];
-          if (req.writes) {
-            for (let i = 0; i < req.writes.length; i++) {
-              const item = req.writes[i]!;
-              const tuple = normalizeTuple(item);
-              if (!tuple) {
-                return Effect.fail(
-                  new WardedValidationError({
-                    code: 2000,
-                    message: `Invalid tuple: ${JSON.stringify(item)}`,
-                  }),
-                );
-              }
-              writes.push(tuple);
-            }
-          }
-          const deletes: Tuple[] = [];
-          if (req.deletes) {
-            for (let i = 0; i < req.deletes.length; i++) {
-              const item = req.deletes[i]!;
-              const tuple = normalizeTuple(item);
-              if (!tuple) {
-                return Effect.fail(
-                  new WardedValidationError({
-                    code: 2000,
-                    message: `Invalid tuple: ${JSON.stringify(item)}`,
-                  }),
-                );
-              }
-              deletes.push(tuple);
-            }
-          }
-          if (req.validate !== false && writes.length > 0) {
-            const modelRecord = getModelSync(req.tenantId, req.modelId);
-            if (modelRecord) {
-              try {
-                for (let i = 0; i < writes.length; i++) {
-                  validateTupleAgainstModel(modelRecord.model, writes[i]!, 2000);
-                }
-              } catch (e) {
-                return Effect.fail(
-                  e instanceof WardedValidationError
-                    ? e
-                    : new WardedValidationError({ code: 2000, message: String(e) }),
-                );
-              }
-            }
-          }
-          return Effect.map(
+    write: (req) =>
+      Effect.suspend(() => {
+        const writes = parseTupleInputs(req.writes, 2000, "tuple");
+        if (writes instanceof WardedValidationError) return Effect.fail(writes);
+        const deletes = parseTupleInputs(req.deletes, 2000, "tuple");
+        if (deletes instanceof WardedValidationError) return Effect.fail(deletes);
+
+        const mutateAndInvalidate = () =>
+          Effect.map(
             tupleStore.mutate(req.tenantId, {
               writes,
               deletes,
@@ -1011,41 +886,28 @@ export const makeWardedService = Effect.gen(function* () {
               return { consistencyToken: version };
             },
           );
-        });
-      }
 
-      return Effect.gen(function* () {
-        const writes = req.writes && req.writes.length > 0 ? yield* parseWriteTuples(req.writes) : [];
-        const deletes =
-          req.deletes && req.deletes.length > 0 ? yield* parseWriteTuples(req.deletes) : [];
-
-        if (req.validate !== false && writes.length > 0) {
-          const modelRecord = yield* modelStore.getModel(req.tenantId, req.modelId);
-          if (modelRecord) {
-            yield* Effect.try({
-              try: () => {
-                for (let i = 0; i < writes.length; i++) {
-                  validateTupleAgainstModel(modelRecord.model, writes[i]!, 2000);
-                }
-              },
-              catch: (e) =>
-                e instanceof WardedValidationError
-                  ? e
-                  : new WardedValidationError({ code: 2000, message: String(e) }),
-            });
-          }
+        if (req.validate === false || writes.length === 0) {
+          return mutateAndInvalidate();
         }
 
-        const { version } = yield* tupleStore.mutate(req.tenantId, {
-          writes,
-          deletes,
-          ...(req.onDuplicate !== undefined ? { onDuplicate: req.onDuplicate } : {}),
-          ...(req.onMissing !== undefined ? { onMissing: req.onMissing } : {}),
+        if (modelStore.getModelSync) {
+          const modelRecord = modelStore.getModelSync(req.tenantId, req.modelId);
+          if (!modelRecord) {
+            return Effect.fail(modelNotFoundError(req.tenantId, req.modelId));
+          }
+          const validationErr = validateWritesAgainstModel(modelRecord.model, writes);
+          if (validationErr) return Effect.fail(validationErr);
+          return mutateAndInvalidate();
+        }
+
+        return Effect.gen(function* () {
+          const modelRecord = yield* requireModelRecord(req.tenantId, req.modelId);
+          const validationErr = validateWritesAgainstModel(modelRecord.model, writes);
+          if (validationErr) return yield* Effect.fail(validationErr);
+          return yield* mutateAndInvalidate();
         });
-        cache.invalidateTenant(req.tenantId);
-        return { consistencyToken: version };
-      });
-    },
+      }),
 
     read: (req) =>
       Effect.gen(function* () {
@@ -1100,6 +962,17 @@ export const makeWardedService = Effect.gen(function* () {
 
     batchCheck: (req) =>
       Effect.gen(function* () {
+        if (
+          req.minConsistencyToken !== undefined &&
+          (!Number.isSafeInteger(req.minConsistencyToken) || req.minConsistencyToken < 0)
+        ) {
+          return yield* Effect.fail(
+            new WardedValidationError({
+              code: 2000,
+              message: `Invalid minConsistencyToken '${String(req.minConsistencyToken)}'`,
+            }),
+          );
+        }
         const modelRecord = yield* requireModelRecord(req.tenantId, req.modelId);
         const snap = tupleStore.getSnapshotIndex
           ? yield* tupleStore.getSnapshotIndex(req.tenantId)
@@ -1107,13 +980,16 @@ export const makeWardedService = Effect.gen(function* () {
               index: getOrBuildTupleIndex(s.tuples),
               version: s.version,
             }));
+        const consistencyErr = verifyMinConsistency(snap.version, req.minConsistencyToken);
+        if (consistencyErr) return yield* Effect.fail(consistencyErr);
+
         const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
         const results: Record<string, BatchCheckSingleResult> = {};
 
         for (const item of req.checks) {
           const user = normalizeUserRef(item.user);
           const object = normalizeObjectRef(item.object);
-          if (!user || !object || !item.relation) {
+          if (!user || !object || !isValidRefSegment(item.relation)) {
             results[item.correlationId] = {
               error: {
                 code: 2000,
@@ -1122,18 +998,14 @@ export const makeWardedService = Effect.gen(function* () {
             };
             continue;
           }
+          const contextual = parseTupleInputs(item.contextualTuples, 2027, "contextual tuple");
+          if (contextual instanceof WardedValidationError) {
+            results[item.correlationId] = {
+              error: { code: contextual.code, message: contextual.message },
+            };
+            continue;
+          }
           try {
-            const contextual: Tuple[] = [];
-            for (const ct of item.contextualTuples ?? []) {
-              const norm = normalizeTuple(ct);
-              if (!norm) {
-                throw new WardedValidationError({
-                  code: 2027,
-                  message: `Invalid contextual tuple: ${JSON.stringify(ct)}`,
-                });
-              }
-              contextual.push(norm);
-            }
             const res = checkStrictWithIndex(
               modelRecord.model,
               snap.index,
@@ -1149,7 +1021,12 @@ export const makeWardedService = Effect.gen(function* () {
             if (err instanceof WardedValidationError || err instanceof ResolutionTooComplexError) {
               results[item.correlationId] = { error: { code: err.code, message: err.message } };
             } else {
-              results[item.correlationId] = { error: { code: 2000, message: String(err) } };
+              return yield* Effect.fail(
+                new StoreError({
+                  message: `Unexpected error during batchCheck item '${item.correlationId}'`,
+                  cause: err,
+                }),
+              );
             }
           }
         }
@@ -1160,7 +1037,7 @@ export const makeWardedService = Effect.gen(function* () {
     expand: (req) =>
       Effect.gen(function* () {
         const object = normalizeObjectRef(req.object);
-        if (!object || !req.relation) {
+        if (!object || !isValidRefSegment(req.relation)) {
           return yield* Effect.fail(
             new WardedValidationError({
               code: 2000,
@@ -1178,7 +1055,7 @@ export const makeWardedService = Effect.gen(function* () {
             catch: (e) =>
               e instanceof WardedValidationError
                 ? e
-                : new WardedValidationError({ code: 2000, message: String(e) }),
+                : new StoreError({ message: "Unexpected expand evaluation error", cause: e }),
           });
           return { tree, consistencyToken: version };
         }
@@ -1189,7 +1066,7 @@ export const makeWardedService = Effect.gen(function* () {
           catch: (e) =>
             e instanceof WardedValidationError
               ? e
-              : new WardedValidationError({ code: 2000, message: String(e) }),
+              : new StoreError({ message: "Unexpected expand evaluation error", cause: e }),
         });
         return { tree, consistencyToken: snapshot.version };
       }),
@@ -1297,37 +1174,31 @@ export const makeWardedService = Effect.gen(function* () {
 
           return Stream.fromIterable(candidates).pipe(
             Stream.mapEffect((obj) =>
-              Effect.try({
-                try: () => {
-                  const outcome = evalCheckWithIndex(
-                    modelRecord.model,
-                    snap.index,
-                    ctxIndex,
-                    evalCond,
+              wrapEvalErrors(() => {
+                const outcome = evalCheckWithIndex(
+                  modelRecord.model,
+                  snap.index,
+                  ctxIndex,
+                  evalCond,
+                  maxDepth,
+                  user,
+                  obj,
+                  req.relation,
+                );
+                if (outcome === "depthExceeded") {
+                  throw new ResolutionTooComplexError({
+                    code: 2002,
                     maxDepth,
-                    user,
-                    obj,
-                    req.relation,
-                  );
-                  if (outcome === "depthExceeded") {
-                    throw new ResolutionTooComplexError({
-                      code: 2002,
-                      maxDepth,
-                      message: `Resolution exceeded max depth (${maxDepth})`,
-                    });
-                  }
-                  if (outcome === "conditionError") {
-                    throw new WardedValidationError({
-                      code: 2000,
-                      message: getLastError() ?? "Condition evaluation failed",
-                    });
-                  }
-                  return outcome === "allowed" ? obj : undefined;
-                },
-                catch: (e) =>
-                  e instanceof WardedValidationError || e instanceof ResolutionTooComplexError
-                    ? e
-                    : new WardedValidationError({ code: 2000, message: String(e) }),
+                    message: `Resolution exceeded max depth (${maxDepth})`,
+                  });
+                }
+                if (outcome === "conditionError") {
+                  throw new WardedValidationError({
+                    code: 2000,
+                    message: getLastError() ?? "Condition evaluation failed",
+                  });
+                }
+                return outcome === "allowed" ? obj : undefined;
               }),
             ),
             Stream.filter((o): o is ObjectRef => o !== undefined),

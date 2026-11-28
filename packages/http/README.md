@@ -1,6 +1,6 @@
 # @warded/http
 
-OpenFGA 1.1 compatible HTTP API server, OpenAPI 3.1.0 specification, pre-shared key and OIDC JWKS bearer auth, and typed Effect HTTP client for Warded.
+OpenFGA 1.1 compatible HTTP API server, OpenAPI 3.1.0 specification, constant-time pre-shared key and HTTPS OIDC JWKS bearer auth, and typed Effect HTTP client for Warded.
 
 ## Install
 
@@ -28,12 +28,14 @@ const app = createWardedWebHandler(WardedMemoryLive, {
 // Call `await app.dispose()` on shutdown.
 ```
 
+Built-in `preSharedKeys` and `oidc` credentials authorize access to all `/stores/*` routes (leaving `/health` and `/openapi.json` public). For per-store tenancy or scopes, enforce claims inside a custom `verifyToken(token, request)` callback or an upstream gateway. OIDC verification requires `audience` and `https:` URLs by default.
+
 ## Main exports
 
-- `createWardedWebHandler(layer, options?)`: builds a portable Web Fetch handler (`(request: Request) => Promise<Response>`) serving `/health`, `/openapi.json`, and OpenFGA-compatible `/stores/*` routes (including NDJSON `POST /stores/:storeId/streamed-list-objects`).
-- `makeWardedHttpClient({ baseUrl })`: returns a typed Effect HTTP client matching `WardedHttpApi`.
+- `createWardedWebHandler(layer, options?)`: builds a portable Web Fetch handler (`(request: Request) => Promise<Response>`) with optional bearer auth middleware serving `/health`, `/openapi.json`, and OpenFGA-compatible `/stores/*` routes (including NDJSON `POST /stores/:storeId/streamed-list-objects`).
+- `makeWardedHttpClient({ baseUrl })`: returns a typed Effect HTTP client matching `WardedHttpApi`. Attach bearer credentials on the provided `HttpClient` via `HttpClient.mapRequest(HttpClientRequest.bearerToken(token))`.
 - `generateWardedOpenApi()`: returns the OpenAPI 3.1.0 document object.
-- `WardedHttpApi`, `WardedApiLive`: Effect `HttpApi` definition and handler layer for composing into an existing Effect HTTP server.
+- `WardedHttpApi`, `WardedHttpApiLive`: Effect `HttpApi` definition and handler layer for composing into an existing Effect HTTP server (apply your own auth middleware when mounting `WardedHttpApiLive` directly).
 
 Full documentation: [github.com/lucasacoutinho/warded](https://github.com/lucasacoutinho/warded).
 

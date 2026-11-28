@@ -16,12 +16,17 @@ import {
   generateModelId,
   generateStoreId,
   ModelStore,
+  parseStrictOffsetToken,
+  parseStrictPageSize,
+  parseStrictStartTime,
   parseUserRef,
   StoreError,
   StoreRegistry,
   TupleConflictError,
   TupleStore,
+  WardedBackendFastPath,
   WardedLive,
+  WardedValidationError,
   type AssertionsStoreShape,
   type ModelRecord,
   type ModelStoreShape,
@@ -32,6 +37,7 @@ import {
   type TupleMutationBatch,
   type TupleStoreShape,
   type Warded,
+  type WardedBackendFastPathShape,
 } from "warded";
 import { setTransactionTenantContext } from "./rls.ts";
 import {
@@ -59,15 +65,11 @@ export const DEFAULT_MIGRATIONS_FOLDER = fileURLToPath(
 );
 
 const toStoreError = (message: string) => (cause: unknown) =>
-  new StoreError({ message, cause });
-
-const parseOffsetToken = (token?: string): number => {
-  if (!token) return 0;
-  const parsed = Number.parseInt(token, 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-};
+  cause instanceof StoreError ? cause : new StoreError({ message, cause });
 
 type PgQueryable = EffectPostgresDatabase<any> | EffectPostgresTransaction<any>;
+
+type PreservedPgError<E> = Extract<E, TupleConflictError | WardedValidationError>;
 
 const runTenantScoped = <A, E>(
   db: EffectPostgresDatabase<any>,
@@ -75,7 +77,7 @@ const runTenantScoped = <A, E>(
   enforceRls: boolean,
   errorMsg: string,
   fn: (q: PgQueryable) => Effect.Effect<A, E>,
-): Effect.Effect<A, StoreError | Extract<E, TupleConflictError>> => {
+): Effect.Effect<A, StoreError | PreservedPgError<E>> => {
   const exec = enforceRls
     ? db.transaction((tx) =>
         Effect.gen(function* () {
@@ -86,9 +88,11 @@ const runTenantScoped = <A, E>(
     : fn(db);
 
   return exec.pipe(
-    Effect.mapError((err): StoreError | Extract<E, TupleConflictError> => {
+    Effect.mapError((err): StoreError | PreservedPgError<E> => {
       if (err instanceof StoreError) return err;
-      if (err instanceof TupleConflictError) return err as Extract<E, TupleConflictError>;
+      if (err instanceof TupleConflictError || err instanceof WardedValidationError) {
+        return err as PreservedPgError<E>;
+      }
       return new StoreError({ message: errorMsg, cause: err });
     }),
   );
@@ -142,13 +146,114 @@ const rowsToTuples = (
   return Effect.succeed(out);
 };
 
-const extractExecutedRows = (res: unknown): readonly Record<string, unknown>[] => {
-  if (Array.isArray(res)) return res as readonly Record<string, unknown>[];
-  if (res && typeof res === "object" && "rows" in res && Array.isArray((res as { rows: unknown }).rows)) {
-    return (res as { rows: readonly Record<string, unknown>[] }).rows;
+const decodeExecutedRows = (
+  res: unknown,
+  operation: string,
+): Effect.Effect<readonly Record<string, unknown>[], StoreError> => {
+  if (Array.isArray(res)) {
+    return Effect.succeed(res as readonly Record<string, unknown>[]);
   }
-  return [];
+  if (
+    res &&
+    typeof res === "object" &&
+    "rows" in res &&
+    Array.isArray((res as { rows: unknown }).rows)
+  ) {
+    return Effect.succeed((res as { rows: readonly Record<string, unknown>[] }).rows);
+  }
+  return Effect.fail(
+    new StoreError({
+      message: `Unexpected Postgres driver result shape during ${operation}`,
+      cause: res,
+    }),
+  );
 };
+
+const decodeSafePgVersion = (
+  raw: unknown,
+  operation: string,
+): Effect.Effect<number, StoreError> => {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0
+      ? Effect.succeed(raw)
+      : Effect.fail(new StoreError({ message: `Unsafe Postgres version '${raw}' in ${operation}` }));
+  }
+  if (typeof raw === "bigint") {
+    const n = Number(raw);
+    return raw >= 0n && Number.isSafeInteger(n)
+      ? Effect.succeed(n)
+      : Effect.fail(new StoreError({ message: `Unsafe Postgres bigint version '${raw}' in ${operation}` }));
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw)) {
+    const n = Number(raw);
+    return Number.isSafeInteger(n)
+      ? Effect.succeed(n)
+      : Effect.fail(new StoreError({ message: `Unsafe Postgres string version '${raw}' in ${operation}` }));
+  }
+  return Effect.fail(
+    new StoreError({
+      message: `Malformed Postgres version value '${String(raw)}' in ${operation}`,
+    }),
+  );
+};
+
+const decodeTuplesJsonAggregate = (
+  tenantId: string,
+  rawJson: unknown,
+): Effect.Effect<readonly Tuple[], StoreError> =>
+  Effect.gen(function* () {
+    const decoded: unknown =
+      typeof rawJson === "string"
+        ? yield* Effect.try({
+            try: () => JSON.parse(rawJson) as unknown,
+            catch: (cause) =>
+              new StoreError({
+                message: `Corrupt tuples_json aggregate for tenant '${tenantId}'`,
+                cause,
+              }),
+          })
+        : rawJson;
+
+    if (!Array.isArray(decoded)) {
+      return yield* Effect.fail(
+        new StoreError({
+          message: `Expected array in tuples_json aggregate for tenant '${tenantId}'`,
+        }),
+      );
+    }
+
+    const tuples: Tuple[] = [];
+    for (let i = 0; i < decoded.length; i++) {
+      const entry = decoded[i];
+      if (
+        !Array.isArray(entry) ||
+        entry.length < 6 ||
+        typeof entry[0] !== "string" ||
+        typeof entry[1] !== "string" ||
+        typeof entry[2] !== "string" ||
+        typeof entry[3] !== "string" ||
+        (entry[4] !== null && typeof entry[4] !== "string") ||
+        (entry[5] !== null && (typeof entry[5] !== "object" || Array.isArray(entry[5])))
+      ) {
+        return yield* Effect.fail(
+          new StoreError({
+            message: `Malformed tuple row [${i}] in tuples_json aggregate for tenant '${tenantId}'`,
+          }),
+        );
+      }
+      const parsed = rowToTupleSync(tenantId, {
+        objectType: entry[0],
+        objectId: entry[1],
+        relation: entry[2],
+        userRaw: entry[3],
+        conditionName: entry[4],
+        conditionContext: entry[5] as Readonly<Record<string, unknown>> | null,
+      });
+      if (parsed instanceof StoreError) return yield* Effect.fail(parsed);
+      tuples.push(parsed);
+    }
+    return tuples;
+  });
 
 /**
  * Execute a Warded tuple batch mutation inside an existing Drizzle v1 Effect
@@ -355,7 +460,14 @@ export const makePgStoreRegistry = (db: EffectPostgresDatabase<any>): StoreRegis
         updatedAt: wardedStores.updatedAt,
       })
       .pipe(
-        Effect.map((rows) => storeRowToRecord(rows[0]!)),
+        Effect.flatMap((rows) => {
+          const first = rows[0];
+          return first
+            ? Effect.succeed(storeRowToRecord(first))
+            : Effect.fail(
+                new StoreError({ message: `Insert into warded_stores returned no rows for '${name}'` }),
+              );
+        }),
         Effect.mapError(toStoreError(`Failed to create store '${name}'`)),
       );
   },
@@ -376,35 +488,30 @@ export const makePgStoreRegistry = (db: EffectPostgresDatabase<any>): StoreRegis
         Effect.mapError(toStoreError(`Failed to read store '${storeId}'`)),
       ),
 
-  listStores: (options) => {
-    const pageSize = Math.max(1, options?.pageSize ?? 50);
-    const offset = parseOffsetToken(options?.continuationToken);
-    const base = db
-      .select({
-        id: wardedStores.id,
-        name: wardedStores.name,
-        createdAt: wardedStores.createdAt,
-        updatedAt: wardedStores.updatedAt,
-      })
-      .from(wardedStores);
+  listStores: (options) =>
+    Effect.gen(function* () {
+      const pageSize = yield* parseStrictPageSize(options?.pageSize);
+      const offset = yield* parseStrictOffsetToken(options?.continuationToken);
+      const base = db
+        .select({
+          id: wardedStores.id,
+          name: wardedStores.name,
+          createdAt: wardedStores.createdAt,
+          updatedAt: wardedStores.updatedAt,
+        })
+        .from(wardedStores);
 
-    const query = (options?.name !== undefined ? base.where(eq(wardedStores.name, options.name)) : base)
-      .orderBy(desc(wardedStores.id))
-      .limit(pageSize + 1)
-      .offset(offset);
+      const query = (options?.name !== undefined ? base.where(eq(wardedStores.name, options.name)) : base)
+        .orderBy(desc(wardedStores.id))
+        .limit(pageSize + 1)
+        .offset(offset);
 
-    return query.pipe(
-      Effect.map((rows) => {
-        const hasMore = rows.length > pageSize;
-        const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
-        const stores = pageRows.map(storeRowToRecord);
-        return hasMore
-          ? { stores, continuationToken: String(offset + pageSize) }
-          : { stores };
-      }),
-      Effect.mapError(toStoreError("Failed to list stores")),
-    );
-  },
+      const rows = yield* query.pipe(Effect.mapError(toStoreError("Failed to list stores")));
+      const hasMore = rows.length > pageSize;
+      const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
+      const stores = pageRows.map(storeRowToRecord);
+      return hasMore ? { stores, continuationToken: String(offset + pageSize) } : { stores };
+    }),
 
   deleteStore: (storeId) =>
     db
@@ -428,6 +535,8 @@ export const makePgTupleStore = (
       db
         .transaction((tx) =>
           Effect.gen(function* () {
+            // Ensure tenant version and tuple rows come from one consistent MVCC snapshot.
+            yield* tx.execute(sql.raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
             if (enforceRls) yield* setTransactionTenantContext(tx, tenantId);
             const tenantRows = yield* tx
               .select({ version: wardedTenants.version })
@@ -460,105 +569,6 @@ export const makePgTupleStore = (
               : new StoreError({ message: `Failed to read tuples for tenant '${tenantId}'`, cause: err }),
           ),
         ),
-
-    readCheckBootstrap: (tenantId, object, relation, modelId) =>
-      runTenantScoped(
-        db,
-        tenantId,
-        enforceRls,
-        `Failed to bootstrap check (${formatObjectRef(object)}#${relation}) for tenant '${tenantId}'`,
-        (q) => {
-          const modelExpr =
-            modelId === undefined
-              ? sql`(SELECT id FROM warded_models WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1)`
-              : sql`NULL::text`;
-          return q
-            .execute(
-              sql`SELECT
-                COALESCE((SELECT version FROM warded_tenants WHERE tenant_id = ${tenantId} LIMIT 1), 0)::int AS version,
-                ${modelExpr} AS latest_model_id,
-                COALESCE(
-                  (SELECT json_agg(json_build_array(object_type, object_id, relation, user_raw, condition_name, condition_context))
-                   FROM warded_tuples
-                   WHERE tenant_id = ${tenantId}
-                     AND object_type = ${object.typeName}
-                     AND object_id = ${object.id}
-                     AND relation = ${relation}),
-                  '[]'::json
-                ) AS tuples_json`,
-            )
-            .pipe(
-              Effect.flatMap((res) => {
-                const row = extractExecutedRows(res)[0];
-                const version = Number(row?.version ?? 0);
-                const latestModelId =
-                  typeof row?.latest_model_id === "string" ? row.latest_model_id : undefined;
-                const rawJson = row?.tuples_json;
-                const decoded: unknown =
-                  typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
-                const tuples: Tuple[] = [];
-                if (Array.isArray(decoded)) {
-                  for (let i = 0; i < decoded.length; i++) {
-                    const entry = decoded[i] as [
-                      string,
-                      string,
-                      string,
-                      string,
-                      string | null,
-                      Readonly<Record<string, unknown>> | null,
-                    ];
-                    const parsed = rowToTupleSync(tenantId, {
-                      objectType: entry[0],
-                      objectId: entry[1],
-                      relation: entry[2],
-                      userRaw: entry[3],
-                      conditionName: entry[4],
-                      conditionContext: entry[5],
-                    });
-                    if (parsed instanceof StoreError) return Effect.fail(parsed);
-                    tuples.push(parsed);
-                  }
-                }
-                return Effect.succeed({
-                  version,
-                  ...(latestModelId !== undefined ? { modelId: latestModelId } : {}),
-                  tuples,
-                });
-              }),
-            );
-        },
-      ),
-
-    readVersionAndLatestModelId: (tenantId, includeModelId) =>
-      runTenantScoped(
-        db,
-        tenantId,
-        enforceRls,
-        `Failed to read check metadata for tenant '${tenantId}'`,
-        (q) => {
-          const modelExpr = includeModelId
-            ? sql`(SELECT id FROM warded_models WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1)`
-            : sql`NULL::text`;
-          return q
-            .execute(
-              sql`SELECT
-                COALESCE((SELECT version FROM warded_tenants WHERE tenant_id = ${tenantId} LIMIT 1), 0)::int AS version,
-                ${modelExpr} AS latest_model_id`,
-            )
-            .pipe(
-              Effect.map((res) => {
-                const row = extractExecutedRows(res)[0];
-                const version = Number(row?.version ?? 0);
-                const latestModelId =
-                  typeof row?.latest_model_id === "string" ? row.latest_model_id : undefined;
-                return {
-                  version,
-                  ...(latestModelId !== undefined ? { modelId: latestModelId } : {}),
-                };
-              }),
-            );
-        },
-      ),
 
     readTuplesByObjectRelation: (tenantId, object, relation) =>
       runTenantScoped(
@@ -605,8 +615,8 @@ export const makePgTupleStore = (
             }
             if (filter?.objectType) conditions.push(eq(wardedTuples.objectType, filter.objectType));
 
-            const pageSize = Math.max(1, pagination?.pageSize ?? 50);
-            const offset = parseOffsetToken(pagination?.continuationToken);
+            const pageSize = yield* parseStrictPageSize(pagination?.pageSize);
+            const offset = yield* parseStrictOffsetToken(pagination?.continuationToken);
 
             const rows = yield* q
               .select({
@@ -647,16 +657,14 @@ export const makePgTupleStore = (
           Effect.gen(function* () {
             const conditions: SQL[] = [eq(wardedChangelog.tenantId, tenantId)];
             if (options?.type) conditions.push(eq(wardedChangelog.objectType, options.type));
-            if (options?.startTime) {
-              const dt = new Date(options.startTime);
-              if (Number.isFinite(dt.getTime())) {
-                conditions.push(gte(wardedChangelog.createdAt, dt));
-              }
+            const startDate = yield* parseStrictStartTime(options?.startTime);
+            if (startDate !== undefined) {
+              conditions.push(gte(wardedChangelog.createdAt, startDate));
             }
-            const afterSeq = parseOffsetToken(options?.continuationToken);
+            const afterSeq = yield* parseStrictOffsetToken(options?.continuationToken);
             if (afterSeq > 0) conditions.push(gt(wardedChangelog.sequence, afterSeq));
 
-            const pageSize = Math.max(1, options?.pageSize ?? 50);
+            const pageSize = yield* parseStrictPageSize(options?.pageSize);
 
             const rows = yield* q
               .select({
@@ -794,7 +802,18 @@ export const makePgModelStore = (
               dsl: wardedModels.dsl,
               createdAt: wardedModels.createdAt,
             })
-            .pipe(Effect.map((rows) => modelRowToRecord(rows[0]!))),
+            .pipe(
+              Effect.flatMap((rows) => {
+                const first = rows[0];
+                return first
+                  ? Effect.succeed(modelRowToRecord(first))
+                  : Effect.fail(
+                      new StoreError({
+                        message: `Insert into warded_models returned no rows for tenant '${tenantId}'`,
+                      }),
+                    );
+              }),
+            ),
       );
     },
 
@@ -842,34 +861,32 @@ export const makePgModelStore = (
         tenantId,
         enforceRls,
         `Failed to list models for tenant '${tenantId}'`,
-        (q) => {
-          const pageSize = Math.max(1, pagination?.pageSize ?? 50);
-          const offset = parseOffsetToken(pagination?.continuationToken);
+        (q) =>
+          Effect.gen(function* () {
+            const pageSize = yield* parseStrictPageSize(pagination?.pageSize);
+            const offset = yield* parseStrictOffsetToken(pagination?.continuationToken);
 
-          return q
-            .select({
-              id: wardedModels.id,
-              tenantId: wardedModels.tenantId,
-              modelJson: wardedModels.modelJson,
-              dsl: wardedModels.dsl,
-              createdAt: wardedModels.createdAt,
-            })
-            .from(wardedModels)
-            .where(eq(wardedModels.tenantId, tenantId))
-            .orderBy(desc(wardedModels.id))
-            .limit(pageSize + 1)
-            .offset(offset)
-            .pipe(
-              Effect.map((rows) => {
-                const hasMore = rows.length > pageSize;
-                const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
-                const models = pageRows.map(modelRowToRecord);
-                return hasMore
-                  ? { models, continuationToken: String(offset + pageSize) }
-                  : { models };
-              }),
-            );
-        },
+            const rows = yield* q
+              .select({
+                id: wardedModels.id,
+                tenantId: wardedModels.tenantId,
+                modelJson: wardedModels.modelJson,
+                dsl: wardedModels.dsl,
+                createdAt: wardedModels.createdAt,
+              })
+              .from(wardedModels)
+              .where(eq(wardedModels.tenantId, tenantId))
+              .orderBy(desc(wardedModels.id))
+              .limit(pageSize + 1)
+              .offset(offset);
+
+            const hasMore = rows.length > pageSize;
+            const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
+            const models = pageRows.map(modelRowToRecord);
+            return hasMore
+              ? { models, continuationToken: String(offset + pageSize) }
+              : { models };
+          }),
       ),
 
     purgeTenant: (tenantId) =>
@@ -947,6 +964,156 @@ export const makePgAssertionsStore = (
 };
 
 /**
+ * Combined Postgres backend fast-path used only when Postgres owns all Warded tables
+ * (`WardedPgLive` and `WardedPgRlsLive`). Keeps `PgTupleStoreLive` decoupled from `warded_models`.
+ */
+export const makePgBackendFastPath = (
+  db: EffectPostgresDatabase<any>,
+  options?: PgStoreOptions,
+): WardedBackendFastPathShape => {
+  const enforceRls = options?.enforceRls ?? false;
+
+  return {
+    readCheckBootstrap: (tenantId, object, relation, modelId) =>
+      runTenantScoped(
+        db,
+        tenantId,
+        enforceRls,
+        `Failed to bootstrap check (${formatObjectRef(object)}#${relation}) for tenant '${tenantId}'`,
+        (q) => {
+          const modelExpr =
+            modelId === undefined
+              ? sql`(SELECT id FROM warded_models WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1)`
+              : sql`NULL::text`;
+          return q
+            .execute(
+              sql`SELECT
+                COALESCE((SELECT version FROM warded_tenants WHERE tenant_id = ${tenantId} LIMIT 1), 0)::bigint AS version,
+                ${modelExpr} AS latest_model_id,
+                COALESCE(
+                  (SELECT json_agg(json_build_array(object_type, object_id, relation, user_raw, condition_name, condition_context))
+                   FROM warded_tuples
+                   WHERE tenant_id = ${tenantId}
+                     AND object_type = ${object.typeName}
+                     AND object_id = ${object.id}
+                     AND relation = ${relation}),
+                  '[]'::json
+                ) AS tuples_json`,
+            )
+            .pipe(
+              Effect.flatMap((res) =>
+                Effect.gen(function* () {
+                  const rows = yield* decodeExecutedRows(res, "readCheckBootstrap");
+                  const row = rows[0];
+                  if (!row) {
+                    return yield* Effect.fail(
+                      new StoreError({
+                        message: `readCheckBootstrap returned no rows for tenant '${tenantId}'`,
+                      }),
+                    );
+                  }
+                  const version = yield* decodeSafePgVersion(row.version, "readCheckBootstrap");
+                  const latestModelId =
+                    row.latest_model_id === null || row.latest_model_id === undefined
+                      ? undefined
+                      : typeof row.latest_model_id === "string"
+                        ? row.latest_model_id
+                        : yield* Effect.fail(
+                            new StoreError({
+                              message: `Malformed latest_model_id in readCheckBootstrap for tenant '${tenantId}'`,
+                            }),
+                          );
+                  const tuples = yield* decodeTuplesJsonAggregate(tenantId, row.tuples_json);
+                  return {
+                    version,
+                    ...(latestModelId !== undefined ? { modelId: latestModelId } : {}),
+                    tuples,
+                  };
+                }),
+              ),
+            );
+        },
+      ),
+
+    readVersionAndLatestModelId: (tenantId, includeModelId) =>
+      runTenantScoped(
+        db,
+        tenantId,
+        enforceRls,
+        `Failed to read check metadata for tenant '${tenantId}'`,
+        (q) => {
+          const modelExpr = includeModelId
+            ? sql`(SELECT id FROM warded_models WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1)`
+            : sql`NULL::text`;
+          return q
+            .execute(
+              sql`SELECT
+                COALESCE((SELECT version FROM warded_tenants WHERE tenant_id = ${tenantId} LIMIT 1), 0)::bigint AS version,
+                ${modelExpr} AS latest_model_id`,
+            )
+            .pipe(
+              Effect.flatMap((res) =>
+                Effect.gen(function* () {
+                  const rows = yield* decodeExecutedRows(res, "readVersionAndLatestModelId");
+                  const row = rows[0];
+                  if (!row) {
+                    return yield* Effect.fail(
+                      new StoreError({
+                        message: `readVersionAndLatestModelId returned no rows for tenant '${tenantId}'`,
+                      }),
+                    );
+                  }
+                  const version = yield* decodeSafePgVersion(
+                    row.version,
+                    "readVersionAndLatestModelId",
+                  );
+                  const latestModelId =
+                    row.latest_model_id === null || row.latest_model_id === undefined
+                      ? undefined
+                      : typeof row.latest_model_id === "string"
+                        ? row.latest_model_id
+                        : yield* Effect.fail(
+                            new StoreError({
+                              message: `Malformed latest_model_id in readVersionAndLatestModelId for tenant '${tenantId}'`,
+                            }),
+                          );
+                  return {
+                    version,
+                    ...(latestModelId !== undefined ? { modelId: latestModelId } : {}),
+                  };
+                }),
+              ),
+            );
+        },
+      ),
+
+    deleteStoreAtomic: (storeId) =>
+      db
+        .transaction((tx) =>
+          Effect.gen(function* () {
+            const deleted = yield* tx
+              .delete(wardedStores)
+              .where(eq(wardedStores.id, storeId))
+              .returning({ id: wardedStores.id });
+            if (deleted.length === 0) {
+              return false;
+            }
+            if (enforceRls) {
+              yield* setTransactionTenantContext(tx, storeId);
+            }
+            yield* tx.delete(wardedTuples).where(eq(wardedTuples.tenantId, storeId));
+            yield* tx.delete(wardedChangelog).where(eq(wardedChangelog.tenantId, storeId));
+            yield* tx.delete(wardedModels).where(eq(wardedModels.tenantId, storeId));
+            yield* tx.delete(wardedAssertions).where(eq(wardedAssertions.tenantId, storeId));
+            yield* tx.delete(wardedTenants).where(eq(wardedTenants.tenantId, storeId));
+            return true;
+          }),
+        )
+        .pipe(Effect.mapError(toStoreError(`Failed to delete store '${storeId}'`))),
+  };
+};
+
+/**
  * Run Warded's Drizzle v1.0.0 RC SQL migrations via `drizzle-orm/postgres/effect/migrator`.
  */
 export const migrateWarded = (
@@ -978,16 +1145,28 @@ export const PgAssertionsStoreLive: Layer.Layer<AssertionsStore, never, PgClient
     Effect.map(PgDrizzle.makeWithDefaults(), (db) => makePgAssertionsStore(db)),
   );
 
+export const PgBackendFastPathLive: Layer.Layer<WardedBackendFastPath, never, PgClientService> =
+  Layer.effect(
+    WardedBackendFastPath,
+    Effect.map(PgDrizzle.makeWithDefaults(), (db) => makePgBackendFastPath(db)),
+  );
+
 export const WardedPgLive: Layer.Layer<Warded, never, PgClientService> = WardedLive.pipe(
   Layer.provide(
-    Layer.mergeAll(PgStoreRegistryLive, PgTupleStoreLive, PgModelStoreLive, PgAssertionsStoreLive),
+    Layer.mergeAll(
+      PgStoreRegistryLive,
+      PgTupleStoreLive,
+      PgModelStoreLive,
+      PgAssertionsStoreLive,
+      PgBackendFastPathLive,
+    ),
   ),
 );
 
 /**
  * RLS-enforcing Warded Postgres layer: binds `app.tenant_id` locally on every
- * tenant-scoped Postgres transaction so non-superuser roles operate seamlessly
- * with `enableTenantRls(db)`.
+ * tenant-scoped Postgres transaction so non-superuser roles (and table owners once
+ * `enableTenantRls(db)` applies `FORCE ROW LEVEL SECURITY`) enforce tenant isolation.
  */
 export const WardedPgRlsLive: Layer.Layer<Warded, never, PgClientService> = WardedLive.pipe(
   Layer.provide(
@@ -1009,6 +1188,12 @@ export const WardedPgRlsLive: Layer.Layer<Warded, never, PgClientService> = Ward
         AssertionsStore,
         Effect.map(PgDrizzle.makeWithDefaults(), (db) =>
           makePgAssertionsStore(db, { enforceRls: true }),
+        ),
+      ),
+      Layer.effect(
+        WardedBackendFastPath,
+        Effect.map(PgDrizzle.makeWithDefaults(), (db) =>
+          makePgBackendFastPath(db, { enforceRls: true }),
         ),
       ),
     ),

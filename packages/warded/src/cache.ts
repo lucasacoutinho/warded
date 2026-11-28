@@ -20,6 +20,14 @@ export interface CheckCacheEntry {
  * A cached verdict is returned ONLY when:
  *   entry.version >= minToken && entry.version === currentStoreVersion
  */
+const encodeCacheKey = (
+  modelId: string,
+  userRaw: string,
+  objectRaw: string,
+  relation: string,
+  maxDepth: number,
+): string => JSON.stringify([modelId, userRaw, objectRaw, relation, maxDepth]);
+
 export class CheckCache {
   private readonly byTenant = new Map<string, Map<string, CheckCacheEntry>>();
   private totalEntries = 0;
@@ -43,7 +51,7 @@ export class CheckCache {
   ): CheckCacheEntry | undefined {
     const tMap = this.byTenant.get(tenantId);
     if (!tMap) return undefined;
-    const key = `${modelId}\0${userRaw}\0${objectRaw}\0${relation}\0${maxDepth}`;
+    const key = encodeCacheKey(modelId, userRaw, objectRaw, relation, maxDepth);
     const entry = tMap.get(key);
     if (!entry) return undefined;
     if (entry.version < minToken || entry.version !== currentVersion) {
@@ -64,7 +72,7 @@ export class CheckCache {
       tMap = new Map();
       this.byTenant.set(entry.tenantId, tMap);
     }
-    const key = `${entry.modelId}\0${userRaw}\0${objectRaw}\0${entry.relation}\0${entry.maxDepth}`;
+    const key = encodeCacheKey(entry.modelId, userRaw, objectRaw, entry.relation, entry.maxDepth);
     const existed = tMap.has(key);
     if (!existed && this.totalEntries >= this.maxEntries) {
       for (const [tid, m] of this.byTenant) {

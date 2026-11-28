@@ -193,13 +193,22 @@ export const formatUserRef = (ref: UserRef): string => {
   }
 };
 
+export const isValidRefSegment = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.length > 0 &&
+  !value.includes(":") &&
+  !value.includes("#") &&
+  !value.includes("\0");
+
+export const isValidObjectId = (value: unknown): value is string =>
+  isValidRefSegment(value) && value !== "*";
+
 export const parseObjectRef = (raw: string): ObjectRef | undefined => {
   const idx = raw.indexOf(":");
   if (idx <= 0 || idx === raw.length - 1) return undefined;
-  if (raw.includes("#")) return undefined;
   const typeName = raw.slice(0, idx);
   const id = raw.slice(idx + 1);
-  if (id === "*" || typeName.includes(":") || id.includes(":")) return undefined;
+  if (!isValidRefSegment(typeName) || !isValidObjectId(id)) return undefined;
   return { typeName, id };
 };
 
@@ -208,7 +217,7 @@ export const parseUserRef = (raw: string): UserRef | undefined => {
   if (hashIdx !== -1) {
     const objPart = raw.slice(0, hashIdx);
     const relation = raw.slice(hashIdx + 1);
-    if (!relation || relation.includes("#") || relation.includes(":")) return undefined;
+    if (!isValidRefSegment(relation)) return undefined;
     const obj = parseObjectRef(objPart);
     if (!obj) return undefined;
     return { kind: "userset", object: obj, relation };
@@ -217,35 +226,54 @@ export const parseUserRef = (raw: string): UserRef | undefined => {
   if (colonIdx <= 0 || colonIdx === raw.length - 1) return undefined;
   const typeName = raw.slice(0, colonIdx);
   const id = raw.slice(colonIdx + 1);
-  if (typeName.includes(":") || id.includes(":")) return undefined;
+  if (!isValidRefSegment(typeName)) return undefined;
   if (id === "*") {
     return { kind: "wildcard", typeName };
   }
+  if (!isValidObjectId(id)) return undefined;
   return { kind: "direct", ref: { typeName, id } };
 };
 
 export const parseUserFilter = (raw: string | UserFilter): UserFilter | undefined => {
-  if (typeof raw !== "string") return raw;
+  if (typeof raw !== "string") {
+    if (!isValidRefSegment(raw.typeName)) return undefined;
+    if (raw.relation !== undefined && !isValidRefSegment(raw.relation)) return undefined;
+    return raw.relation !== undefined
+      ? { typeName: raw.typeName, relation: raw.relation }
+      : { typeName: raw.typeName };
+  }
   const hashIdx = raw.indexOf("#");
   if (hashIdx === -1) {
-    return raw.length > 0 ? { typeName: raw } : undefined;
+    return isValidRefSegment(raw) ? { typeName: raw } : undefined;
   }
   const typeName = raw.slice(0, hashIdx);
   const relation = raw.slice(hashIdx + 1);
-  if (!typeName || !relation) return undefined;
+  if (!isValidRefSegment(typeName) || !isValidRefSegment(relation)) return undefined;
   return { typeName, relation };
 };
 
-export const normalizeObjectRef = (input: string | ObjectRef): ObjectRef | undefined =>
-  typeof input === "string" ? parseObjectRef(input) : { typeName: input.typeName, id: input.id };
+export const normalizeObjectRef = (input: string | ObjectRef): ObjectRef | undefined => {
+  if (typeof input === "string") return parseObjectRef(input);
+  if (!isValidRefSegment(input.typeName) || !isValidObjectId(input.id)) return undefined;
+  return { typeName: input.typeName, id: input.id };
+};
 
 export const normalizeUserRef = (input: string | UserRef): UserRef | undefined => {
   if (typeof input === "string") return parseUserRef(input);
   if (input.kind === "direct") {
+    if (!isValidRefSegment(input.ref.typeName) || !isValidObjectId(input.ref.id)) return undefined;
     return { kind: "direct", ref: { typeName: input.ref.typeName, id: input.ref.id } };
   }
   if (input.kind === "wildcard") {
+    if (!isValidRefSegment(input.typeName)) return undefined;
     return { kind: "wildcard", typeName: input.typeName };
+  }
+  if (
+    !isValidRefSegment(input.object.typeName) ||
+    !isValidObjectId(input.object.id) ||
+    !isValidRefSegment(input.relation)
+  ) {
+    return undefined;
   }
   return {
     kind: "userset",
@@ -257,8 +285,12 @@ export const normalizeUserRef = (input: string | UserRef): UserRef | undefined =
 export const normalizeTuple = (input: TupleInput): Tuple | undefined => {
   const object = normalizeObjectRef(input.object);
   const user = normalizeUserRef(input.user);
-  if (!object || !user || !input.relation) return undefined;
-  return input.condition !== undefined
-    ? { object, relation: input.relation, user, condition: input.condition }
-    : { object, relation: input.relation, user };
+  if (!object || !user || !isValidRefSegment(input.relation)) return undefined;
+  if (input.condition !== undefined) {
+    if (typeof input.condition.name !== "string" || input.condition.name.length === 0) {
+      return undefined;
+    }
+    return { object, relation: input.relation, user, condition: input.condition };
+  }
+  return { object, relation: input.relation, user };
 };

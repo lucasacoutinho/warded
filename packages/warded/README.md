@@ -92,6 +92,13 @@ import { Warded, WardedMemoryLive } from "warded";
 const program = Effect.gen(function* () {
 	const authz = yield* Warded.forModel(appModel);
 	yield* authz.syncModel("acme");
+	yield* authz.write({
+		tenantId: "acme",
+		writes: [
+			organization("acme").owner.grant(user("alice")),
+			document("q4").org.grant(organization("acme")),
+		],
+	});
 	return yield* authz.allowed({
 		tenantId: "acme",
 		user: user("alice"),

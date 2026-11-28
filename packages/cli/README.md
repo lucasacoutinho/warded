@@ -19,7 +19,14 @@ warded serve --port 8080 --api-key dev-secret
 warded serve --port 8080 --oidc-issuer https://auth.example.com --oidc-audience warded
 ```
 
-Programmatic entry points (`runCli`, `runFgaYamlSuite`, `validateModelFiles`, `transformModelFile`) are exported from `@warded/cli`.
+## Programmatic exports
+
+- `runCli(argv, io?)`
+- `validateModelFiles(filePaths)`
+- `transformModelFiles(filePaths, target)` (accepts an array of file paths and `"json" | "dsl"`)
+- `loadAuthModelFromFiles(filePaths)`
+- `runFgaTestFile(yamlPath)`
+- `startWardedNodeServer(options?)` (bounds incoming request bodies to `maxBodyBytes`, default 1 MiB)
 
 Full documentation: [github.com/lucasacoutinho/warded](https://github.com/lucasacoutinho/warded).
 

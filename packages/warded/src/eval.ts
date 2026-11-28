@@ -385,13 +385,42 @@ const removeUnordered = (arr: Tuple[], target: Tuple): void => {
 };
 
 /**
+ * Read-only view over a tenant's tuple index.
+ * Store snapshots expose this interface (never the mutable `TupleIndex`) so
+ * callers cannot mutate store internals out-of-band.
+ */
+export interface ReadonlyTupleIndex {
+  readonly size: number;
+  getBucket(o: ObjectRef, r: string): ObjectRelationBucket | undefined;
+  getTuples(o: ObjectRef, r: string): readonly Tuple[];
+  getByUserKey(uKey: string): readonly Tuple[];
+  hasObject(ref: ObjectRef): boolean;
+  getObjectsOfType(typeName: string): ObjectRef[];
+}
+
+/**
+ * Create a runtime-enforced read-only facade over a mutable `TupleIndex` so
+ * store consumers cannot invoke `add`, `remove`, or `clear`.
+ */
+export const asReadonlyTupleIndex = (index: TupleIndex): ReadonlyTupleIndex => ({
+  get size() {
+    return index.size;
+  },
+  getBucket: (o, r) => index.getBucket(o, r),
+  getTuples: (o, r) => index.getTuples(o, r),
+  getByUserKey: (uKey) => index.getByUserKey(uKey),
+  hasObject: (ref) => index.hasObject(ref),
+  getObjectsOfType: (typeName) => index.getObjectsOfType(typeName),
+});
+
+/**
  * Mutable incremental index over a tenant's tuple set providing:
  * - O(1) exact-user and wildcard lookup per `(object, relation)`
  * - Pre-filtered `usersets` and `directObjects` arrays per `(object, relation)`
  * - Reverse `byUser` lookup for reverse-reachability `ListObjects`
  * - Object existence and per-type candidate maps
  */
-export class TupleIndex {
+export class TupleIndex implements ReadonlyTupleIndex {
   private readonly buckets = new Map<string, ObjectRelationBucket>();
   private readonly byUser = new Map<string, Tuple[]>();
   private readonly objectsByType = new Map<string, Map<string, { ref: ObjectRef; count: number }>>();
@@ -538,50 +567,32 @@ export class TupleIndex {
 
 const EMPTY_TUPLES: readonly Tuple[] = [];
 
-interface CachedArrayIndex {
-  readonly index: TupleIndex;
-  length: number;
-  first: Tuple | undefined;
-  last: Tuple | undefined;
-}
-
-const arrayIndexCache = new WeakMap<readonly Tuple[], CachedArrayIndex>();
+const arrayIndexCache = new WeakMap<readonly Tuple[], TupleIndex>();
 
 /**
- * Retrieve or build a `TupleIndex` for a tuple array, safely handling both
- * immutable arrays (O(1) cache hit) and append-mutated arrays (`arr.push(...)`).
+ * Retrieve or build a `TupleIndex` for a tuple array.
+ * Only caches arrays sealed via `Object.freeze(...)` so in-place caller
+ * mutations on ordinary mutable arrays can never return a stale index.
  */
 export function getOrBuildTupleIndex(ts: readonly Tuple[]): TupleIndex {
-  const len = ts.length;
-  const first = len > 0 ? ts[0] : undefined;
-  const last = len > 0 ? ts[len - 1] : undefined;
-  const cached = arrayIndexCache.get(ts);
-
-  if (cached) {
-    if (cached.length === len && cached.first === first && cached.last === last) {
-      return cached.index;
-    }
-    // Fast incremental catch-up when tuples were appended in place
-    if (len > cached.length && cached.length > 0 && cached.first === first) {
-      for (let i = cached.length; i < len; i++) {
-        cached.index.add(ts[i]!);
-      }
-      cached.length = len;
-      cached.last = last;
-      return cached.index;
-    }
+  const isFrozen = Object.isFrozen(ts);
+  if (isFrozen) {
+    const cached = arrayIndexCache.get(ts);
+    if (cached) return cached;
   }
 
   const index = new TupleIndex();
-  for (let i = 0; i < len; i++) {
+  for (let i = 0; i < ts.length; i++) {
     index.add(ts[i]!);
   }
-  arrayIndexCache.set(ts, { index, length: len, first, last });
+  if (isFrozen) {
+    arrayIndexCache.set(ts, index);
+  }
   return index;
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Pure Lean-isomorphic evaluator (mirrors Warded/Eval.lean line-for-line)   */
+/*  Bucketed, Kleene-memoized evaluator (verified against Warded/Eval.lean)   */
 /* -------------------------------------------------------------------------- */
 
 export type ScopedTupleLookup = (o: ObjectRef, r: string) => readonly Tuple[];
@@ -786,8 +797,8 @@ const evalTtuFromBucket = (
 
 const evalExprFast = (
   cm: CompiledModel,
-  index: TupleIndex,
-  ctxIndex: TupleIndex | undefined,
+  index: ReadonlyTupleIndex,
+  ctxIndex: ReadonlyTupleIndex | undefined,
   ce: CondEval,
   u: UserRef,
   uKey: string,
@@ -858,8 +869,8 @@ const evalExprFast = (
  */
 export const evalCheckWithIndex = (
   m: AuthModel,
-  index: TupleIndex,
-  ctxIndex: TupleIndex | undefined,
+  index: ReadonlyTupleIndex,
+  ctxIndex: ReadonlyTupleIndex | undefined,
   ce: CondEval,
   fuel: number,
   u: UserRef,
@@ -870,106 +881,22 @@ export const evalCheckWithIndex = (
   const cm = compileModel(m);
   const uKey = formatUserRef(u);
 
-  if (initialVisited === undefined || initialVisited.length === 0) {
-    if (fuel <= 0) return "depthExceeded";
-    const rootRel = getCompiledRelation(cm, o.typeName, r);
-    if (!rootRel) return "denied";
-    if (u.kind === "userset" && u.relation === r && objectRefEq(u.object, o)) {
-      return "allowed";
+  const hasInitialVisited = initialVisited !== undefined && initialVisited.length > 0;
+  let visited: Set<string> | undefined;
+  let memo: Map<string, "allowed" | "denied"> | undefined;
+
+  if (hasInitialVisited) {
+    visited = new Set<string>();
+    for (let i = 0; i < initialVisited.length; i++) {
+      const n = initialVisited[i]!;
+      visited.add(`${n.object.typeName}:${n.object.id}#${n.relation}`);
     }
-
-    // Zero-allocation leaf fast path for direct-only checks (no visited Set / memo Map)
-    if (rootRel.def.rewrite.kind === "this") {
-      const b1 = index.getBucket(o, r);
-      const b2 = ctxIndex?.getBucket(o, r);
-      let acc = evalDirectFromBucket(rootRel, ce, u, uKey, b1);
-      if (acc === "allowed") return "allowed";
-      if (b2) {
-        acc = outcomeOr(acc, evalDirectFromBucket(rootRel, ce, u, uKey, b2));
-        if (acc === "allowed") return "allowed";
-      }
-      if ((!b1 || b1.usersets.length === 0) && (!b2 || b2.usersets.length === 0)) {
-        return acc;
-      }
-    }
-
-    let visited: Set<string> | undefined;
-    let memo: Map<string, "allowed" | "denied"> | undefined;
-
-    const walk = (remFuel: number, curO: ObjectRef, curR: string): CheckOutcome => {
-      const nodeKey = `${curO.typeName}:${curO.id}#${curR}`;
-      if (visited!.has(nodeKey)) return "cycle";
-      if (remFuel <= 0) return "depthExceeded";
-      const rel = getCompiledRelation(cm, curO.typeName, curR);
-      if (!rel) return "denied";
-      if (u.kind === "userset" && u.relation === curR && objectRefEq(u.object, curO)) {
-        return "allowed";
-      }
-
-      const memoKey = `${nodeKey}@${remFuel}`;
-      const cached = memo!.get(memoKey);
-      if (cached !== undefined) return cached;
-
-      visited!.add(nodeKey);
-      let result: CheckOutcome;
-      try {
-        result = evalExprFast(
-          cm,
-          index,
-          ctxIndex,
-          ce,
-          u,
-          uKey,
-          curO,
-          curR,
-          rel,
-          (oNext, rNext) => walk(remFuel - 1, oNext, rNext),
-          rel.def.rewrite,
-        );
-      } finally {
-        visited!.delete(nodeKey);
-      }
-
-      if (result === "allowed" || result === "denied") {
-        memo!.set(memoKey, result);
-      }
-      return result;
-    };
-
-    const rootStep = (oNext: ObjectRef, rNext: string): CheckOutcome => {
-      if (visited === undefined) {
-        visited = new Set<string>();
-        visited.add(`${o.typeName}:${o.id}#${r}`);
-        memo = new Map<string, "allowed" | "denied">();
-      }
-      return walk(fuel - 1, oNext, rNext);
-    };
-
-    return evalExprFast(
-      cm,
-      index,
-      ctxIndex,
-      ce,
-      u,
-      uKey,
-      o,
-      r,
-      rootRel,
-      rootStep,
-      rootRel.def.rewrite,
-    );
+    memo = new Map<string, "allowed" | "denied">();
   }
-
-  const visited = new Set<string>();
-  for (let i = 0; i < initialVisited.length; i++) {
-    const n = initialVisited[i]!;
-    visited.add(`${n.object.typeName}:${n.object.id}#${n.relation}`);
-  }
-  const memo = new Map<string, "allowed" | "denied">();
 
   const walk = (remFuel: number, curO: ObjectRef, curR: string): CheckOutcome => {
     const nodeKey = `${curO.typeName}:${curO.id}#${curR}`;
-    if (visited.has(nodeKey)) return "cycle";
+    if (visited!.has(nodeKey)) return "cycle";
     if (remFuel <= 0) return "depthExceeded";
     const rel = getCompiledRelation(cm, curO.typeName, curR);
     if (!rel) return "denied";
@@ -978,10 +905,10 @@ export const evalCheckWithIndex = (
     }
 
     const memoKey = `${nodeKey}@${remFuel}`;
-    const cached = memo.get(memoKey);
+    const cached = memo!.get(memoKey);
     if (cached !== undefined) return cached;
 
-    visited.add(nodeKey);
+    visited!.add(nodeKey);
     let result: CheckOutcome;
     try {
       result = evalExprFast(
@@ -998,16 +925,63 @@ export const evalCheckWithIndex = (
         rel.def.rewrite,
       );
     } finally {
-      visited.delete(nodeKey);
+      visited!.delete(nodeKey);
     }
 
     if (result === "allowed" || result === "denied") {
-      memo.set(memoKey, result);
+      memo!.set(memoKey, result);
     }
     return result;
   };
 
-  return walk(fuel, o, r);
+  if (hasInitialVisited) {
+    return walk(fuel, o, r);
+  }
+
+  if (fuel <= 0) return "depthExceeded";
+  const rootRel = getCompiledRelation(cm, o.typeName, r);
+  if (!rootRel) return "denied";
+  if (u.kind === "userset" && u.relation === r && objectRefEq(u.object, o)) {
+    return "allowed";
+  }
+
+  // Zero-allocation leaf fast path for direct-only checks (no visited Set / memo Map)
+  if (rootRel.def.rewrite.kind === "this") {
+    const b1 = index.getBucket(o, r);
+    const b2 = ctxIndex?.getBucket(o, r);
+    let acc = evalDirectFromBucket(rootRel, ce, u, uKey, b1);
+    if (acc === "allowed") return "allowed";
+    if (b2) {
+      acc = outcomeOr(acc, evalDirectFromBucket(rootRel, ce, u, uKey, b2));
+      if (acc === "allowed") return "allowed";
+    }
+    if ((!b1 || b1.usersets.length === 0) && (!b2 || b2.usersets.length === 0)) {
+      return acc;
+    }
+  }
+
+  const rootStep = (oNext: ObjectRef, rNext: string): CheckOutcome => {
+    if (visited === undefined) {
+      visited = new Set<string>();
+      visited.add(`${o.typeName}:${o.id}#${r}`);
+      memo = new Map<string, "allowed" | "denied">();
+    }
+    return walk(fuel - 1, oNext, rNext);
+  };
+
+  return evalExprFast(
+    cm,
+    index,
+    ctxIndex,
+    ce,
+    u,
+    uKey,
+    o,
+    r,
+    rootRel,
+    rootStep,
+    rootRel.def.rewrite,
+  );
 };
 
 export const evalExprWith = (
@@ -1129,16 +1103,7 @@ export const evalCheck = (
 /**
  * Indexed `(object, relation)` evaluator proved equivalent to `evalCheck` in Lean O14.
  */
-export const evalCheckIndexed = (
-  m: AuthModel,
-  ts: readonly Tuple[],
-  fuel: number,
-  visited: readonly CheckNode[],
-  u: UserRef,
-  o: ObjectRef,
-  r: string,
-  ce: CondEval = alwaysSatisfiedCondEval,
-): CheckOutcome => evalCheckWithIndex(m, getOrBuildTupleIndex(ts), undefined, ce, fuel, u, o, r, visited);
+export const evalCheckIndexed = evalCheck;
 
 /* -------------------------------------------------------------------------- */
 /*  Async & Native Effect indexed evaluators (Lean O14)                       */
@@ -1548,8 +1513,8 @@ export const candidateUsersOfType = (ts: readonly Tuple[], targetType: string): 
  */
 export const collectReverseReachableObjects = (
   m: AuthModel,
-  index: TupleIndex,
-  ctxIndex: TupleIndex | undefined,
+  index: ReadonlyTupleIndex,
+  ctxIndex: ReadonlyTupleIndex | undefined,
   u: UserRef,
   targetType: string,
   targetRel: string,
@@ -1688,8 +1653,8 @@ export const listUsersConcrete = (
 
 const expandExpr = (
   cm: CompiledModel,
-  index: TupleIndex,
-  ctxIndex: TupleIndex | undefined,
+  index: ReadonlyTupleIndex,
+  ctxIndex: ReadonlyTupleIndex | undefined,
   o: ObjectRef,
   r: string,
   rel: CompiledRelation,
@@ -1754,8 +1719,8 @@ const expandExpr = (
 
 export const expandWithIndex = (
   m: AuthModel,
-  index: TupleIndex,
-  ctxIndex: TupleIndex | undefined,
+  index: ReadonlyTupleIndex,
+  ctxIndex: ReadonlyTupleIndex | undefined,
   o: ObjectRef,
   r: string,
 ): ExpandTree => {
@@ -2010,7 +1975,7 @@ export const validateCheckInputs = (
 
 export const checkStrictWithIndex = (
   m: AuthModel,
-  index: TupleIndex,
+  index: ReadonlyTupleIndex,
   u: UserRef,
   o: ObjectRef,
   r: string,
@@ -2078,6 +2043,12 @@ export const checkStrictAsync = async (
   return { allowed: outcome === "allowed", outcome };
 };
 
+export interface PrefetchedTupleBucket {
+  readonly object: ObjectRef;
+  readonly relation: string;
+  readonly tuples: readonly Tuple[];
+}
+
 export const checkStrictEffect = <E, R>(
   m: AuthModel,
   lookupByObjectRelation: EffectScopedTupleLookup<E, R>,
@@ -2087,7 +2058,7 @@ export const checkStrictEffect = <E, R>(
   contextualTuples: readonly Tuple[] = [],
   maxDepth: number = DEFAULT_MAX_DEPTH,
   context?: Readonly<Record<string, unknown>>,
-  prefetchedBuckets?: ReadonlyMap<string, readonly Tuple[]>,
+  prefetchedBuckets?: readonly PrefetchedTupleBucket[],
 ): Effect.Effect<
   { readonly allowed: boolean; readonly outcome: CheckOutcome; readonly fetchedBuckets: number },
   E | WardedValidationError | ResolutionTooComplexError,
@@ -2106,22 +2077,12 @@ export const checkStrictEffect = <E, R>(
     let fetchedBuckets = 0;
     const ctxIndex = contextualTuples.length > 0 ? getOrBuildTupleIndex(contextualTuples) : undefined;
     if (prefetchedBuckets) {
-      for (const [key, fetched] of prefetchedBuckets) {
+      for (let i = 0; i < prefetchedBuckets.length; i++) {
+        const bucket = prefetchedBuckets[i]!;
+        const key = `${bucket.object.typeName}:${bucket.object.id}#${bucket.relation}`;
         fetchedBuckets++;
-        if (ctxIndex) {
-          const hashIdx = key.lastIndexOf("#");
-          const colonIdx = key.indexOf(":");
-          const extra =
-            hashIdx > 0 && colonIdx > 0
-              ? ctxIndex.getTuples(
-                  { typeName: key.slice(0, colonIdx), id: key.slice(colonIdx + 1, hashIdx) },
-                  key.slice(hashIdx + 1),
-                )
-              : EMPTY_TUPLES;
-          memo.set(key, extra.length > 0 ? [...fetched, ...extra] : fetched);
-        } else {
-          memo.set(key, fetched);
-        }
+        const extra = ctxIndex ? ctxIndex.getTuples(bucket.object, bucket.relation) : EMPTY_TUPLES;
+        memo.set(key, extra.length > 0 ? [...bucket.tuples, ...extra] : bucket.tuples);
       }
     }
     const cachedLookup: EffectScopedTupleLookup<E, R> = (obj, rel) =>
@@ -2176,7 +2137,7 @@ export const validateListObjectsInputs = (
 
 export const listObjectsStrictWithIndex = (
   m: AuthModel,
-  index: TupleIndex,
+  index: ReadonlyTupleIndex,
   u: UserRef,
   targetType: string,
   r: string,
@@ -2221,8 +2182,8 @@ export const listObjectsStrict = (
 
 const walkReachableForListUsers = (
   cm: CompiledModel,
-  index: TupleIndex,
-  ctxIndex: TupleIndex | undefined,
+  index: ReadonlyTupleIndex,
+  ctxIndex: ReadonlyTupleIndex | undefined,
   ce: CondEval,
   rootObj: ObjectRef,
   rootRel: string,
@@ -2242,7 +2203,7 @@ const walkReachableForListUsers = (
   };
 
   const walkNode = (o: ObjectRef, r: string, remaining: number, checkErrors: boolean): void => {
-    if (conditionError || remaining <= 0) return;
+    if (remaining <= 0) return;
     const key = `${o.typeName}:${o.id}#${r}:${checkErrors ? "1" : "0"}`;
     const prevRem = bestRemaining.get(key);
     if (prevRem !== undefined && prevRem >= remaining) return;
@@ -2252,7 +2213,6 @@ const walkReachableForListUsers = (
 
     const scanBucket = (tuples: readonly Tuple[], propagateErr: boolean): void => {
       for (let i = 0; i < tuples.length; i++) {
-        if (conditionError) return;
         const t = tuples[i]!;
         if (!allowsCompiledDirectUser(rel, t.user, t.condition?.name)) continue;
         if (t.user.kind === "direct") {
@@ -2261,9 +2221,10 @@ const walkReachableForListUsers = (
               const c = evalTupleCond(ce, t);
               if (c === "error") {
                 conditionError = true;
-                return;
+                addUser(t.user.ref);
+              } else if (c === "satisfied") {
+                addUser(t.user.ref);
               }
-              if (c === "satisfied") addUser(t.user.ref);
             } else {
               addUser(t.user.ref);
             }
@@ -2273,7 +2234,6 @@ const walkReachableForListUsers = (
             const c = evalTupleCond(ce, t);
             if (c === "error") {
               conditionError = true;
-              return;
             }
           }
         } else if (t.user.kind === "userset") {
@@ -2281,9 +2241,8 @@ const walkReachableForListUsers = (
             const c = evalTupleCond(ce, t);
             if (c === "error") {
               conditionError = true;
-              return;
-            }
-            if (c === "satisfied") {
+              walkNode(t.user.object, t.user.relation, remaining - 1, true);
+            } else if (c === "satisfied") {
               walkNode(t.user.object, t.user.relation, remaining - 1, true);
             }
           } else {
@@ -2300,7 +2259,6 @@ const walkReachableForListUsers = (
       propagateErr: boolean,
     ): void => {
       for (let i = 0; i < tuples.length; i++) {
-        if (conditionError) return;
         const t = tuples[i]!;
         if (
           t.user.kind === "direct" &&
@@ -2311,9 +2269,8 @@ const walkReachableForListUsers = (
             const c = evalTupleCond(ce, t);
             if (c === "error") {
               conditionError = true;
-              return;
-            }
-            if (c === "satisfied") {
+              walkNode(t.user.ref, computedUserset, remaining - 1, true);
+            } else if (c === "satisfied") {
               walkNode(t.user.ref, computedUserset, remaining - 1, true);
             }
           } else {
@@ -2324,11 +2281,10 @@ const walkReachableForListUsers = (
     };
 
     const walkExpr = (e: UsersetExpr, propagateErr: boolean): void => {
-      if (conditionError) return;
       switch (e.kind) {
         case "this":
           scanBucket(index.getTuples(o, r), propagateErr);
-          if (ctxIndex && !conditionError) scanBucket(ctxIndex.getTuples(o, r), propagateErr);
+          if (ctxIndex) scanBucket(ctxIndex.getTuples(o, r), propagateErr);
           return;
         case "computed":
           walkNode(o, e.relation, remaining - 1, propagateErr);
@@ -2342,7 +2298,7 @@ const walkReachableForListUsers = (
             e.computedUserset,
             propagateErr,
           );
-          if (ctxIndex && !conditionError) {
+          if (ctxIndex) {
             scanTtu(
               tsRel,
               ctxIndex.getBucket(o, e.tupleset)?.directObjects ?? EMPTY_TUPLES,
@@ -2372,8 +2328,8 @@ const walkReachableForListUsers = (
 };
 
 const makeFreshWildcardProbe = (
-  index: TupleIndex,
-  ctxIndex: TupleIndex | undefined,
+  index: ReadonlyTupleIndex,
+  ctxIndex: ReadonlyTupleIndex | undefined,
   typeName: string,
 ): UserRef => {
   let id = "__warded_probe_wildcard";
@@ -2388,7 +2344,7 @@ const makeFreshWildcardProbe = (
 
 export const listUsersStrictWithIndex = (
   m: AuthModel,
-  index: TupleIndex,
+  index: ReadonlyTupleIndex,
   o: ObjectRef,
   r: string,
   filters: readonly UserFilter[],
@@ -2442,6 +2398,9 @@ export const listUsersStrictWithIndex = (
   for (let fi = 0; fi < filters.length; fi++) {
     const filter = filters[fi]!;
     const walked = walkReachableForListUsers(cm, index, ctxIndex, evalCond, o, r, filter, maxDepth);
+    // Per OpenFGA 1.1 (`abac_tests.yaml` `relation_through_ttu_with_condition`), ListUsers must
+    // fail with code 2000 whenever any reachable conditional edge cannot be evaluated, because
+    // an unresolved branch could grant access to additional users beyond other union branches.
     if (walked.conditionError) {
       raiseIndeterminateError("conditionError", maxDepth, getLastError);
     }
@@ -2471,8 +2430,8 @@ export const listUsersStrictWithIndex = (
       }
 
       const concreteUsers = walked.concreteUsers;
-      if (!rootRel.hasNonMonotone) {
-        // Positive-only rewrite graph (no intersection/exclusion): every concrete user reached
+      if (!rootRel.hasNonMonotone && !walked.conditionError) {
+        // Positive-only rewrite graph without condition errors: every concrete user reached
         // within maxDepth with satisfied conditions is guaranteed allowed without per-user re-check.
         if (filters.length === 1) {
           for (let i = 0; i < concreteUsers.length; i++) {

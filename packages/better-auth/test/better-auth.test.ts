@@ -214,20 +214,66 @@ describe("@warded/better-auth", () => {
         headers: aliceHeaders,
       });
 
+      // Set active organization on Alice's and Bob's sessions so session endpoints are scoped to orgId
+      await auth.api.setActiveOrganization({
+        body: { organizationId: orgId },
+        headers: aliceHeaders,
+      });
+      await auth.api.setActiveOrganization({
+        body: { organizationId: orgId },
+        headers: bobHeaders,
+      });
+
       // 5. Call real Better Auth plugin endpoints (`POST /api/auth/warded/check` & `/warded/list-objects`)
-      const postWarded = async (path: string, headers: Headers, body: unknown) => {
+      const postWardedRaw = async (path: string, headers: Headers, body: unknown) => {
         const reqHeaders = new Headers(headers);
         reqHeaders.set("content-type", "application/json");
-        const res = await auth.handler(
+        return auth.handler(
           new Request(`http://localhost:3000/api/auth${path}`, {
             method: "POST",
             headers: reqHeaders,
             body: JSON.stringify(body),
           }),
         );
+      };
+
+      const postWarded = async (path: string, headers: Headers, body: unknown) => {
+        const res = await postWardedRaw(path, headers, body);
         expect(res.status).toBe(200);
         return (await res.json()) as Record<string, unknown>;
       };
+
+      // Security checks: cross-tenant override, contextualTuples injection, and untrusted context fail closed (403)
+      expect(
+        (
+          await postWardedRaw("/warded/check", bobHeaders, {
+            tenantId: "victim_org",
+            relation: "member",
+            object: "organization:victim_org",
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await postWardedRaw("/warded/list-objects", bobHeaders, {
+            tenantId: orgId,
+            type: "team",
+            relation: "member",
+            contextualTuples: [
+              { user: `user:${bobId}`, relation: "owner", object: `organization:${orgId}` },
+            ],
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await postWardedRaw("/warded/check", bobHeaders, {
+            relation: "member",
+            object: `organization:${orgId}`,
+            context: { spoofed: true },
+          })
+        ).status,
+      ).toBe(403);
 
       // Alice (org owner) inherits team:core#member via `admin from organization`
       const aliceTeamCheck = await postWarded("/warded/check", aliceHeaders, {

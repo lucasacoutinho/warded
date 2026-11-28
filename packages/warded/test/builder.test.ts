@@ -3,11 +3,13 @@ import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import {
   cel,
+  checkStrict,
   cond,
   createWarded,
   defineModel,
   diffModels,
   entity,
+  evaluateConditionExpression,
   extendModel,
   formatDsl,
   formatObjectRef,
@@ -21,8 +23,10 @@ import {
   t,
   toOpenFgaJson,
   UnauthorizedError,
+  validateModel,
   Warded,
   WardedMemoryLive,
+  WardedValidationError,
 } from "../src/index.ts";
 
 const activeGrant = cond("active_grant", {
@@ -477,5 +481,166 @@ describe("Entity handles, typed model evolution, CEL builder, and Warded clients
     };
 
     expect(typeof _typeAssertions).toBe("function");
+  });
+
+  test("hardening regressions: ternary chaining, CEL sandbox, DSL/JSON validation, consistency, and mutable arrays", async () => {
+    // 1. makeBoolExpr.then preserves ternary code across chained methods
+    const regionalLimit = cond("regional_limit", {
+      params: { is_eu: t.bool(), eu_limit: t.int(), us_limit: t.int(), amount: t.int() },
+      expr: (p) => p.is_eu.then(p.eu_limit, p.us_limit).gte(p.amount),
+    });
+    expect(regionalLimit.def.expression).toBe("((is_eu ? eu_limit : us_limit) >= amount)");
+    expect(
+      evaluateConditionExpression(regionalLimit.def, {
+        is_eu: true,
+        eu_limit: 50,
+        us_limit: 100,
+        amount: 75,
+      }),
+    ).toEqual({ outcome: "unsatisfied" });
+    expect(
+      evaluateConditionExpression(regionalLimit.def, {
+        is_eu: false,
+        eu_limit: 50,
+        us_limit: 100,
+        amount: 75,
+      }),
+    ).toEqual({ outcome: "satisfied" });
+
+    // 2. Reserved relation names and conflicting condition parameter signatures are rejected
+    expect(() => entity("bad", { name: r.direct(user) } as any)).toThrow(ModelValidationError);
+    expect(() => user("alice:forged")).toThrow(ModelParseError);
+    const cInt = cond("dup_cond", { params: { x: t.int() }, expr: (p) => p.x.eq(p.x) });
+    const cStr = cond("dup_cond", { params: { x: t.string() }, expr: (p) => p.x.eq(p.x) });
+    const conflictEntity = entity("conflict", {
+      viewer: r.direct(user.when(cInt), user.when(cStr)),
+    });
+    expect(() => defineModel({ user, conflict: conflictEntity })).toThrow(ModelValidationError);
+
+    // 3. CEL sandbox: prototype isolation, private Symbol branding, ReDoS rejection, strict RFC 3339, negative uint, unary depth
+    expect(
+      evaluateConditionExpression(
+        { name: "proto", parameters: { m: { typeName: "map" } }, expression: "has(m.toString)" },
+        { m: {} },
+      ),
+    ).toEqual({ outcome: "unsatisfied" });
+    expect(
+      evaluateConditionExpression(
+        {
+          name: "forged_ts",
+          parameters: { ts: { typeName: "timestamp" } },
+          expression: "ts > timestamp('2020-01-01T00:00:00Z')",
+        },
+        { ts: { __cel: "timestamp", ms: 9999999999999 } },
+      ).outcome,
+    ).toBe("error");
+    expect(
+      evaluateConditionExpression(
+        {
+          name: "redos",
+          parameters: { s: { typeName: "string" }, pat: { typeName: "string" } },
+          expression: "s.matches(pat)",
+        },
+        { s: "aaaaaaaaaaaaaaaaaaaaaaaa!", pat: "(a+)+$" },
+      ).outcome,
+    ).toBe("error");
+    expect(
+      evaluateConditionExpression(
+        { name: "tz", parameters: { ts: { typeName: "timestamp" } }, expression: "ts == ts" },
+        { ts: "2026-01-01T00:00:00" },
+      ).outcome,
+    ).toBe("error");
+    expect(
+      evaluateConditionExpression(
+        { name: "neg_uint", parameters: {}, expression: "uint(-1) >= 0" },
+        {},
+      ).outcome,
+    ).toBe("error");
+    expect(
+      evaluateConditionExpression(
+        { name: "deep_unary", parameters: { b: { typeName: "bool" } }, expression: "!".repeat(80) + "b" },
+        { b: true },
+      ).outcome,
+    ).toBe("error");
+
+    // 4. DSL mixed operator parenthesization & braces inside CEL string literals + OpenFGA JSON strictness
+    expect(() =>
+      parseDsl(
+        "model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define a: [user]\n    define b: [user]\n    define c: a or b and a\n",
+      ),
+    ).toThrow(ModelParseError);
+    const braced = parseDsl(
+      `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with has_braces]\ncondition has_braces(s: string) {\n  s == "{ok}"\n}\n`,
+    );
+    expect(validateModel(braced)).toEqual([]);
+    expect(() =>
+      fromOpenFgaJson({
+        schema_version: "1.1",
+        type_definitions: [
+          {
+            type: "doc",
+            relations: { viewer: { this: {}, computedUserset: { relation: "viewer" } } },
+          },
+        ],
+      }),
+    ).toThrow(ModelParseError);
+
+    // 5. write() requires model when validate !== false; minConsistencyToken & strict pagination enforced
+    const authz = createWarded(SAAS_MODEL);
+    await expect(
+      authz.write({ tenantId: "uninitialized", writes: [organization("acme").owner.grant(user("alice"))] }),
+    ).rejects.toBeInstanceOf(WardedValidationError);
+    await authz.syncModel("acme");
+    await expect(
+      authz.check({
+        tenantId: "acme",
+        user: user("alice"),
+        target: organization("acme").owner,
+        minConsistencyToken: 5,
+      }),
+    ).rejects.toBeInstanceOf(WardedValidationError);
+    await expect(
+      authz.read({ tenantId: "acme", continuationToken: "not-a-number" }),
+    ).rejects.toBeInstanceOf(WardedValidationError);
+
+    // 6. Non-frozen mutable tuple array interior mutation does not return stale index decisions
+    const mkTuple = (uid: string, rel: string) => ({
+      object: { typeName: "organization", id: "acme" },
+      relation: rel,
+      user: { kind: "direct" as const, ref: { typeName: "user", id: uid } },
+    });
+    const mutableTuples = [
+      mkTuple("alice", "owner"),
+      mkTuple("bob", "member"),
+      mkTuple("carol", "member"),
+    ];
+    expect(
+      checkStrict(
+        SAAS_MODEL,
+        mutableTuples,
+        { kind: "direct", ref: { typeName: "user", id: "bob" } },
+        { typeName: "organization", id: "acme" },
+        "member",
+      ).allowed,
+    ).toBe(true);
+    mutableTuples[1] = mkTuple("dave", "member");
+    expect(
+      checkStrict(
+        SAAS_MODEL,
+        mutableTuples,
+        { kind: "direct", ref: { typeName: "user", id: "bob" } },
+        { typeName: "organization", id: "acme" },
+        "member",
+      ).allowed,
+    ).toBe(false);
+    expect(
+      checkStrict(
+        SAAS_MODEL,
+        mutableTuples,
+        { kind: "direct", ref: { typeName: "user", id: "dave" } },
+        { typeName: "organization", id: "acme" },
+        "member",
+      ).allowed,
+    ).toBe(true);
   });
 });

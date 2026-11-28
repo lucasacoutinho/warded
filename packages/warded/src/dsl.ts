@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import { validateCelExpression } from "./cel.ts";
 import { ModelParseError, ModelValidationError } from "./errors.ts";
 import type {
   AuthModel,
@@ -116,15 +117,30 @@ class ExprParser {
 
   private parseBinary(): UsersetExpr {
     let left = this.parseAtom();
+    let activeOp: "or" | "and" | "but not" | undefined;
     while (this.pos < this.tokens.length) {
       const tok = this.peek();
       if (!tok || tok.kind !== "ident") break;
 
       if (tok.value === "or") {
+        if (activeOp !== undefined && activeOp !== "or") {
+          throw new ModelParseError({
+            message: `Mixed '${activeOp}' and 'or' operators require explicit parentheses`,
+            line: this.lineNumber,
+          });
+        }
+        activeOp = "or";
         this.consume();
         const right = this.parseAtom();
         left = { kind: "union", lhs: left, rhs: right };
       } else if (tok.value === "and") {
+        if (activeOp !== undefined && activeOp !== "and") {
+          throw new ModelParseError({
+            message: `Mixed '${activeOp}' and 'and' operators require explicit parentheses`,
+            line: this.lineNumber,
+          });
+        }
+        activeOp = "and";
         this.consume();
         const right = this.parseAtom();
         left = { kind: "intersection", lhs: left, rhs: right };
@@ -133,6 +149,13 @@ class ExprParser {
         this.peek(1)?.kind === "ident" &&
         this.peek(1)?.value === "not"
       ) {
+        if (activeOp !== undefined) {
+          throw new ModelParseError({
+            message: `Mixed '${activeOp}' and 'but not' operators require explicit parentheses`,
+            line: this.lineNumber,
+          });
+        }
+        activeOp = "but not";
         this.consume();
         this.consume();
         const right = this.parseAtom();
@@ -327,6 +350,34 @@ function parseConditionBlock(block: string, lineNumber: number): ConditionDef {
  * Parse an OpenFGA 1.1 DSL string (including named conditions and inline `$expression`)
  * into a Warded `AuthModel`.
  */
+const updateBraceDepth = (line: string, depth: number): { readonly depth: number; readonly sawOpen: boolean } => {
+  let d = depth;
+  let sawOpen = false;
+  let quote: "'" | '"' | undefined;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote !== undefined) {
+      if (ch === "\\") {
+        i++;
+      } else if (ch === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") {
+      d++;
+      sawOpen = true;
+    } else if (ch === "}") {
+      d--;
+    }
+  }
+  return { depth: d, sawOpen };
+};
+
 export function parseDsl(source: string): AuthModel {
   const rawLines = source.split(/\r?\n/);
   const types: { name: string; relations: RelationDef[] }[] = [];
@@ -344,22 +395,16 @@ export function parseDsl(source: string): AuthModel {
 
     if (inCondition) {
       logicalLines[logicalLines.length - 1]!.text += "\n" + cleaned;
-      for (const ch of cleaned) {
-        if (ch === "{") braceDepth++;
-        else if (ch === "}") braceDepth--;
-      }
+      braceDepth = updateBraceDepth(cleaned, braceDepth).depth;
       if (braceDepth <= 0) inCondition = false;
       continue;
     }
 
     if (cleaned.startsWith("condition ")) {
       logicalLines.push({ text: cleaned, lineNumber: idx + 1 });
-      braceDepth = 0;
-      for (const ch of cleaned) {
-        if (ch === "{") braceDepth++;
-        else if (ch === "}") braceDepth--;
-      }
-      inCondition = braceDepth > 0 || !cleaned.includes("{");
+      const res = updateBraceDepth(cleaned, 0);
+      braceDepth = res.depth;
+      inCondition = braceDepth > 0 || !res.sawOpen;
       continue;
     }
 
@@ -626,34 +671,88 @@ const exprToOpenFgaJson = (e: UsersetExpr): OpenFgaUsersetJson => {
   }
 };
 
-const openFgaJsonToExpr = (u: OpenFgaUsersetJson): UsersetExpr => {
-  if (u.this !== undefined) return { kind: "this" };
-  if (u.computedUserset) return { kind: "computed", relation: u.computedUserset.relation };
-  if (u.tupleToUserset) {
-    return {
-      kind: "ttu",
-      tupleset: u.tupleToUserset.tupleset.relation,
-      computedUserset: u.tupleToUserset.computedUserset.relation,
-    };
+const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+const openFgaJsonToExpr = (raw: unknown): UsersetExpr => {
+  if (!isPlainRecord(raw)) {
+    throw new ModelParseError({ message: `Invalid OpenFGA JSON userset: expected object` });
   }
-  if (u.union && u.union.child.length > 0) {
-    return u.union.child
-      .map(openFgaJsonToExpr)
-      .reduce((lhs, rhs) => ({ kind: "union", lhs, rhs }));
+  const u = raw as OpenFgaUsersetJson;
+  const variants: string[] = [];
+  if (u.this !== undefined) variants.push("this");
+  if (u.computedUserset !== undefined) variants.push("computedUserset");
+  if (u.tupleToUserset !== undefined) variants.push("tupleToUserset");
+  if (u.union !== undefined) variants.push("union");
+  if (u.intersection !== undefined) variants.push("intersection");
+  if (u.difference !== undefined) variants.push("difference");
+
+  if (variants.length !== 1) {
+    throw new ModelParseError({
+      message: `OpenFGA JSON userset must specify exactly one variant, got [${variants.join(", ")}]`,
+    });
   }
-  if (u.intersection && u.intersection.child.length > 0) {
-    return u.intersection.child
-      .map(openFgaJsonToExpr)
-      .reduce((lhs, rhs) => ({ kind: "intersection", lhs, rhs }));
+
+  switch (variants[0]!) {
+    case "this":
+      if (!isPlainRecord(u.this)) {
+        throw new ModelParseError({ message: "OpenFGA JSON 'this' must be an object" });
+      }
+      return { kind: "this" };
+    case "computedUserset":
+      if (!isPlainRecord(u.computedUserset) || typeof u.computedUserset.relation !== "string" || !u.computedUserset.relation) {
+        throw new ModelParseError({ message: "OpenFGA JSON 'computedUserset.relation' must be a non-empty string" });
+      }
+      return { kind: "computed", relation: u.computedUserset.relation };
+    case "tupleToUserset":
+      if (
+        !isPlainRecord(u.tupleToUserset) ||
+        !isPlainRecord(u.tupleToUserset.tupleset) ||
+        typeof u.tupleToUserset.tupleset.relation !== "string" ||
+        !u.tupleToUserset.tupleset.relation ||
+        !isPlainRecord(u.tupleToUserset.computedUserset) ||
+        typeof u.tupleToUserset.computedUserset.relation !== "string" ||
+        !u.tupleToUserset.computedUserset.relation
+      ) {
+        throw new ModelParseError({
+          message: "OpenFGA JSON 'tupleToUserset' requires non-empty tupleset.relation and computedUserset.relation",
+        });
+      }
+      return {
+        kind: "ttu",
+        tupleset: u.tupleToUserset.tupleset.relation,
+        computedUserset: u.tupleToUserset.computedUserset.relation,
+      };
+    case "union":
+      if (!isPlainRecord(u.union) || !Array.isArray(u.union.child) || u.union.child.length === 0) {
+        throw new ModelParseError({ message: "OpenFGA JSON 'union.child' must be a non-empty array" });
+      }
+      return u.union.child
+        .map(openFgaJsonToExpr)
+        .reduce((lhs, rhs) => ({ kind: "union", lhs, rhs }));
+    case "intersection":
+      if (
+        !isPlainRecord(u.intersection) ||
+        !Array.isArray(u.intersection.child) ||
+        u.intersection.child.length === 0
+      ) {
+        throw new ModelParseError({ message: "OpenFGA JSON 'intersection.child' must be a non-empty array" });
+      }
+      return u.intersection.child
+        .map(openFgaJsonToExpr)
+        .reduce((lhs, rhs) => ({ kind: "intersection", lhs, rhs }));
+    case "difference":
+      if (!isPlainRecord(u.difference) || u.difference.base === undefined || u.difference.subtract === undefined) {
+        throw new ModelParseError({ message: "OpenFGA JSON 'difference' requires 'base' and 'subtract'" });
+      }
+      return {
+        kind: "exclusion",
+        base: openFgaJsonToExpr(u.difference.base),
+        subtract: openFgaJsonToExpr(u.difference.subtract),
+      };
+    default:
+      throw new ModelParseError({ message: `Unrecognized OpenFGA JSON userset` });
   }
-  if (u.difference) {
-    return {
-      kind: "exclusion",
-      base: openFgaJsonToExpr(u.difference.base),
-      subtract: openFgaJsonToExpr(u.difference.subtract),
-    };
-  }
-  throw new ModelParseError({ message: `Unrecognized OpenFGA JSON userset: ${JSON.stringify(u)}` });
 };
 
 const toFgaParamTypeName = (t: string): string => `TYPE_NAME_${t.toUpperCase()}`;
@@ -715,20 +814,90 @@ export function toOpenFgaJson(model: AuthModel): OpenFgaAuthorizationModelJson {
   return { schema_version: "1.1", type_definitions, conditions };
 }
 
-export function fromOpenFgaJson(json: OpenFgaAuthorizationModelJson): AuthModel {
-  const types: TypeDef[] = json.type_definitions.map((td) => {
+export function fromOpenFgaJson(json: OpenFgaAuthorizationModelJson | unknown): AuthModel {
+  if (!isPlainRecord(json) || !Array.isArray(json.type_definitions)) {
+    throw new ModelParseError({
+      message: "Invalid OpenFGA JSON model: 'type_definitions' must be an array",
+    });
+  }
+  const types: TypeDef[] = json.type_definitions.map((rawTd, idx) => {
+    if (!isPlainRecord(rawTd) || typeof rawTd.type !== "string" || !rawTd.type) {
+      throw new ModelParseError({
+        message: `Invalid OpenFGA JSON type_definitions[${idx}]: 'type' must be a non-empty string`,
+      });
+    }
     const relations: RelationDef[] = [];
-    for (const [relName, userset] of Object.entries(td.relations ?? {})) {
-      const rawRefs = td.metadata?.relations?.[relName]?.directly_related_user_types ?? [];
-      const directRestrictions: DirectRestriction[] = rawRefs.map((ref) => {
-        const cond = ref.condition ? { conditionName: ref.condition } : {};
-        if (ref.wildcard !== undefined) {
-          return { kind: "wildcard", typeName: ref.type, ...cond };
+    const rawRels = rawTd.relations;
+    if (rawRels !== undefined && !isPlainRecord(rawRels)) {
+      throw new ModelParseError({
+        message: `Invalid OpenFGA JSON relations on type '${rawTd.type}'`,
+      });
+    }
+    const rawMeta = rawTd.metadata;
+    if (rawMeta !== undefined && !isPlainRecord(rawMeta)) {
+      throw new ModelParseError({
+        message: `Invalid OpenFGA JSON metadata on type '${rawTd.type}'`,
+      });
+    }
+    const rawMetaRels =
+      rawMeta && rawMeta.relations !== undefined ? rawMeta.relations : undefined;
+    if (rawMetaRels !== undefined && !isPlainRecord(rawMetaRels)) {
+      throw new ModelParseError({
+        message: `Invalid OpenFGA JSON metadata.relations on type '${rawTd.type}'`,
+      });
+    }
+    for (const [relName, userset] of Object.entries(rawRels ?? {})) {
+      if (!relName) {
+        throw new ModelParseError({
+          message: `Empty relation name on type '${rawTd.type}'`,
+        });
+      }
+      const metaEntry = rawMetaRels?.[relName];
+      let rawRefs: unknown[] = [];
+      if (metaEntry !== undefined) {
+        if (!isPlainRecord(metaEntry)) {
+          throw new ModelParseError({
+            message: `Invalid metadata entry for '${rawTd.type}#${relName}'`,
+          });
         }
-        if (ref.relation !== undefined) {
-          return { kind: "userset", typeName: ref.type, relation: ref.relation, ...cond };
+        if (metaEntry.directly_related_user_types !== undefined) {
+          if (!Array.isArray(metaEntry.directly_related_user_types)) {
+            throw new ModelParseError({
+              message: `Invalid directly_related_user_types for '${rawTd.type}#${relName}'`,
+            });
+          }
+          rawRefs = metaEntry.directly_related_user_types;
         }
-        return { kind: "direct", typeName: ref.type, ...cond };
+      }
+      const directRestrictions: DirectRestriction[] = rawRefs.map((rawRef, rIdx) => {
+        if (!isPlainRecord(rawRef) || typeof rawRef.type !== "string" || !rawRef.type) {
+          throw new ModelParseError({
+            message: `Invalid direct restriction [${rIdx}] on '${rawTd.type}#${relName}'`,
+          });
+        }
+        if (rawRef.condition !== undefined && typeof rawRef.condition !== "string") {
+          throw new ModelParseError({
+            message: `Invalid condition name on '${rawTd.type}#${relName}' restriction [${rIdx}]`,
+          });
+        }
+        if (rawRef.wildcard !== undefined && rawRef.relation !== undefined) {
+          throw new ModelParseError({
+            message: `Restriction [${rIdx}] on '${rawTd.type}#${relName}' cannot specify both wildcard and relation`,
+          });
+        }
+        const cond = rawRef.condition ? { conditionName: rawRef.condition } : {};
+        if (rawRef.wildcard !== undefined) {
+          return { kind: "wildcard", typeName: rawRef.type, ...cond };
+        }
+        if (rawRef.relation !== undefined) {
+          if (typeof rawRef.relation !== "string" || !rawRef.relation) {
+            throw new ModelParseError({
+              message: `Invalid restriction relation on '${rawTd.type}#${relName}'`,
+            });
+          }
+          return { kind: "userset", typeName: rawRef.type, relation: rawRef.relation, ...cond };
+        }
+        return { kind: "direct", typeName: rawRef.type, ...cond };
       });
       relations.push({
         name: relName,
@@ -736,25 +905,58 @@ export function fromOpenFgaJson(json: OpenFgaAuthorizationModelJson): AuthModel 
         directRestrictions,
       });
     }
-    return { name: td.type, relations };
+    return { name: rawTd.type, relations };
   });
 
-  if (!json.conditions || Object.keys(json.conditions).length === 0) {
+  if (json.conditions === undefined) {
+    return { types };
+  }
+  if (!isPlainRecord(json.conditions)) {
+    throw new ModelParseError({ message: "Invalid OpenFGA JSON 'conditions': expected object" });
+  }
+  if (Object.keys(json.conditions).length === 0) {
     return { types };
   }
 
-  const conditions: Record<string, ConditionDef> = {};
-  for (const [k, c] of Object.entries(json.conditions)) {
-    const parameters: Record<string, ConditionParamType> = {};
-    for (const [pk, pt] of Object.entries(c.parameters ?? {})) {
-      parameters[pk] = {
-        typeName: fromFgaParamTypeName(pt.type_name),
-        ...(pt.generic_types
-          ? { genericTypes: pt.generic_types.map((g) => ({ typeName: fromFgaParamTypeName(g.type_name) })) }
-          : {}),
+  const parseParamType = (rawPt: unknown, ctxLabel: string): ConditionParamType => {
+    if (!isPlainRecord(rawPt) || typeof rawPt.type_name !== "string" || !rawPt.type_name) {
+      throw new ModelParseError({ message: `Invalid parameter type for ${ctxLabel}` });
+    }
+    if (rawPt.generic_types !== undefined) {
+      if (!Array.isArray(rawPt.generic_types)) {
+        throw new ModelParseError({ message: `Invalid generic_types for ${ctxLabel}` });
+      }
+      return {
+        typeName: fromFgaParamTypeName(rawPt.type_name),
+        genericTypes: rawPt.generic_types.map((g, gi) => parseParamType(g, `${ctxLabel}[${gi}]`)),
       };
     }
-    conditions[k] = { name: c.name, expression: c.expression, parameters };
+    return { typeName: fromFgaParamTypeName(rawPt.type_name) };
+  };
+
+  const conditions: Record<string, ConditionDef> = {};
+  for (const [k, rawCond] of Object.entries(json.conditions)) {
+    if (
+      !isPlainRecord(rawCond) ||
+      typeof rawCond.name !== "string" ||
+      !rawCond.name ||
+      typeof rawCond.expression !== "string" ||
+      !rawCond.expression.trim()
+    ) {
+      throw new ModelParseError({
+        message: `Invalid condition definition '${k}' in OpenFGA JSON`,
+      });
+    }
+    if (rawCond.parameters !== undefined && !isPlainRecord(rawCond.parameters)) {
+      throw new ModelParseError({
+        message: `Invalid parameters for condition '${k}' in OpenFGA JSON`,
+      });
+    }
+    const parameters: Record<string, ConditionParamType> = {};
+    for (const [pk, pt] of Object.entries((rawCond.parameters as Record<string, unknown>) ?? {})) {
+      parameters[pk] = parseParamType(pt, `condition '${k}' parameter '${pk}'`);
+    }
+    conditions[k] = { name: rawCond.name, expression: rawCond.expression, parameters };
   }
 
   return { types, conditions };
@@ -839,6 +1041,46 @@ export function validateModel(model: AuthModel): readonly string[] {
     }
   }
 
+  if (model.conditions) {
+    const KNOWN_PARAM_TYPES = new Set([
+      "any",
+      "bool",
+      "string",
+      "int",
+      "uint",
+      "double",
+      "duration",
+      "timestamp",
+      "ipaddress",
+      "list",
+      "map",
+    ]);
+    const checkParamType = (condName: string, paramName: string, pt: ConditionParamType): void => {
+      if (!KNOWN_PARAM_TYPES.has(pt.typeName)) {
+        issues.push(
+          `Condition '${condName}' parameter '${paramName}' uses unsupported type '${pt.typeName}'`,
+        );
+      }
+      if (pt.genericTypes) {
+        for (const g of pt.genericTypes) {
+          checkParamType(condName, paramName, g);
+        }
+      }
+    };
+    for (const [condKey, cond] of Object.entries(model.conditions)) {
+      if (!cond.name || cond.name !== condKey) {
+        issues.push(`Condition key '${condKey}' does not match condition name '${cond.name}'`);
+      }
+      for (const [paramName, paramType] of Object.entries(cond.parameters)) {
+        checkParamType(condKey, paramName, paramType);
+      }
+      const celErr = validateCelExpression(cond.expression);
+      if (celErr !== undefined) {
+        issues.push(`Condition '${condKey}' has invalid CEL expression: ${celErr}`);
+      }
+    }
+  }
+
   return issues;
 }
 
@@ -876,21 +1118,15 @@ function parseModularFragment(source: string): {
     if (!cleaned) continue;
     if (inCond) {
       baseLines.push(rawLine);
-      for (const ch of cleaned) {
-        if (ch === "{") braceDepth++;
-        else if (ch === "}") braceDepth--;
-      }
+      braceDepth = updateBraceDepth(cleaned, braceDepth).depth;
       if (braceDepth <= 0) inCond = false;
       continue;
     }
     if (cleaned.startsWith("condition ")) {
       baseLines.push(rawLine);
-      braceDepth = 0;
-      for (const ch of cleaned) {
-        if (ch === "{") braceDepth++;
-        else if (ch === "}") braceDepth--;
-      }
-      inCond = braceDepth > 0 || !cleaned.includes("{");
+      const res = updateBraceDepth(cleaned, 0);
+      braceDepth = res.depth;
+      inCond = braceDepth > 0 || !res.sawOpen;
       target = baseLines;
       continue;
     }

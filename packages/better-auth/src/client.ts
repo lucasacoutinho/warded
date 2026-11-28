@@ -164,9 +164,7 @@ export function wardedClient<M extends TypedAuthModel<any, any>>(_model?: M) {
       authz: {
         can: async (targetOrParams: any, options?: WardedClientCallOptions<M>) => {
           const isTarget = isObjectRelationTarget(targetOrParams);
-          const object = isTarget
-            ? formatObj(targetOrParams.object)
-            : formatObj(targetOrParams.object);
+          const object = formatObj(targetOrParams.object);
           const relation: string = targetOrParams.relation;
           const tenantId = isTarget ? options?.tenantId : targetOrParams.tenantId;
           const context = isTarget ? options?.context : targetOrParams.context;

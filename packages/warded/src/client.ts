@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import type * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import {
   createTypedWarded,
@@ -174,9 +175,25 @@ export function createWardedClient<M extends TypedAuthModel<any, any>>(
     listObjects: (req) => runUnwrapped(typed.listObjects(req)),
     streamListObjects: (req) => ({
       async *[Symbol.asyncIterator]() {
-        const items = await runUnwrapped(Stream.runCollect(typed.streamListObjects(req)));
-        for (const item of items) {
-          yield item;
+        const scope = Effect.runSync(Scope.make());
+        try {
+          const pull = await runUnwrapped(
+            Stream.toPull(typed.streamListObjects(req)).pipe(Effect.provideService(Scope.Scope, scope)),
+          );
+          while (true) {
+            const exit = await Effect.runPromiseExit(pull);
+            if (Exit.isSuccess(exit)) {
+              for (const item of exit.value) {
+                yield item;
+              }
+            } else {
+              const err = Cause.squash(exit.cause);
+              if (Cause.isDone(err)) break;
+              throw err;
+            }
+          }
+        } finally {
+          await Effect.runPromise(Scope.close(scope, Exit.void));
         }
       },
     }),

@@ -19,7 +19,6 @@ import {
   WardedValidationError,
   type AssertionInput,
   type ModelRecord,
-  type OpenFgaAuthorizationModelJson,
   type Tuple,
   type TupleInput,
 } from "warded";
@@ -32,6 +31,8 @@ import {
   WardedHttpNotFound,
 } from "./spec.ts";
 
+export const MAX_HTTP_BATCH_CHECK_SIZE = 100;
+
 type HttpMappedError =
   | WardedHttpBadRequest
   | WardedHttpNotFound
@@ -39,6 +40,7 @@ type HttpMappedError =
   | WardedHttpInternalError;
 
 const mapWardedError = (
+  route: string,
   err:
     | WardedValidationError
     | ResolutionTooComplexError
@@ -46,23 +48,31 @@ const mapWardedError = (
     | ModelValidationError
     | TupleConflictError
     | StoreError,
-): HttpMappedError => {
-  if (err instanceof WardedValidationError) {
-    return new WardedHttpBadRequest({ code: err.code, message: err.message });
-  }
-  if (err instanceof ResolutionTooComplexError) {
-    return new WardedHttpBadRequest({ code: err.code, message: err.message });
+): Effect.Effect<never, HttpMappedError> => {
+  if (err instanceof WardedValidationError || err instanceof ResolutionTooComplexError) {
+    return Effect.fail(new WardedHttpBadRequest({ code: err.code, message: err.message }));
   }
   if (err instanceof ModelParseError || err instanceof ModelValidationError) {
-    return new WardedHttpBadRequest({ code: 2000, message: err.message });
+    return Effect.fail(new WardedHttpBadRequest({ code: 2000, message: err.message }));
   }
   if (err instanceof TupleConflictError) {
-    return new WardedHttpConflict({
-      code: err.kind === "duplicate" ? 2000 : 2000,
-      message: err.message,
-    });
+    return Effect.fail(
+      new WardedHttpConflict({
+        code: err.kind === "duplicate" ? 2009 : 2017,
+        message: err.message,
+      }),
+    );
   }
-  return new WardedHttpInternalError({ code: 5000, message: err.message });
+  return Effect.logError("Warded HTTP store error").pipe(
+    Effect.annotateLogs({
+      route,
+      error: err.message,
+      cause: err.cause instanceof Error ? err.cause.message : err.cause !== undefined ? String(err.cause) : undefined,
+    }),
+    Effect.andThen(
+      Effect.fail(new WardedHttpInternalError({ code: 5000, message: "Internal server error" })),
+    ),
+  );
 };
 
 const toTupleWire = (t: Tuple) => ({
@@ -106,10 +116,28 @@ const toModelSummary = (rec: ModelRecord) => {
   };
 };
 
-const parseOptionalInt = (raw?: string): number | undefined => {
-  if (raw === undefined) return undefined;
-  const n = Number.parseInt(raw, 10);
-  return Number.isFinite(n) && n > 0 ? n : undefined;
+const parseStrictQueryPageSize = (
+  raw?: string,
+): Effect.Effect<number | undefined, WardedHttpBadRequest> => {
+  if (raw === undefined) return Effect.succeed(undefined);
+  if (!/^\d+$/.test(raw)) {
+    return Effect.fail(
+      new WardedHttpBadRequest({
+        code: 2000,
+        message: `Invalid page_size '${raw}': expected positive integer`,
+      }),
+    );
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1 || n > 1000) {
+    return Effect.fail(
+      new WardedHttpBadRequest({
+        code: 2000,
+        message: `Invalid page_size '${raw}': expected integer between 1 and 1000`,
+      }),
+    );
+  }
+  return Effect.succeed(n);
 };
 
 export const WardedSystemGroupLive = HttpApiBuilder.group(WardedHttpApi, "system", (handlers) =>
@@ -123,7 +151,9 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
     .handle("createStore", ({ payload }) =>
       Effect.gen(function* () {
         const warded = yield* Warded;
-        const store = yield* warded.createStore(payload.name).pipe(Effect.mapError(mapWardedError));
+        const store = yield* warded
+          .createStore(payload.name)
+          .pipe(Effect.catch((e) => mapWardedError("createStore", e)));
         return {
           id: store.id,
           name: store.name,
@@ -135,7 +165,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
     .handle("listStores", ({ query }) =>
       Effect.gen(function* () {
         const warded = yield* Warded;
-        const pageSize = parseOptionalInt(query.page_size);
+        const pageSize = yield* parseStrictQueryPageSize(query.page_size);
         const res = yield* warded
           .listStores({
             ...(query.name !== undefined ? { name: query.name } : {}),
@@ -144,7 +174,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               ? { continuationToken: query.continuation_token }
               : {}),
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("listStores", e)));
         return {
           stores: res.stores.map((s) => ({
             id: s.id,
@@ -161,7 +191,9 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
     .handle("getStore", ({ params }) =>
       Effect.gen(function* () {
         const warded = yield* Warded;
-        const store = yield* warded.getStore(params.storeId).pipe(Effect.mapError(mapWardedError));
+        const store = yield* warded
+          .getStore(params.storeId)
+          .pipe(Effect.catch((e) => mapWardedError("getStore", e)));
         if (!store) {
           return yield* Effect.fail(
             new WardedHttpNotFound({
@@ -183,7 +215,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
         const warded = yield* Warded;
         const existed = yield* warded
           .deleteStore(params.storeId)
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("deleteStore", e)));
         if (!existed) {
           return yield* Effect.fail(
             new WardedHttpNotFound({
@@ -202,21 +234,11 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
         if (payload.dsl !== undefined) {
           modelInput = payload.dsl;
         } else if (payload.type_definitions !== undefined) {
-          const rawJson: OpenFgaAuthorizationModelJson =
-            payload.conditions !== undefined
-              ? {
-                  schema_version: "1.1",
-                  type_definitions:
-                    payload.type_definitions as OpenFgaAuthorizationModelJson["type_definitions"],
-                  conditions: payload.conditions as NonNullable<
-                    OpenFgaAuthorizationModelJson["conditions"]
-                  >,
-                }
-              : {
-                  schema_version: "1.1",
-                  type_definitions:
-                    payload.type_definitions as OpenFgaAuthorizationModelJson["type_definitions"],
-                };
+          const rawJson: Record<string, unknown> = {
+            schema_version: "1.1",
+            type_definitions: payload.type_definitions,
+            ...(payload.conditions !== undefined ? { conditions: payload.conditions } : {}),
+          };
           modelInput = yield* Effect.try({
             try: () => fromOpenFgaJson(rawJson),
             catch: (e) =>
@@ -236,14 +258,14 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
 
         const record = yield* warded
           .writeAuthorizationModel(params.storeId, modelInput)
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("writeAuthorizationModel", e)));
         return { authorization_model_id: record.id };
       }),
     )
     .handle("readAuthorizationModels", ({ params, query }) =>
       Effect.gen(function* () {
         const warded = yield* Warded;
-        const pageSize = parseOptionalInt(query.page_size);
+        const pageSize = yield* parseStrictQueryPageSize(query.page_size);
         const res = yield* warded
           .readAuthorizationModels(params.storeId, {
             ...(pageSize !== undefined ? { pageSize } : {}),
@@ -251,7 +273,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               ? { continuationToken: query.continuation_token }
               : {}),
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("readAuthorizationModels", e)));
         return {
           authorization_models: res.models.map(toModelSummary),
           ...(res.continuationToken !== undefined
@@ -265,7 +287,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
         const warded = yield* Warded;
         const rec = yield* warded
           .readAuthorizationModel(params.storeId, params.modelId)
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("readAuthorizationModel", e)));
         if (!rec) {
           return yield* Effect.fail(
             new WardedHttpNotFound({
@@ -299,7 +321,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               ? { modelId: payload.authorization_model_id }
               : {}),
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("write", e)));
         return { consistency_token: res.consistencyToken };
       }),
     )
@@ -322,7 +344,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               ? { continuationToken: payload.continuation_token }
               : {}),
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("read", e)));
         return {
           tuples: res.tuples.map((t) => ({ key: toTupleWire(t) })),
           ...(res.continuationToken !== undefined
@@ -334,7 +356,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
     .handle("readChanges", ({ params, query }) =>
       Effect.gen(function* () {
         const warded = yield* Warded;
-        const pageSize = parseOptionalInt(query.page_size);
+        const pageSize = yield* parseStrictQueryPageSize(query.page_size);
         const res = yield* warded
           .readChanges({
             tenantId: params.storeId,
@@ -345,7 +367,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               ? { continuationToken: query.continuation_token }
               : {}),
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("readChanges", e)));
         return {
           changes: res.changes.map((c) => ({
             sequence: c.sequence,
@@ -380,7 +402,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               : {}),
             ...(payload.consistency !== undefined ? { consistency: payload.consistency } : {}),
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("check", e)));
         return {
           allowed: res.allowed,
           outcome: res.outcome,
@@ -391,6 +413,14 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
     )
     .handle("batchCheck", ({ params, payload }) =>
       Effect.gen(function* () {
+        if (payload.checks.length > MAX_HTTP_BATCH_CHECK_SIZE) {
+          return yield* Effect.fail(
+            new WardedHttpBadRequest({
+              code: 2000,
+              message: `Batch check size (${payload.checks.length}) exceeds maximum allowed (${MAX_HTTP_BATCH_CHECK_SIZE})`,
+            }),
+          );
+        }
         const warded = yield* Warded;
         const res = yield* warded
           .batchCheck({
@@ -413,7 +443,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               : {}),
             ...(payload.consistency !== undefined ? { consistency: payload.consistency } : {}),
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("batchCheck", e)));
 
         const result: Record<
           string,
@@ -444,8 +474,16 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               ? { modelId: payload.authorization_model_id }
               : {}),
           })
-          .pipe(Effect.mapError(mapWardedError));
-        const objRef = normalizeObjectRef(payload.tuple_key.object)!;
+          .pipe(Effect.catch((e) => mapWardedError("expand", e)));
+        const objRef = normalizeObjectRef(payload.tuple_key.object);
+        if (!objRef) {
+          return yield* Effect.fail(
+            new WardedHttpBadRequest({
+              code: 2000,
+              message: `Invalid expand object '${payload.tuple_key.object}'`,
+            }),
+          );
+        }
         return {
           tree: toOpenFgaExpandTree(objRef, payload.tuple_key.relation, res.tree),
           consistency_token: res.consistencyToken,
@@ -470,7 +508,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               : {}),
             ...(payload.consistency !== undefined ? { consistency: payload.consistency } : {}),
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("listObjects", e)));
         return {
           objects: res.objects.map(formatObjectRef),
           consistency_token: res.consistencyToken,
@@ -480,8 +518,8 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
     .handle("streamedListObjects", ({ params, payload }) =>
       Effect.gen(function* () {
         const warded = yield* Warded;
-        const res = yield* warded
-          .listObjects({
+        return warded
+          .streamListObjects({
             tenantId: params.storeId,
             user: payload.user,
             relation: payload.relation,
@@ -495,10 +533,10 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               : {}),
             ...(payload.consistency !== undefined ? { consistency: payload.consistency } : {}),
           })
-          .pipe(Effect.mapError(mapWardedError));
-        return Stream.fromIterable(
-          res.objects.map((o) => ({ result: { object: formatObjectRef(o) } })),
-        );
+          .pipe(
+            Stream.map((o) => ({ result: { object: formatObjectRef(o) } })),
+            Stream.catch((e) => Stream.fromEffect(mapWardedError("streamedListObjects", e))),
+          );
       }),
     )
     .handle("listUsers", ({ params, payload }) =>
@@ -521,7 +559,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               ? { modelId: payload.authorization_model_id }
               : {}),
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("listUsers", e)));
         return {
           users: res.users.map(formatUserRef),
           consistency_token: res.consistencyToken,
@@ -546,7 +584,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
               ...(a.context !== undefined ? { context: a.context } : {}),
             })),
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("writeAssertions", e)));
         return { ok: true as const };
       }),
     )
@@ -558,7 +596,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
             tenantId: params.storeId,
             modelId: params.modelId,
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("readAssertions", e)));
         return {
           authorization_model_id: res.modelId,
           assertions: res.assertions.map(toAssertionWire),
@@ -573,7 +611,7 @@ export const WardedStoresGroupLive = HttpApiBuilder.group(WardedHttpApi, "stores
             tenantId: params.storeId,
             modelId: params.modelId,
           })
-          .pipe(Effect.mapError(mapWardedError));
+          .pipe(Effect.catch((e) => mapWardedError("runAssertions", e)));
         return {
           authorization_model_id: res.modelId,
           passed: res.passed,
@@ -599,14 +637,38 @@ export const WardedHttpApiLive = HttpApiBuilder.layer(WardedHttpApi, {
 export interface WardedWebHandlerOptions {
   /**
    * Optional bearer authentication for `/stores*` endpoints (leaving `/health` and `/openapi.json` public).
-   * Supports static `preSharedKeys`, OIDC/JWKS asymmetric JWT verification (`oidc`), and custom `verifyToken`.
+   * Note: built-in `preSharedKeys` and `oidc` credentials authorize access to all `/stores/*` routes.
+   * For per-store authorization, enforce scope inside a custom `verifyToken` callback or upstream gateway.
    */
   readonly auth?: {
     readonly preSharedKeys?: readonly string[];
     readonly oidc?: OidcJwksConfig;
     readonly verifyToken?: (token: string, request: Request) => boolean | Promise<boolean>;
+    /** Structured callback invoked on authentication infrastructure failures (never receives bearer tokens). */
+    readonly onAuthError?: (event: {
+      readonly kind: "oidc_unavailable" | "verify_token_error";
+      readonly pathname: string;
+      readonly message: string;
+      readonly cause?: unknown;
+    }) => void;
   };
+  /** Suppress Effect's default router logger. Defaults to `false`. */
+  readonly disableLogger?: boolean;
 }
+
+const sha256Bytes = async (input: string): Promise<Uint8Array> => {
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return new Uint8Array(digest);
+};
+
+const constantTimeEqual = (a: Uint8Array, b: Uint8Array): boolean => {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i]! ^ b[i]!;
+  }
+  return diff === 0;
+};
 
 /**
  * Build a portable Web Standards Fetch handler (`(request: Request) => Promise<Response>`)
@@ -621,16 +683,25 @@ export const createWardedWebHandler = <E>(
       Layer.provide(HttpServer.layerServices),
       Layer.provideMerge(wardedLayer),
     ),
-    { disableLogger: true },
+    { disableLogger: options?.disableLogger ?? false },
   );
 
   if (!options?.auth) {
     return webApp;
   }
 
-  const keySet = new Set(options.auth.preSharedKeys ?? []);
+  const preSharedKeys = options.auth.preSharedKeys ?? [];
+  for (const key of preSharedKeys) {
+    if (typeof key !== "string" || key.trim().length === 0) {
+      throw new Error("Warded HTTP auth 'preSharedKeys' entries must be non-empty strings");
+    }
+  }
+  const hashedKeysPromise: Promise<readonly Uint8Array[]> | undefined =
+    preSharedKeys.length > 0 ? Promise.all(preSharedKeys.map(sha256Bytes)) : undefined;
+
   const oidcVerifier = options.auth.oidc ? createOidcJwksVerifier(options.auth.oidc) : undefined;
   const verifyToken = options.auth.verifyToken;
+  const onAuthError = options.auth.onAuthError;
 
   return {
     dispose: async () => {
@@ -643,14 +714,49 @@ export const createWardedWebHandler = <E>(
       }
       const header = request.headers.get("authorization");
       const token = header?.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : undefined;
+
       let ok = false;
       if (token) {
-        if (keySet.has(token)) {
-          ok = true;
-        } else if (oidcVerifier && (await oidcVerifier.verify(token)) !== undefined) {
-          ok = true;
-        } else if (verifyToken) {
-          ok = await verifyToken(token, request);
+        if (hashedKeysPromise) {
+          const [candidateHash, validHashes] = await Promise.all([
+            sha256Bytes(token),
+            hashedKeysPromise,
+          ]);
+          for (let i = 0; i < validHashes.length; i++) {
+            if (constantTimeEqual(candidateHash, validHashes[i]!)) {
+              ok = true;
+            }
+          }
+        }
+        if (!ok && oidcVerifier) {
+          const oidcRes = await oidcVerifier.verifyResult(token);
+          if (oidcRes.ok) {
+            ok = true;
+          } else if (oidcRes.kind === "unavailable") {
+            onAuthError?.({
+              kind: "oidc_unavailable",
+              pathname: url.pathname,
+              message: oidcRes.message,
+              cause: oidcRes.cause,
+            });
+            return new Response(
+              JSON.stringify({ code: 5003, message: "Authentication service unavailable" }),
+              { status: 503, headers: { "content-type": "application/json" } },
+            );
+          }
+        }
+        if (!ok && verifyToken) {
+          try {
+            ok = Boolean(await verifyToken(token, request));
+          } catch (cause) {
+            onAuthError?.({
+              kind: "verify_token_error",
+              pathname: url.pathname,
+              message: cause instanceof Error ? cause.message : String(cause),
+              cause,
+            });
+            ok = false;
+          }
         }
       }
       if (!ok) {

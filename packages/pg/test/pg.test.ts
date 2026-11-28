@@ -426,6 +426,7 @@ describe("@warded/pg (Drizzle v1.0.0 RC + Effect v4 + PGlite)", () => {
         ).toBe(false);
 
         // Delete storeA under RLS: purges storeA completely while keeping storeB intact
+        expect(yield* warded.deleteStore("nonexistent-store-id")).toBe(false);
         expect(yield* warded.deleteStore(storeA.id)).toBe(true);
         expect(yield* warded.getStore(storeA.id)).toBeUndefined();
         expect(yield* warded.getModel(storeA.id)).toBeUndefined();

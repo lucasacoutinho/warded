@@ -1,6 +1,6 @@
 # @warded/better-auth
 
-Better Auth integration for Warded. Automatically syncs organization, member, role, team, and SCIM changes into Warded tuples, exposes typed server permission guards, and ships a browser-safe Better Auth client plugin.
+Better Auth integration for Warded. Synchronizes organization, member, role, and team mutations into Warded tuples via after-hooks, provides application-wired SCIM and transactional Drizzle sync helpers, exposes typed server permission guards, and ships a browser-safe Better Auth client plugin.
 
 ## Install
 
@@ -35,7 +35,12 @@ export const document = entity("document", {
 export const appModel = extendModel(BETTER_AUTH_DEFAULT_MODEL, { document });
 
 export const authz = createWardedBetterAuth(
-	await createPgWarded(appModel, { url: process.env.DATABASE_URL!, migrate: true }),
+	await createPgWarded(appModel, { url: process.env.DATABASE_URL!, enforceRls: true }),
+	{
+		onSyncError: async (event, error) => {
+			console.error("Warded sync failed", event.kind, error);
+		},
+	},
 );
 
 export const auth = betterAuth({
@@ -50,7 +55,7 @@ export const auth = betterAuth({
 });
 ```
 
-Check permissions on the server from a Better Auth session:
+Check permissions on the server from a Better Auth session (use server-derived `context` values and enforce `authz.allowed` before reading or mutating data):
 
 ```ts
 const session = await auth.api.getSession({ headers: request.headers });
@@ -81,6 +86,12 @@ const { data: perms } = await authClient.authz.batchCan({
 });
 const { data: listed } = await authClient.authz.listObjects(document.viewer);
 ```
+
+## Session endpoint security defaults
+
+- `POST /warded/check`, `POST /warded/batch-check` (max 100 items), and `POST /warded/list-objects` scope queries strictly to `session.session.activeOrganizationId`. Explicit `tenantId` overrides return `403 Forbidden` unless you supply an `authorizeTenant(session, tenantId)` callback.
+- Client-supplied `contextualTuples` and `context` keys are rejected with `403 Forbidden` by default. Supply server-trusted CEL context with `resolveContext` or opt in to specific non-privileged keys with `allowClientContextKeys`.
+- For SCIM group sync or atomic domain-and-tuple writes, call `syncBetterAuthEventInTx` inside your Drizzle transaction.
 
 Full documentation: [github.com/lucasacoutinho/warded](https://github.com/lucasacoutinho/warded).
 

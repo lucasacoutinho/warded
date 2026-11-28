@@ -1,8 +1,8 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { StoreError, TupleConflictError } from "./errors.ts";
-import { TupleIndex } from "./eval.ts";
+import { StoreError, TupleConflictError, WardedValidationError } from "./errors.ts";
+import { asReadonlyTupleIndex, TupleIndex, type ReadonlyTupleIndex } from "./eval.ts";
 import {
   formatObjectRef,
   formatUserRef,
@@ -51,6 +51,80 @@ export interface TupleMutationBatch {
   readonly onMissing?: "ignore" | "error";
 }
 
+export const DEFAULT_PAGE_SIZE = 50;
+export const MAX_PAGE_SIZE = 1000;
+
+const RFC3339_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|z|[+-]\d{2}:\d{2})$/;
+
+export const parseStrictOffsetToken = (
+  token?: string,
+): Effect.Effect<number, WardedValidationError> => {
+  if (token === undefined || token === "") return Effect.succeed(0);
+  if (!/^\d+$/.test(token)) {
+    return Effect.fail(
+      new WardedValidationError({
+        code: 2000,
+        message: `Invalid continuation token '${token}'`,
+      }),
+    );
+  }
+  const parsed = Number(token);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return Effect.fail(
+      new WardedValidationError({
+        code: 2000,
+        message: `Invalid continuation token '${token}'`,
+      }),
+    );
+  }
+  return Effect.succeed(parsed);
+};
+
+export const parseStrictPageSize = (
+  pageSize?: number,
+): Effect.Effect<number, WardedValidationError> => {
+  if (pageSize === undefined) return Effect.succeed(DEFAULT_PAGE_SIZE);
+  if (
+    typeof pageSize !== "number" ||
+    !Number.isInteger(pageSize) ||
+    pageSize < 1 ||
+    pageSize > MAX_PAGE_SIZE
+  ) {
+    return Effect.fail(
+      new WardedValidationError({
+        code: 2000,
+        message: `Invalid pageSize '${String(pageSize)}': expected integer between 1 and ${MAX_PAGE_SIZE}`,
+      }),
+    );
+  }
+  return Effect.succeed(pageSize);
+};
+
+export const parseStrictStartTime = (
+  startTime?: string,
+): Effect.Effect<Date | undefined, WardedValidationError> => {
+  if (startTime === undefined) return Effect.succeed(undefined);
+  if (!RFC3339_TIMESTAMP_RE.test(startTime)) {
+    return Effect.fail(
+      new WardedValidationError({
+        code: 2000,
+        message: `Invalid startTime '${startTime}': expected RFC 3339 timestamp with timezone`,
+      }),
+    );
+  }
+  const ms = Date.parse(startTime);
+  if (!Number.isFinite(ms)) {
+    return Effect.fail(
+      new WardedValidationError({
+        code: 2000,
+        message: `Invalid startTime '${startTime}'`,
+      }),
+    );
+  }
+  return Effect.succeed(new Date(ms));
+};
+
 export interface StoreRegistryShape {
   readonly createStore: (name: string, id?: string) => Effect.Effect<StoreRecord, StoreError>;
   readonly getStore: (storeId: string) => Effect.Effect<StoreRecord | undefined, StoreError>;
@@ -58,7 +132,7 @@ export interface StoreRegistryShape {
     options?: ListStoresOptions,
   ) => Effect.Effect<
     { readonly stores: readonly StoreRecord[]; readonly continuationToken?: string },
-    StoreError
+    WardedValidationError | StoreError
   >;
   readonly deleteStore: (storeId: string) => Effect.Effect<boolean, StoreError>;
 }
@@ -73,39 +147,48 @@ export interface CheckBootstrapResult {
   readonly tuples: readonly Tuple[];
 }
 
-export interface TupleStoreShape {
-  readonly readTuples: (tenantId: string) => Effect.Effect<TenantSnapshot, StoreError>;
-  /**
-   * Optional O(1) live index accessor for in-memory stores.
-   * When present, `Warded` avoids snapshot array copying and per-hop async overhead.
-   */
-  readonly getSnapshotIndex?: (
-    tenantId: string,
-  ) => Effect.Effect<{ readonly index: TupleIndex; readonly version: number }, StoreError>;
-  /**
-   * Optional synchronous O(1) live index accessor for zero-yield in-memory execution.
-   */
-  readonly getSnapshotIndexSync?: (
-    tenantId: string,
-  ) => { readonly index: TupleIndex; readonly version: number };
-  /**
-   * Optional single-roundtrip MVCC-atomic check bootstrap for SQL stores:
-   * returns consistency version, latest model id (when `modelId` is omitted),
-   * and the root `(object, relation)` tuple bucket in one query.
-   */
+/**
+ * Optional combined-backend capabilities provided ONLY when a single storage backend
+ * owns all Warded tables together (e.g. `WardedPgLive` / `WardedPgRlsLive`).
+ * Individual `TupleStore` and `ModelStore` implementations remain decoupled.
+ */
+export interface WardedBackendFastPathShape {
+  /** Single-roundtrip MVCC-atomic check bootstrap returning version, latest model id, and root tuples. */
   readonly readCheckBootstrap?: (
     tenantId: string,
     object: ObjectRef,
     relation: string,
     modelId?: string,
   ) => Effect.Effect<CheckBootstrapResult, StoreError>;
-  /**
-   * Optional lightweight single-roundtrip version + latest model id check for cached SQL hits.
-   */
+  /** Single-roundtrip version + latest model id read for cached SQL hits. */
   readonly readVersionAndLatestModelId?: (
     tenantId: string,
     includeModelId: boolean,
   ) => Effect.Effect<{ readonly version: number; readonly modelId?: string }, StoreError>;
+  /** Atomic store existence check, registry removal, and tenant data purge in one transaction. */
+  readonly deleteStoreAtomic?: (storeId: string) => Effect.Effect<boolean, StoreError>;
+}
+
+export class WardedBackendFastPath extends Context.Service<
+  WardedBackendFastPath,
+  WardedBackendFastPathShape
+>()("warded/BackendFastPath") {}
+
+export interface TupleStoreShape {
+  readonly readTuples: (tenantId: string) => Effect.Effect<TenantSnapshot, StoreError>;
+  /**
+   * Optional O(1) read-only index accessor for in-memory stores.
+   * Exposes only `ReadonlyTupleIndex` so consumers cannot mutate internal store state.
+   */
+  readonly getSnapshotIndex?: (
+    tenantId: string,
+  ) => Effect.Effect<{ readonly index: ReadonlyTupleIndex; readonly version: number }, StoreError>;
+  /**
+   * Optional synchronous O(1) read-only index accessor for zero-yield in-memory execution.
+   */
+  readonly getSnapshotIndexSync?: (
+    tenantId: string,
+  ) => { readonly index: ReadonlyTupleIndex; readonly version: number };
   readonly readTuplesByObjectRelation: (
     tenantId: string,
     object: ObjectRef,
@@ -117,14 +200,14 @@ export interface TupleStoreShape {
     pagination?: PaginationOptions,
   ) => Effect.Effect<
     { readonly tuples: readonly Tuple[]; readonly continuationToken?: string },
-    StoreError
+    WardedValidationError | StoreError
   >;
   readonly readChanges: (
     tenantId: string,
     options?: ReadChangesOptions,
   ) => Effect.Effect<
     { readonly changes: readonly TupleChange[]; readonly continuationToken?: string },
-    StoreError
+    WardedValidationError | StoreError
   >;
   readonly getVersion: (tenantId: string) => Effect.Effect<number, StoreError>;
   readonly mutate: (
@@ -157,7 +240,7 @@ export interface ModelStoreShape {
     pagination?: PaginationOptions,
   ) => Effect.Effect<
     { readonly models: readonly ModelRecord[]; readonly continuationToken?: string },
-    StoreError
+    WardedValidationError | StoreError
   >;
   readonly purgeTenant: (tenantId: string) => Effect.Effect<void, StoreError>;
 }
@@ -200,12 +283,6 @@ export const generateModelId = (): string => {
 
 export const generateStoreId = generateModelId;
 
-const parseOffsetToken = (token?: string): number => {
-  if (!token) return 0;
-  const parsed = Number.parseInt(token, 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-};
-
 export const makeMemoryStoreRegistry = (): StoreRegistryShape => {
   const stores = new Map<string, StoreRecord>();
 
@@ -222,12 +299,12 @@ export const makeMemoryStoreRegistry = (): StoreRegistryShape => {
     getStore: (storeId) => Effect.sync(() => stores.get(storeId)),
 
     listStores: (options) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        const pageSize = yield* parseStrictPageSize(options?.pageSize);
+        const offset = yield* parseStrictOffsetToken(options?.continuationToken);
         const all = [...stores.values()]
           .filter((s) => (options?.name !== undefined ? s.name === options.name : true))
           .sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
-        const pageSize = Math.max(1, options?.pageSize ?? 50);
-        const offset = parseOffsetToken(options?.continuationToken);
         const slice = all.slice(offset, offset + pageSize);
         const nextOffset = offset + slice.length;
         return nextOffset < all.length
@@ -242,7 +319,7 @@ export const makeMemoryStoreRegistry = (): StoreRegistryShape => {
 /**
  * In-memory multi-tenant tuple store mirroring `Warded.Eval.VersionedStore`,
  * `mutateBatchTenant`, `purgeTenant`, and indexed `(object, relation)` reads (Lean O12, O14, O15).
- * Maintains an O(1) primary-key Map and incremental `TupleIndex` with zero full-store rebuilds.
+ * Maintains an O(1) primary-key Map and incremental `TupleIndex` owned exclusively by the store.
  */
 export const makeMemoryTupleStore = (): TupleStoreShape => {
   interface TenantBucket {
@@ -250,6 +327,7 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
     nextSeq: number;
     byKey: Map<string, Tuple>;
     index: TupleIndex;
+    readonlyIndex: ReadonlyTupleIndex;
     changes: TupleChange[];
   }
 
@@ -258,11 +336,13 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
   const getBucket = (tenantId: string): TenantBucket => {
     let bucket = byTenant.get(tenantId);
     if (!bucket) {
+      const index = new TupleIndex();
       bucket = {
         version: 0,
         nextSeq: 1,
         byKey: new Map(),
-        index: new TupleIndex(),
+        index,
+        readonlyIndex: asReadonlyTupleIndex(index),
         changes: [],
       };
       byTenant.set(tenantId, bucket);
@@ -271,7 +351,7 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
   };
 
   const makeTupleKey = (t: Tuple): string =>
-    `${t.object.typeName}:${t.object.id}\0${t.relation}\0${formatUserRef(t.user)}`;
+    JSON.stringify([t.object.typeName, t.object.id, t.relation, formatUserRef(t.user)]);
 
   return {
     readTuples: (tenantId) =>
@@ -283,19 +363,21 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
     getSnapshotIndex: (tenantId) =>
       Effect.sync(() => {
         const bucket = getBucket(tenantId);
-        return { index: bucket.index, version: bucket.version };
+        return { index: bucket.readonlyIndex, version: bucket.version };
       }),
 
     getSnapshotIndexSync: (tenantId) => {
       const bucket = getBucket(tenantId);
-      return { index: bucket.index, version: bucket.version };
+      return { index: bucket.readonlyIndex, version: bucket.version };
     },
 
     readTuplesByObjectRelation: (tenantId, object, relation) =>
-      Effect.sync(() => getBucket(tenantId).index.getTuples(object, relation)),
+      Effect.sync(() => [...getBucket(tenantId).index.getTuples(object, relation)]),
 
     readTuplesFiltered: (tenantId, filter, pagination) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        const pageSize = yield* parseStrictPageSize(pagination?.pageSize);
+        const offset = yield* parseStrictOffsetToken(pagination?.continuationToken);
         const bucket = getBucket(tenantId);
         const filtered: Tuple[] = [];
         for (const t of bucket.byKey.values()) {
@@ -305,8 +387,6 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
           if (filter?.objectType && t.object.typeName !== filter.objectType) continue;
           filtered.push(t);
         }
-        const pageSize = Math.max(1, pagination?.pageSize ?? 50);
-        const offset = parseOffsetToken(pagination?.continuationToken);
         const slice = filtered.slice(offset, offset + pageSize);
         const nextOffset = offset + slice.length;
         return nextOffset < filtered.length
@@ -315,19 +395,20 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
       }),
 
     readChanges: (tenantId, options) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        const pageSize = yield* parseStrictPageSize(options?.pageSize);
+        const afterSeq = yield* parseStrictOffsetToken(options?.continuationToken);
+        const startDate = yield* parseStrictStartTime(options?.startTime);
+        const startMs = startDate?.getTime();
         const bucket = getBucket(tenantId);
-        const startMs = options?.startTime ? Date.parse(options.startTime) : undefined;
-        const afterSeq = parseOffsetToken(options?.continuationToken);
         const filtered = bucket.changes.filter((c) => {
           if (c.sequence <= afterSeq) return false;
           if (options?.type && c.tuple.object.typeName !== options.type) return false;
-          if (startMs !== undefined && Number.isFinite(startMs) && Date.parse(c.timestamp) < startMs) {
+          if (startMs !== undefined && Date.parse(c.timestamp) < startMs) {
             return false;
           }
           return true;
         });
-        const pageSize = Math.max(1, options?.pageSize ?? 50);
         const slice = filtered.slice(0, pageSize);
         const last = slice[slice.length - 1];
         return slice.length < filtered.length && last
@@ -535,10 +616,10 @@ export const makeMemoryModelStore = (initial?: ReadonlyMap<string, AuthModel>): 
     },
 
     listModels: (tenantId, pagination) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        const pageSize = yield* parseStrictPageSize(pagination?.pageSize);
+        const offset = yield* parseStrictOffsetToken(pagination?.continuationToken);
         const list = byTenant.get(tenantId) ?? [];
-        const pageSize = Math.max(1, pagination?.pageSize ?? 50);
-        const offset = parseOffsetToken(pagination?.continuationToken);
         const slice = list.slice(offset, offset + pageSize);
         const nextOffset = offset + slice.length;
         return nextOffset < list.length
@@ -554,22 +635,23 @@ export const makeMemoryModelStore = (initial?: ReadonlyMap<string, AuthModel>): 
 };
 
 export const makeMemoryAssertionsStore = (): AssertionsStoreShape => {
-  const byKey = new Map<string, readonly AssertionInput[]>();
-  const key = (tenantId: string, modelId: string) => `${tenantId}\0${modelId}`;
+  const byTenant = new Map<string, Map<string, readonly AssertionInput[]>>();
 
   return {
     writeAssertions: (tenantId, modelId, assertions) =>
       Effect.sync(() => {
-        byKey.set(key(tenantId, modelId), [...assertions]);
+        let m = byTenant.get(tenantId);
+        if (!m) {
+          m = new Map();
+          byTenant.set(tenantId, m);
+        }
+        m.set(modelId, [...assertions]);
       }),
     readAssertions: (tenantId, modelId) =>
-      Effect.sync(() => [...(byKey.get(key(tenantId, modelId)) ?? [])]),
+      Effect.sync(() => [...(byTenant.get(tenantId)?.get(modelId) ?? [])]),
     purgeTenant: (tenantId) =>
       Effect.sync(() => {
-        const prefix = `${tenantId}\0`;
-        for (const k of byKey.keys()) {
-          if (k.startsWith(prefix)) byKey.delete(k);
-        }
+        byTenant.delete(tenantId);
       }),
   };
 };

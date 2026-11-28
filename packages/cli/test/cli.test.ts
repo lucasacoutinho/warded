@@ -189,8 +189,39 @@ tests:
       expect(checkRes.status).toBe(200);
       const verdict = (await checkRes.json()) as { allowed: boolean };
       expect(verdict.allowed).toBe(true);
+
+      // Oversized body returns 413 Payload Too Large
+      const smallServer = await startWardedNodeServer({
+        port: 0,
+        maxBodyBytes: 32,
+        webOptions: { disableLogger: true },
+      });
+      try {
+        const bigRes = await fetch(`${smallServer.url}/stores`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name: "x".repeat(200) }),
+        });
+        expect(bigRes.status).toBe(413);
+      } finally {
+        await smallServer.close();
+      }
     } finally {
       await server.close();
     }
+  });
+
+  test("rejects malformed serve flags instead of starting unauthenticated", async () => {
+    const runErr = async (argv: readonly string[]) => {
+      const stderr: string[] = [];
+      const code = await runCli(argv, { stdout: () => {}, stderr: (s) => stderr.push(s) });
+      return { code, stderr: stderr.join("\n") };
+    };
+
+    expect((await runErr(["serve", "--api-key", "--port", "8080"])).code).toBe(1);
+    expect((await runErr(["serve", "--oidc-audience", "warded"])).code).toBe(1);
+    expect((await runErr(["serve", "--oidc-issuer", "https://auth.example.test"])).code).toBe(1);
+    expect((await runErr(["serve", "--port", "not-a-port"])).code).toBe(1);
+    expect((await runErr(["model", "test", "/nonexistent/suite.fga.yaml"])).code).toBe(1);
   });
 });

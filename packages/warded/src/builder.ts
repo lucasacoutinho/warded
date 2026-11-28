@@ -1,4 +1,4 @@
-import * as Effect from "effect/Effect";
+import type * as Effect from "effect/Effect";
 import type * as Stream from "effect/Stream";
 import { validateCelExpression } from "./cel.ts";
 import { validateModel } from "./dsl.ts";
@@ -17,6 +17,8 @@ import type {
   WardedServiceShape,
 } from "./service.ts";
 import {
+  isValidObjectId,
+  isValidRefSegment,
   normalizeUserRef,
   type AuthModel,
   type ConditionDef,
@@ -195,6 +197,34 @@ export interface CelAnyExpr extends CelExprBase<"any"> {
   neq(rhs: unknown): CelBoolExpr;
 }
 
+const CEL_PARAM_TYPE = Symbol("warded.cel.paramType");
+
+const rebindCelExpr = <R extends CelExprBase<any>>(template: R, nextCode: string): R => {
+  switch (template._celKind) {
+    case "bool":
+      return makeBoolExpr(nextCode) as unknown as R;
+    case "number":
+      return makeNumberExpr(nextCode) as unknown as R;
+    case "string":
+      return makeStringExpr(nextCode) as unknown as R;
+    case "duration":
+      return makeDurationExpr(nextCode) as unknown as R;
+    case "timestamp":
+      return makeTimestampExpr(nextCode) as unknown as R;
+    case "ipaddress":
+      return makeIpExpr(nextCode) as unknown as R;
+    case "list":
+    case "map": {
+      const paramType = (template as unknown as Record<symbol, ConditionParamType | undefined>)[
+        CEL_PARAM_TYPE
+      ] ?? { typeName: template._celKind };
+      return makeExprForParamType(nextCode, paramType) as unknown as R;
+    }
+    default:
+      return makeAnyExpr(nextCode) as unknown as R;
+  }
+};
+
 const makeBoolExpr = (code: string): CelBoolExpr => ({
   _celKind: "bool",
   toCel: () => code,
@@ -204,10 +234,7 @@ const makeBoolExpr = (code: string): CelBoolExpr => ({
   eq: (rhs) => makeBoolExpr(`(${code} == ${celLit(rhs)})`),
   neq: (rhs) => makeBoolExpr(`(${code} != ${celLit(rhs)})`),
   then: <R extends CelExprBase<any>>(whenTrue: R, whenFalse: R): R =>
-    ({
-      ...whenTrue,
-      toCel: () => `(${code} ? ${whenTrue.toCel()} : ${whenFalse.toCel()})`,
-    }) as R,
+    rebindCelExpr(whenTrue, `(${code} ? ${whenTrue.toCel()} : ${whenFalse.toCel()})`),
 });
 
 const makeNumberExpr = (code: string): CelNumberExpr => ({
@@ -342,6 +369,7 @@ const makeExprForParamType = (code: string, paramType: ConditionParamType): CelE
           ) as CelListExpr<any>,
         at: (index) => makeExprForParamType(`${code}[${celLit(index)}]`, elemType),
       };
+      (expr as unknown as Record<symbol, ConditionParamType>)[CEL_PARAM_TYPE] = paramType;
       return expr;
     }
     case "map": {
@@ -353,6 +381,7 @@ const makeExprForParamType = (code: string, paramType: ConditionParamType): CelE
         has: (key) => makeBoolExpr(`(${celLit(key)} in ${code})`),
         get: (key) => makeExprForParamType(`${code}[${celLit(key)}]`, valType),
       };
+      (expr as unknown as Record<symbol, ConditionParamType>)[CEL_PARAM_TYPE] = paramType;
       return expr;
     }
     default:
@@ -892,6 +921,55 @@ const makeWildcardHandle = <TName extends string>(
   }),
 });
 
+export type ReservedEntityRelationName =
+  | "length"
+  | "name"
+  | "prototype"
+  | "arguments"
+  | "caller"
+  | "call"
+  | "apply"
+  | "bind"
+  | "toString"
+  | "valueOf"
+  | "kind"
+  | "typeName"
+  | "id"
+  | "ref"
+  | "relations"
+  | "wildcard"
+  | "when"
+  | "rel"
+  | "__proto__"
+  | "constructor";
+
+const RESERVED_ENTITY_RELATION_NAMES = new Set<string>([
+  "length",
+  "name",
+  "prototype",
+  "arguments",
+  "caller",
+  "call",
+  "apply",
+  "bind",
+  "toString",
+  "valueOf",
+  "kind",
+  "typeName",
+  "id",
+  "ref",
+  "relations",
+  "wildcard",
+  "when",
+  "rel",
+  "__proto__",
+  "constructor",
+]);
+
+type RejectReservedRelationKeys<TRels> = {
+  [K in keyof TRels]: K extends ReservedEntityRelationName ? never : TRels[K];
+};
+
 /**
  * Define a first-class, callable Warded entity (similar to a Drizzle table definition).
  *
@@ -903,7 +981,8 @@ const makeWildcardHandle = <TName extends string>(
 export function entity<const TName extends string>(name: TName): EntityHandle<TName, {}>;
 export function entity<
   const TName extends string,
-  const TRels extends Record<string, RelationBuilder<any, any, any, any, any>>,
+  const TRels extends Record<string, RelationBuilder<any, any, any, any, any>> &
+    RejectReservedRelationKeys<TRels>,
 >(
   name: TName,
   relations: TRels | ((self: EntitySelfHandle<TName>) => TRels),
@@ -914,7 +993,7 @@ export function entity(
     | Record<string, RelationBuilder<any, any, any, any, any>>
     | ((self: EntitySelfHandle<any>) => Record<string, RelationBuilder<any, any, any, any, any>>),
 ): EntityHandle<any, any> {
-  if (!name || /[\s:#*]/.test(name)) {
+  if (!isValidRefSegment(name) || /[\s*]/.test(name)) {
     throw new ModelValidationError({
       issues: [`Invalid entity name '${name}'`],
       message: `Invalid entity name '${name}'`,
@@ -942,7 +1021,29 @@ export function entity(
     typeof relationsOrFn === "function" ? relationsOrFn(selfHandle) : (relationsOrFn ?? {});
   const relNames = Object.keys(rels);
 
+  for (const relName of relNames) {
+    if (!isValidRefSegment(relName) || /[\s*]/.test(relName)) {
+      throw new ModelValidationError({
+        issues: [`Invalid relation name '${relName}' on entity '${name}'`],
+        message: `Invalid relation name '${relName}' on entity '${name}'`,
+      });
+    }
+    if (RESERVED_ENTITY_RELATION_NAMES.has(relName)) {
+      throw new ModelValidationError({
+        issues: [
+          `Relation name '${relName}' on entity '${name}' collides with a reserved entity property`,
+        ],
+        message: `Relation name '${relName}' on entity '${name}' collides with a reserved entity property`,
+      });
+    }
+  }
+
   const fn = (id: string): EntityInstance<any, any> => {
+    if (!isValidObjectId(id)) {
+      throw new ModelParseError({
+        message: `Invalid entity id '${String(id)}' for '${name}'`,
+      });
+    }
     const objRef: ObjectRef = { typeName: name, id };
     const inst: Record<string, unknown> = {
       kind: "direct",
@@ -1296,6 +1397,17 @@ const normalizeModelInputRuntime = (input: ModelInput): ModelDefinition => {
   return out;
 };
 
+const serializeParamType = (pt: ConditionParamType): string =>
+  pt.genericTypes && pt.genericTypes.length > 0
+    ? `${pt.typeName}<${pt.genericTypes.map(serializeParamType).join(",")}>`
+    : pt.typeName;
+
+const serializeConditionParams = (params: Readonly<Record<string, ConditionParamType>>): string =>
+  Object.entries(params)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${k}:${serializeParamType(v)}`)
+    .join(";");
+
 const buildAuthModelFromDef = (
   definition: ModelDefinition,
   extraConditions: readonly ConditionBuilder<any, any>[] = [],
@@ -1305,7 +1417,11 @@ const buildAuthModelFromDef = (
 
   const registerCond = (cb: ConditionBuilder<any, any>): void => {
     const existing = condMap[cb.name];
-    if (existing && existing.expression !== cb.def.expression) {
+    if (
+      existing &&
+      (existing.expression !== cb.def.expression ||
+        serializeConditionParams(existing.parameters) !== serializeConditionParams(cb.def.parameters))
+    ) {
       throw new ModelValidationError({
         issues: [`Conflicting definitions for condition '${cb.name}'`],
         message: `Conflicting definitions for condition '${cb.name}'`,
@@ -2254,14 +2370,3 @@ export function createTypedWarded<M extends TypedAuthModel<any, any>>(
     },
   };
 }
-
-/**
- * Helper to resolve a typed `TypedWardedService<M>` directly inside an `Effect.gen` block:
- * `const authz = yield* Warded.forModel(model)`.
- */
-export const makeForModelEffect =
-  <ServiceTag>(tag: Effect.Effect<WardedServiceShape, never, ServiceTag>) =>
-  <M extends TypedAuthModel<any, any>>(
-    model: M,
-  ): Effect.Effect<TypedWardedService<M>, never, ServiceTag> =>
-    Effect.map(tag, (service) => createTypedWarded(service, model));

@@ -29,6 +29,15 @@ import {
   type Warded,
 } from "warded";
 
+export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+
+class PayloadTooLargeError extends Error {
+  constructor(readonly limitBytes: number) {
+    super(`Request body exceeds maximum size (${limitBytes} bytes)`);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
 export function loadAuthModelFromFiles(filePaths: readonly string[]): AuthModel {
   if (filePaths.length === 0) {
     throw new Error("At least one model file path is required");
@@ -279,11 +288,27 @@ export function runFgaTestFile(yamlPath: string): FgaTestSummary {
   return { passed, failed, failures };
 }
 
-async function readNodeRequestBody(req: IncomingMessage): Promise<Uint8Array | undefined> {
+async function readNodeRequestBody(
+  req: IncomingMessage,
+  maxBodyBytes: number,
+): Promise<Uint8Array | undefined> {
   if (req.method === "GET" || req.method === "HEAD") return undefined;
+  const contentLengthHeader = req.headers["content-length"];
+  if (contentLengthHeader !== undefined) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBodyBytes) {
+      throw new PayloadTooLargeError(maxBodyBytes);
+    }
+  }
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer));
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
+    totalBytes += buf.byteLength;
+    if (totalBytes > maxBodyBytes) {
+      throw new PayloadTooLargeError(maxBodyBytes);
+    }
+    chunks.push(buf);
   }
   return chunks.length > 0 ? new Uint8Array(Buffer.concat(chunks)) : undefined;
 }
@@ -300,15 +325,25 @@ export interface RunningWardedServer {
 export async function startWardedNodeServer<E = never>(options?: {
   readonly port?: number;
   readonly host?: string;
+  readonly maxBodyBytes?: number;
   readonly wardedLayer?: Layer.Layer<Warded, E>;
   readonly webOptions?: WardedWebHandlerOptions;
+  readonly onServerError?: (err: unknown) => void;
 }): Promise<RunningWardedServer> {
   const host = options?.host ?? "127.0.0.1";
   const requestedPort = options?.port ?? 8080;
+  const maxBodyBytes = options?.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const webApp = createWardedWebHandler(
     options?.wardedLayer ?? WardedMemoryLive,
     options?.webOptions,
   );
+  const logError =
+    options?.onServerError ??
+    ((err: unknown) => {
+      process.stderr.write(
+        `[warded-server] unhandled request error: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    });
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
@@ -322,7 +357,7 @@ export async function startWardedNodeServer<E = never>(options?: {
           headers.set(k, v);
         }
       }
-      const body = await readNodeRequestBody(req);
+      const body = await readNodeRequestBody(req, maxBodyBytes);
       const init: RequestInit = { method: req.method ?? "GET", headers };
       if (body !== undefined) {
         init.body = Buffer.from(body);
@@ -335,9 +370,16 @@ export async function startWardedNodeServer<E = never>(options?: {
       const buf = Buffer.from(await webRes.arrayBuffer());
       res.end(buf);
     } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        res.statusCode = 413;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ code: 4013, message: err.message }));
+        return;
+      }
+      logError(err);
       res.statusCode = 500;
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ code: 5000, message: err instanceof Error ? err.message : String(err) }));
+      res.end(JSON.stringify({ code: 5000, message: "Internal server error" }));
     }
   });
 
@@ -361,6 +403,80 @@ export async function startWardedNodeServer<E = never>(options?: {
   };
 }
 
+const KNOWN_SERVE_FLAGS = new Set([
+  "--port",
+  "--host",
+  "--api-key",
+  "--oidc-issuer",
+  "--oidc-audience",
+  "--oidc-jwks-uri",
+  "--max-body-bytes",
+]);
+
+function parseServeArgs(args: readonly string[]): {
+  readonly port: number;
+  readonly host: string;
+  readonly maxBodyBytes?: number;
+  readonly apiKey?: string;
+  readonly oidcIssuer?: string;
+  readonly oidcAudience?: string;
+  readonly oidcJwksUri?: string;
+} {
+  const values = new Map<string, string>();
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i]!;
+    if (!KNOWN_SERVE_FLAGS.has(flag)) {
+      throw new Error(`Unknown serve flag '${flag}'`);
+    }
+    const next = args[i + 1];
+    if (next === undefined || next.startsWith("--") || next.trim().length === 0) {
+      throw new Error(`Missing value for flag '${flag}'`);
+    }
+    values.set(flag, next);
+    i++;
+  }
+
+  const rawPort = values.get("--port") ?? "8080";
+  if (!/^\d+$/.test(rawPort)) {
+    throw new Error(`Invalid --port '${rawPort}': expected integer between 0 and 65535`);
+  }
+  const port = Number(rawPort);
+  if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`Invalid --port '${rawPort}': expected integer between 0 and 65535`);
+  }
+
+  let maxBodyBytes: number | undefined;
+  const rawMaxBody = values.get("--max-body-bytes");
+  if (rawMaxBody !== undefined) {
+    if (!/^\d+$/.test(rawMaxBody) || Number(rawMaxBody) < 1) {
+      throw new Error(`Invalid --max-body-bytes '${rawMaxBody}': expected positive integer`);
+    }
+    maxBodyBytes = Number(rawMaxBody);
+  }
+
+  const oidcIssuer = values.get("--oidc-issuer");
+  const oidcAudience = values.get("--oidc-audience");
+  const oidcJwksUri = values.get("--oidc-jwks-uri");
+
+  if (!oidcIssuer && (oidcAudience || oidcJwksUri)) {
+    throw new Error("--oidc-audience and --oidc-jwks-uri require --oidc-issuer");
+  }
+  if (oidcIssuer && !oidcAudience) {
+    throw new Error("--oidc-issuer requires --oidc-audience");
+  }
+
+  const apiKey = values.get("--api-key");
+  return {
+    port,
+    host: values.get("--host") ?? "127.0.0.1",
+    ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}),
+    ...(apiKey !== undefined ? { apiKey } : {}),
+    ...(oidcIssuer !== undefined ? { oidcIssuer } : {}),
+    ...(oidcAudience !== undefined ? { oidcAudience } : {}),
+    ...(oidcJwksUri !== undefined ? { oidcJwksUri } : {}),
+  };
+}
+
 export async function runCli(
   argv: readonly string[],
   io: { readonly stdout: (s: string) => void; readonly stderr: (s: string) => void } = {
@@ -373,13 +489,13 @@ export async function runCli(
   if (!cmd || cmd === "--help" || cmd === "-h") {
     io.stdout(
       [
-        "warded — Lean 4 verified OpenFGA 1.1 / Zanzibar authorization CLI",
+        "warded - Lean 4 verified OpenFGA 1.1 / Zanzibar authorization CLI",
         "",
         "Commands:",
         "  warded model validate <file.fga|model.json> [...moduleFiles]",
         "  warded model transform <file.fga|model.json> [--to json|dsl]",
         "  warded model test <suite.fga.yaml>",
-        "  warded serve [--port 8080] [--host 127.0.0.1] [--api-key <token>] [--oidc-issuer <url>] [--oidc-audience <aud>] [--oidc-jwks-uri <url>]",
+        "  warded serve [--port 8080] [--host 127.0.0.1] [--api-key <token>] [--oidc-issuer <url> --oidc-audience <aud>] [--oidc-jwks-uri <url>] [--max-body-bytes <bytes>]",
       ].join("\n"),
     );
     return 0;
@@ -397,7 +513,7 @@ export async function runCli(
 
   if (cmd === "model" && sub === "transform") {
     const toIdx = rest.indexOf("--to");
-    const target = toIdx !== -1 ? (rest[toIdx + 1] as "json" | "dsl") : "json";
+    const target = toIdx !== -1 ? rest[toIdx + 1] : "json";
     const files = rest.filter((_, i) => i !== toIdx && i !== toIdx + 1);
     if (target !== "json" && target !== "dsl") {
       io.stderr(`ERROR: --to must be 'json' or 'dsl', got '${String(target)}'`);
@@ -418,55 +534,57 @@ export async function runCli(
       io.stderr("ERROR: specify a .fga.yaml test file");
       return 1;
     }
-    const summary = runFgaTestFile(yamlPath);
-    for (const f of summary.failures) {
-      io.stderr(`FAIL [${f.testName}]: ${f.detail}`);
+    try {
+      const summary = runFgaTestFile(yamlPath);
+      for (const f of summary.failures) {
+        io.stderr(`FAIL [${f.testName}]: ${f.detail}`);
+      }
+      io.stdout(`Assertions: ${summary.passed} passed, ${summary.failed} failed`);
+      return summary.failed === 0 ? 0 : 1;
+    } catch (err) {
+      io.stderr(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
     }
-    io.stdout(`Assertions: ${summary.passed} passed, ${summary.failed} failed`);
-    return summary.failed === 0 ? 0 : 1;
   }
 
   if (cmd === "serve") {
-    const allArgs = [sub, ...rest].filter((x): x is string => x !== undefined);
-    const getFlag = (name: string): string | undefined => {
-      const idx = allArgs.indexOf(name);
-      return idx !== -1 ? allArgs[idx + 1] : undefined;
-    };
-    const port = Number.parseInt(getFlag("--port") ?? "8080", 10);
-    const host = getFlag("--host") ?? "127.0.0.1";
-    const apiKey = getFlag("--api-key");
-    const oidcIssuer = getFlag("--oidc-issuer");
-    const oidcAudience = getFlag("--oidc-audience");
-    const oidcJwksUri = getFlag("--oidc-jwks-uri");
-    const authConfig =
-      apiKey || oidcIssuer
-        ? {
-            ...(apiKey ? { preSharedKeys: [apiKey] } : {}),
-            ...(oidcIssuer
-              ? {
-                  oidc: {
-                    issuer: oidcIssuer,
-                    ...(oidcAudience ? { audience: oidcAudience } : {}),
-                    ...(oidcJwksUri ? { jwksUri: oidcJwksUri } : {}),
-                  },
-                }
-              : {}),
-          }
-        : undefined;
-    const server = await startWardedNodeServer({
-      port,
-      host,
-      ...(authConfig ? { webOptions: { auth: authConfig } } : {}),
-    });
-    io.stdout(`Warded server listening on ${server.url} (OpenAPI: ${server.url}/openapi.json)`);
-    await new Promise<void>((resolveWait) => {
-      const stop = () => {
-        void server.close().finally(resolveWait);
-      };
-      process.once("SIGINT", stop);
-      process.once("SIGTERM", stop);
-    });
-    return 0;
+    try {
+      const allArgs = [sub, ...rest].filter((x): x is string => x !== undefined);
+      const parsed = parseServeArgs(allArgs);
+      const authConfig =
+        parsed.apiKey || parsed.oidcIssuer
+          ? {
+              ...(parsed.apiKey ? { preSharedKeys: [parsed.apiKey] } : {}),
+              ...(parsed.oidcIssuer && parsed.oidcAudience
+                ? {
+                    oidc: {
+                      issuer: parsed.oidcIssuer,
+                      audience: parsed.oidcAudience,
+                      ...(parsed.oidcJwksUri ? { jwksUri: parsed.oidcJwksUri } : {}),
+                    },
+                  }
+                : {}),
+            }
+          : undefined;
+      const server = await startWardedNodeServer({
+        port: parsed.port,
+        host: parsed.host,
+        ...(parsed.maxBodyBytes !== undefined ? { maxBodyBytes: parsed.maxBodyBytes } : {}),
+        ...(authConfig ? { webOptions: { auth: authConfig } } : {}),
+      });
+      io.stdout(`Warded server listening on ${server.url} (OpenAPI: ${server.url}/openapi.json)`);
+      await new Promise<void>((resolveWait) => {
+        const stop = () => {
+          void server.close().finally(resolveWait);
+        };
+        process.once("SIGINT", stop);
+        process.once("SIGTERM", stop);
+      });
+      return 0;
+    } catch (err) {
+      io.stderr(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
   }
 
   io.stderr(`Unknown command: ${argv.join(" ")}`);
