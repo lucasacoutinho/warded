@@ -13,6 +13,7 @@ import {
   AssertionsStore,
   formatObjectRef,
   formatUserRef,
+  freezeTupleImmutable,
   generateModelId,
   generateStoreId,
   ModelStore,
@@ -120,12 +121,18 @@ const rowToTupleSync = (tenantId: string, row: RawTupleRow): Tuple | StoreError 
         ? { name: row.conditionName, context: row.conditionContext }
         : { name: row.conditionName }
       : undefined;
-  return {
+  const frozen = freezeTupleImmutable({
     object: { typeName: row.objectType, id: row.objectId },
     relation: row.relation,
     user,
     ...(condition !== undefined ? { condition } : {}),
-  };
+  });
+  if (!frozen.ok) {
+    return new StoreError({
+      message: `Corrupt stored tuple for tenant '${tenantId}': ${frozen.message}`,
+    });
+  }
+  return frozen.value;
 };
 
 const rowToTuple = (tenantId: string, row: RawTupleRow): Effect.Effect<Tuple, StoreError> => {
@@ -344,7 +351,12 @@ export const mutateTuplesInTx = (
         conditionContext: Readonly<Record<string, unknown>> | null;
       }[] = [];
 
-      for (const t of writes) {
+      for (const rawTuple of writes) {
+        const frozen = freezeTupleImmutable(rawTuple);
+        if (!frozen.ok) {
+          return yield* Effect.fail(new StoreError({ message: frozen.message }));
+        }
+        const t = frozen.value;
         const userRaw = formatUserRef(t.user);
         const key = `${t.object.typeName}:${t.object.id}\0${t.relation}\0${userRaw}`;
         if (seenWriteKeys.has(key)) {

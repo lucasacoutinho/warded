@@ -437,7 +437,7 @@ export const syncBetterAuthEvent = async (
  *   tuples and `#member` userset grants are enumerated and revoked atomically inside the
  *   transaction; omitting `readTuplesInTx` fails closed with `WardedValidationError`.
  */
-export const syncBetterAuthEventInTx = <E, R>(
+export const syncBetterAuthEventInTx = <E, R, ERead = never, RRead = never>(
   event: BetterAuthOrgEvent,
   mutateInTx: (
     tenantId: string,
@@ -447,9 +447,13 @@ export const syncBetterAuthEventInTx = <E, R>(
     readonly resolveTenantId?: (organizationId: string) => string;
     readonly readTuplesInTx?: (
       request: ReadRequest,
-    ) => Effect.Effect<{ readonly tuples: readonly Tuple[]; readonly continuationToken?: string }, E, R>;
+    ) => Effect.Effect<{ readonly tuples: readonly Tuple[]; readonly continuationToken?: string }, ERead, RRead>;
   },
-): Effect.Effect<{ readonly consistencyToken: number } | undefined, E | WardedValidationError, R> =>
+): Effect.Effect<
+  { readonly consistencyToken: number } | undefined,
+  E | ERead | WardedValidationError,
+  R | RRead
+> =>
   Effect.gen(function* () {
     if (event.kind === "organizationDeleted") {
       return yield* Effect.fail(
@@ -539,9 +543,14 @@ const readAllMatchingTuples = async (
 
 /**
  * Helper returning lifecycle callbacks compatible with Better Auth's `organization`
- * plugin `organizationHooks` option. Hooks execute after Better Auth commits its
- * own database write; configure `onSyncError` to record failed revocations or use
- * `syncBetterAuthEventInTx` when sharing a single Postgres transaction.
+ * plugin `organizationHooks` option.
+ *
+ * `beforeDeleteOrganization` and `beforeDeleteTeam` validate that cleanup callbacks
+ * (`readTuples` / `onDeleteOrganizationCleanup`) are configured before Better Auth commits
+ * a domain deletion. `after*` hooks execute after Better Auth commits its own database write;
+ * configure `onSyncError` to enqueue durable replay/reconciliation if a runtime storage error
+ * occurs post-commit, or use `syncBetterAuthEventInTx` with `readTuplesInTx` when domain
+ * mutations and tuple revocations must commit or roll back atomically in one transaction.
  */
 export function createOrganizationSyncHooks(options: WardedBetterAuthOptions) {
   return {
@@ -562,6 +571,16 @@ export function createOrganizationSyncHooks(options: WardedBetterAuthOptions) {
         },
         options,
       );
+    },
+
+    beforeDeleteOrganization: async (_data: { readonly organization: { readonly id: string } }) => {
+      if (!options.readTuples && !options.onDeleteOrganizationCleanup) {
+        throw new WardedValidationError({
+          code: 2000,
+          message:
+            "Cannot delete organization without 'readTuples' or 'onDeleteOrganizationCleanup' configured to revoke Warded tuples",
+        });
+      }
     },
 
     afterDeleteOrganization: async (data: { readonly organization: { readonly id: string } }) => {
@@ -662,6 +681,21 @@ export function createOrganizationSyncHooks(options: WardedBetterAuthOptions) {
         },
         options,
       );
+    },
+
+    beforeDeleteTeam: async (_data: {
+      readonly team: {
+        readonly id: string;
+        readonly organizationId: string;
+      };
+    }) => {
+      if (!options.readTuples) {
+        throw new WardedValidationError({
+          code: 2000,
+          message:
+            "Cannot delete team without 'readTuples' configured to revoke member tuples and userset grants",
+        });
+      }
     },
 
     afterDeleteTeam: async (data: {

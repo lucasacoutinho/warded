@@ -54,14 +54,14 @@ import {
   type WardedBackendFastPathShape,
 } from "./store.ts";
 import {
+  describeRefInput,
   formatObjectRef,
   formatUserRef,
   isValidRefSegment,
   normalizeObjectRef,
-  normalizeTuple,
+  normalizeTupleWithReason,
   normalizeUserRef,
   parseUserFilter,
-  validateConditionContext,
   type AssertionInput,
   type AssertionResult,
   type AuthModel,
@@ -323,24 +323,14 @@ const parseTupleInputs = (
   if (!inputs || inputs.length === 0) return [];
   const out: Tuple[] = new Array(inputs.length);
   for (let i = 0; i < inputs.length; i++) {
-    const item = inputs[i]!;
-    if (item.condition?.context !== undefined) {
-      const ctxCheck = validateConditionContext(item.condition.context);
-      if (!ctxCheck.ok) {
-        return new WardedValidationError({
-          code: errorCode,
-          message: `Invalid ${label}: ${ctxCheck.message}`,
-        });
-      }
-    }
-    const tuple = normalizeTuple(item);
-    if (!tuple) {
+    const res = normalizeTupleWithReason(inputs[i]!);
+    if (!res.ok) {
       return new WardedValidationError({
         code: errorCode,
-        message: `Invalid ${label} (${String(item.user)}, ${String(item.relation)}, ${String(item.object)})`,
+        message: `Invalid ${label}: ${res.message}`,
       });
     }
-    out[i] = tuple;
+    out[i] = res.value;
   }
   return out;
 };
@@ -400,7 +390,7 @@ const prepareCheckRequest = (req: CheckRequest): PreparedCheckRequest | WardedVa
   if (!user || !object || !isValidRefSegment(req.relation)) {
     return new WardedValidationError({
       code: 2000,
-      message: `Invalid check request tuple (${String(req.user)}, ${req.relation}, ${String(req.object)})`,
+      message: `Invalid check request tuple (${describeRefInput(req.user)}, ${describeRefInput(req.relation)}, ${describeRefInput(req.object)})`,
     });
   }
   if (
@@ -1016,7 +1006,7 @@ export const makeWardedService = Effect.gen(function* () {
             results[item.correlationId] = {
               error: {
                 code: 2000,
-                message: `Invalid tuple (${String(item.user)}, ${item.relation}, ${String(item.object)})`,
+                message: `Invalid tuple (${describeRefInput(item.user)}, ${describeRefInput(item.relation)}, ${describeRefInput(item.object)})`,
               },
             };
             continue;

@@ -1134,5 +1134,78 @@ describe("@warded/better-auth", () => {
       }),
     ).rejects.toBeInstanceOf(APIError);
     expect(scopeOrContextCalls).toBe(0);
+
+    // 6. beforeDeleteTeam / beforeDeleteOrganization abort BEFORE domain deletion when readTuples is omitted
+    const guardData: Record<string, unknown[]> = {
+      user: [],
+      session: [],
+      account: [],
+      verification: [],
+      organization: [],
+      member: [],
+      invitation: [],
+      team: [],
+      teamMember: [],
+    };
+    const guardHooks = createOrganizationSyncHooks({
+      writeTuples: async () => ({ consistencyToken: 1 }),
+    });
+    const guardAuth = betterAuth({
+      baseURL: "http://localhost:3000",
+      secret: "warded-guard-test-secret-0123456789",
+      database: memoryAdapter(guardData),
+      emailAndPassword: { enabled: true },
+      plugins: [
+        organization({
+          teams: { enabled: true },
+          organizationHooks: guardHooks,
+        }),
+      ],
+    });
+    const guardSignUp = await guardAuth.api.signUpEmail({
+      body: { email: "guard@test.dev", password: "password123!", name: "Guard" },
+      returnHeaders: true,
+    });
+    const guardHeaders = new Headers({
+      cookie: guardSignUp.headers.get("set-cookie")?.split(";")[0] ?? "",
+    });
+    const guardOrg = await guardAuth.api.createOrganization({
+      body: { name: "GuardOrg", slug: "guard-org" },
+      headers: guardHeaders,
+    });
+    const guardTeam = await guardAuth.api.createTeam({
+      body: { name: "Eng", organizationId: guardOrg!.id },
+      headers: guardHeaders,
+    });
+    await expect(
+      guardAuth.api.removeTeam({
+        body: { teamId: guardTeam!.id, organizationId: guardOrg!.id },
+        headers: guardHeaders,
+      }),
+    ).rejects.toThrow(/readTuples/);
+    // Team still exists in Better Auth because beforeDeleteTeam aborted before deletion committed
+    expect((guardData.team as Array<{ id: string }>).some((t) => t.id === guardTeam!.id)).toBe(true);
+
+    await expect(
+      guardAuth.api.deleteOrganization({
+        body: { organizationId: guardOrg!.id },
+        headers: guardHeaders,
+      }),
+    ).rejects.toThrow(/readTuples/);
+    expect(
+      (guardData.organization as Array<{ id: string }>).some((o) => o.id === guardOrg!.id),
+    ).toBe(true);
+
+    // 7. Compile-time check: syncBetterAuthEventInTx pairs mutateTuplesInTx with Warded.read cleanly
+    const _txGenericCheck = (
+      tx: Parameters<typeof mutateTuplesInTx>[0],
+      wardedSvc: typeof svc,
+    ) =>
+      syncBetterAuthEventInTx(
+        { kind: "scimGroupDeleted", organizationId: "org1", groupId: "g1" },
+        (tenantId, batch) => mutateTuplesInTx(tx, tenantId, batch),
+        { readTuplesInTx: (req) => wardedSvc.read(req) },
+      );
+    expect(typeof _txGenericCheck).toBe("function");
   });
 });

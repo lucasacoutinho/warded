@@ -254,32 +254,56 @@ export const parseUserFilter = (raw: string | UserFilter): UserFilter | undefine
 
 export const normalizeObjectRef = (input: string | ObjectRef): ObjectRef | undefined => {
   if (typeof input === "string") return parseObjectRef(input);
+  if (typeof input !== "object" || input === null) return undefined;
   if (!isValidRefSegment(input.typeName) || !isValidObjectId(input.id)) return undefined;
   return { typeName: input.typeName, id: input.id };
 };
 
 export const normalizeUserRef = (input: string | UserRef): UserRef | undefined => {
   if (typeof input === "string") return parseUserRef(input);
+  if (typeof input !== "object" || input === null) return undefined;
   if (input.kind === "direct") {
-    if (!isValidRefSegment(input.ref.typeName) || !isValidObjectId(input.ref.id)) return undefined;
+    if (
+      typeof input.ref !== "object" ||
+      input.ref === null ||
+      !isValidRefSegment(input.ref.typeName) ||
+      !isValidObjectId(input.ref.id)
+    ) {
+      return undefined;
+    }
     return { kind: "direct", ref: { typeName: input.ref.typeName, id: input.ref.id } };
   }
   if (input.kind === "wildcard") {
     if (!isValidRefSegment(input.typeName)) return undefined;
     return { kind: "wildcard", typeName: input.typeName };
   }
-  if (
-    !isValidRefSegment(input.object.typeName) ||
-    !isValidObjectId(input.object.id) ||
-    !isValidRefSegment(input.relation)
-  ) {
-    return undefined;
+  if (input.kind === "userset") {
+    if (
+      typeof input.object !== "object" ||
+      input.object === null ||
+      !isValidRefSegment(input.object.typeName) ||
+      !isValidObjectId(input.object.id) ||
+      !isValidRefSegment(input.relation)
+    ) {
+      return undefined;
+    }
+    return {
+      kind: "userset",
+      object: { typeName: input.object.typeName, id: input.object.id },
+      relation: input.relation,
+    };
   }
-  return {
-    kind: "userset",
-    object: { typeName: input.object.typeName, id: input.object.id },
-    relation: input.relation,
-  };
+  return undefined;
+};
+
+export const describeRefInput = (input: unknown): string => {
+  if (typeof input === "string") return input;
+  try {
+    const serialized = JSON.stringify(input);
+    return serialized !== undefined ? serialized : String(input);
+  } catch {
+    return "[unserializable]";
+  }
 };
 
 export const MAX_TUPLE_CONDITION_CONTEXT_BYTES = 16_384;
@@ -297,40 +321,43 @@ type ConditionCloneResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly message: string };
 
+const CONTEXT_SIZE_ERROR: ConditionCloneResult<never> = {
+  ok: false,
+  message: `Tuple condition context exceeds maximum size (${MAX_TUPLE_CONDITION_CONTEXT_BYTES} bytes)`,
+};
+
+const addMinContextBytes = (budget: { minBytes: number }, delta: number): boolean => {
+  budget.minBytes += delta;
+  return budget.minBytes <= MAX_TUPLE_CONDITION_CONTEXT_BYTES;
+};
+
 const cloneConditionValueImmutable = (
   value: unknown,
   depth: number,
   ancestors: Set<object>,
-  budget: { approxBytes: number },
+  budget: { minBytes: number },
 ): ConditionCloneResult<unknown> => {
-  if (value === null || typeof value === "boolean") {
-    budget.approxBytes += 5;
-    return { ok: true, value };
+  if (value === null) {
+    return addMinContextBytes(budget, 4) ? { ok: true, value } : CONTEXT_SIZE_ERROR;
+  }
+  if (typeof value === "boolean") {
+    return addMinContextBytes(budget, value ? 4 : 5) ? { ok: true, value } : CONTEXT_SIZE_ERROR;
   }
   if (typeof value === "string") {
-    budget.approxBytes += value.length + 2;
-    if (budget.approxBytes > MAX_TUPLE_CONDITION_CONTEXT_BYTES * 2) {
-      return {
-        ok: false,
-        message: `Tuple condition context exceeds maximum size (${MAX_TUPLE_CONDITION_CONTEXT_BYTES} bytes)`,
-      };
-    }
-    return { ok: true, value };
+    return addMinContextBytes(budget, value.length + 2) ? { ok: true, value } : CONTEXT_SIZE_ERROR;
   }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
       return { ok: false, message: "Tuple condition context numbers must be finite" };
     }
-    budget.approxBytes += 16;
-    return { ok: true, value };
+    return addMinContextBytes(budget, 1) ? { ok: true, value } : CONTEXT_SIZE_ERROR;
   }
   if (value instanceof Date) {
     if (!Number.isFinite(value.getTime())) {
       return { ok: false, message: "Tuple condition context contains an invalid Date" };
     }
     const iso = value.toISOString();
-    budget.approxBytes += iso.length + 2;
-    return { ok: true, value: iso };
+    return addMinContextBytes(budget, iso.length + 2) ? { ok: true, value: iso } : CONTEXT_SIZE_ERROR;
   }
   if (Array.isArray(value)) {
     if (depth >= MAX_CONDITION_CONTEXT_DEPTH) {
@@ -341,6 +368,15 @@ const cloneConditionValueImmutable = (
     }
     if (ancestors.has(value)) {
       return { ok: false, message: "Tuple condition context cannot contain circular references" };
+    }
+    // Strict lower bound for '[' + ']' + commas between elements (checked before allocation).
+    // Each element itself adds at least 1 byte during recursion; fail early if even 1 byte/element exceeds cap.
+    const commaBytes = value.length > 1 ? value.length - 1 : 0;
+    if (budget.minBytes + 2 + commaBytes + value.length > MAX_TUPLE_CONDITION_CONTEXT_BYTES) {
+      return CONTEXT_SIZE_ERROR;
+    }
+    if (!addMinContextBytes(budget, 2 + commaBytes)) {
+      return CONTEXT_SIZE_ERROR;
     }
     ancestors.add(value);
     const copy: unknown[] = new Array(value.length);
@@ -370,19 +406,21 @@ const cloneConditionValueImmutable = (
     if (ancestors.has(value)) {
       return { ok: false, message: "Tuple condition context cannot contain circular references" };
     }
+    if (!addMinContextBytes(budget, 2)) {
+      return CONTEXT_SIZE_ERROR;
+    }
     ancestors.add(value);
     const copy = Object.create(null) as Record<string, unknown>;
     const entries = Object.entries(value);
+    let emitted = 0;
     for (let i = 0; i < entries.length; i++) {
       const [k, v] = entries[i]!;
       if (v === undefined) continue;
-      budget.approxBytes += k.length + 4;
-      if (budget.approxBytes > MAX_TUPLE_CONDITION_CONTEXT_BYTES * 2) {
+      // Strict lower bound for optional ',' + '"' + key + '":'
+      const keyOverhead = (emitted > 0 ? 1 : 0) + k.length + 3;
+      if (!addMinContextBytes(budget, keyOverhead)) {
         ancestors.delete(value);
-        return {
-          ok: false,
-          message: `Tuple condition context exceeds maximum size (${MAX_TUPLE_CONDITION_CONTEXT_BYTES} bytes)`,
-        };
+        return CONTEXT_SIZE_ERROR;
       }
       const cloned = cloneConditionValueImmutable(v, depth + 1, ancestors, budget);
       if (!cloned.ok) {
@@ -390,6 +428,7 @@ const cloneConditionValueImmutable = (
         return cloned;
       }
       copy[k] = cloned.value;
+      emitted++;
     }
     ancestors.delete(value);
     return { ok: true, value: Object.freeze(copy) };
@@ -410,7 +449,7 @@ export const validateConditionContext = (
   if (!isPlainObjectRecord(raw)) {
     return { ok: false, message: "Tuple condition context must be a plain object" };
   }
-  const cloned = cloneConditionValueImmutable(raw, 0, new Set(), { approxBytes: 0 });
+  const cloned = cloneConditionValueImmutable(raw, 0, new Set(), { minBytes: 0 });
   if (!cloned.ok) return cloned;
   const serialized = JSON.stringify(cloned.value);
   const byteLength = utf8Encoder.encode(serialized).byteLength;
@@ -458,34 +497,57 @@ export const freezeTupleImmutable = (t: Tuple): ConditionCloneResult<Tuple> => {
   return { ok: true, value: Object.freeze({ object, relation: t.relation, user, condition }) };
 };
 
-export const normalizeTuple = (input: TupleInput): Tuple | undefined => {
-  const object = normalizeObjectRef(input.object);
+export const normalizeTupleWithReason = (input: TupleInput): ConditionCloneResult<Tuple> => {
+  if (typeof input !== "object" || input === null) {
+    return { ok: false, message: "Tuple input must be an object" };
+  }
   const user = normalizeUserRef(input.user);
-  if (!object || !user || !isValidRefSegment(input.relation)) return undefined;
+  if (!user) {
+    return { ok: false, message: `invalid user reference '${describeRefInput(input.user)}'` };
+  }
+  if (!isValidRefSegment(input.relation)) {
+    return { ok: false, message: `invalid relation '${describeRefInput(input.relation)}'` };
+  }
+  const object = normalizeObjectRef(input.object);
+  if (!object) {
+    return { ok: false, message: `invalid object reference '${describeRefInput(input.object)}'` };
+  }
   if (input.condition !== undefined) {
-    if (typeof input.condition.name !== "string" || input.condition.name.length === 0) {
-      return undefined;
+    if (
+      typeof input.condition !== "object" ||
+      input.condition === null ||
+      typeof input.condition.name !== "string" ||
+      input.condition.name.length === 0
+    ) {
+      return { ok: false, message: "tuple condition name must be a non-empty string" };
     }
-    const frozen = freezeTupleImmutable({
+    return freezeTupleImmutable({
       object,
       relation: input.relation,
       user,
       condition: input.condition,
     });
-    return frozen.ok ? frozen.value : undefined;
   }
-  return Object.freeze({
-    object: Object.freeze(object),
-    relation: input.relation,
-    user:
-      user.kind === "direct"
-        ? Object.freeze({ kind: "direct", ref: Object.freeze(user.ref) })
-        : user.kind === "wildcard"
-          ? Object.freeze({ kind: "wildcard", typeName: user.typeName })
-          : Object.freeze({
-              kind: "userset",
-              object: Object.freeze(user.object),
-              relation: user.relation,
-            }),
-  });
+  return {
+    ok: true,
+    value: Object.freeze({
+      object: Object.freeze(object),
+      relation: input.relation,
+      user:
+        user.kind === "direct"
+          ? Object.freeze({ kind: "direct", ref: Object.freeze(user.ref) })
+          : user.kind === "wildcard"
+            ? Object.freeze({ kind: "wildcard", typeName: user.typeName })
+            : Object.freeze({
+                kind: "userset",
+                object: Object.freeze(user.object),
+                relation: user.relation,
+              }),
+    }),
+  };
+};
+
+export const normalizeTuple = (input: TupleInput): Tuple | undefined => {
+  const res = normalizeTupleWithReason(input);
+  return res.ok ? res.value : undefined;
 };

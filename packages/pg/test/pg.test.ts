@@ -272,6 +272,46 @@ describe("@warded/pg (Drizzle v1.0.0 RC + Effect v4 + PGlite)", () => {
       });
       expect(checkBobAfterRollback.allowed).toBe(false);
       expect(checkBobAfterRollback.consistencyToken).toBe(2);
+
+      // 8. Direct mutateTuplesInTx enforces the 16 KiB / JSON-domain tuple condition context invariant,
+      // and Postgres reads return transitively frozen condition contexts.
+      const pgCtxTooBig = yield* Effect.exit(
+        db.transaction((tx) =>
+          mutateTuplesInTx(tx, "tenant_a", {
+            writes: [
+              {
+                ...parseTupleInputForTest("user:eve", "viewer", "document:roadmap"),
+                condition: { name: "active_grant", context: { big: "x".repeat(17_000) } },
+              },
+            ],
+          }),
+        ),
+      );
+      expect(pgCtxTooBig._tag).toBe("Failure");
+
+      const pgCtxUnsupported = yield* Effect.exit(
+        db.transaction((tx) =>
+          mutateTuplesInTx(tx, "tenant_a", {
+            writes: [
+              {
+                ...parseTupleInputForTest("user:eve", "viewer", "document:roadmap"),
+                condition: { name: "active_grant", context: { bad: new Map() } },
+              },
+            ],
+          }),
+        ),
+      );
+      expect(pgCtxUnsupported._tag).toBe("Failure");
+
+      const readBack = yield* warded.read({
+        tenantId: "tenant_a",
+        user: "user:temp",
+        relation: "viewer",
+        object: "document:roadmap",
+      });
+      expect(readBack.tuples.length).toBe(1);
+      expect(Object.isFrozen(readBack.tuples[0])).toBe(true);
+      expect(Object.isFrozen(readBack.tuples[0]!.condition?.context)).toBe(true);
     }).pipe(Effect.provide(appLayer));
 
     await Effect.runPromise(program);

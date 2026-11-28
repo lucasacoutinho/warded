@@ -1,5 +1,5 @@
 import * as Effect from "effect/Effect";
-import { validateCelExpression } from "./cel.ts";
+import { parseConditionParamTypeString, validateCelExpression } from "./cel.ts";
 import { ModelParseError, ModelValidationError } from "./errors.ts";
 import type {
   AuthModel,
@@ -80,7 +80,39 @@ function parseRestrictionItem(
 }
 
 const MAX_DSL_NESTING_DEPTH = 64;
-const DSL_PARAM_TYPE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const MAX_DSL_OPERATOR_TERMS = 1024;
+
+function buildBalancedBinaryExpr(
+  kind: "union" | "intersection",
+  terms: readonly UsersetExpr[],
+  start = 0,
+  end = terms.length,
+): UsersetExpr {
+  const len = end - start;
+  if (len === 1) return terms[start]!;
+  const mid = start + Math.ceil(len / 2);
+  return {
+    kind,
+    lhs: buildBalancedBinaryExpr(kind, terms, start, mid),
+    rhs: buildBalancedBinaryExpr(kind, terms, mid, end),
+  };
+}
+
+function exceedsUsersetExprDepth(root: UsersetExpr, maxDepth: number): boolean {
+  const stack: Array<{ readonly expr: UsersetExpr; readonly depth: number }> = [
+    { expr: root, depth: 0 },
+  ];
+  while (stack.length > 0) {
+    const { expr, depth } = stack.pop()!;
+    if (depth > maxDepth) return true;
+    if (expr.kind === "union" || expr.kind === "intersection") {
+      stack.push({ expr: expr.rhs, depth: depth + 1 }, { expr: expr.lhs, depth: depth + 1 });
+    } else if (expr.kind === "exclusion") {
+      stack.push({ expr: expr.subtract, depth: depth + 1 }, { expr: expr.base, depth: depth + 1 });
+    }
+  }
+  return false;
+}
 
 class ExprParser {
   private pos = 0;
@@ -116,12 +148,19 @@ class ExprParser {
         line: this.lineNumber,
       });
     }
+    if (exceedsUsersetExprDepth(expr, MAX_DSL_NESTING_DEPTH)) {
+      throw new ModelParseError({
+        message: `Relation expression exceeds maximum nesting depth (${MAX_DSL_NESTING_DEPTH})`,
+        line: this.lineNumber,
+      });
+    }
     return expr;
   }
 
   private parseBinary(): UsersetExpr {
-    let left = this.parseAtom();
+    const first = this.parseAtom();
     let activeOp: "or" | "and" | "but not" | undefined;
+    const terms: UsersetExpr[] = [first];
     while (this.pos < this.tokens.length) {
       const tok = this.peek();
       if (!tok || tok.kind !== "ident") break;
@@ -135,8 +174,13 @@ class ExprParser {
         }
         activeOp = "or";
         this.consume();
-        const right = this.parseAtom();
-        left = { kind: "union", lhs: left, rhs: right };
+        if (terms.length >= MAX_DSL_OPERATOR_TERMS) {
+          throw new ModelParseError({
+            message: `Relation expression exceeds maximum operator terms (${MAX_DSL_OPERATOR_TERMS})`,
+            line: this.lineNumber,
+          });
+        }
+        terms.push(this.parseAtom());
       } else if (tok.value === "and") {
         if (activeOp !== undefined && activeOp !== "and") {
           throw new ModelParseError({
@@ -146,8 +190,13 @@ class ExprParser {
         }
         activeOp = "and";
         this.consume();
-        const right = this.parseAtom();
-        left = { kind: "intersection", lhs: left, rhs: right };
+        if (terms.length >= MAX_DSL_OPERATOR_TERMS) {
+          throw new ModelParseError({
+            message: `Relation expression exceeds maximum operator terms (${MAX_DSL_OPERATOR_TERMS})`,
+            line: this.lineNumber,
+          });
+        }
+        terms.push(this.parseAtom());
       } else if (
         tok.value === "but" &&
         this.peek(1)?.kind === "ident" &&
@@ -162,13 +211,14 @@ class ExprParser {
         activeOp = "but not";
         this.consume();
         this.consume();
-        const right = this.parseAtom();
-        left = { kind: "exclusion", base: left, subtract: right };
+        terms[0] = { kind: "exclusion", base: first, subtract: this.parseAtom() };
       } else {
         break;
       }
     }
-    return left;
+    if (activeOp === "or") return buildBalancedBinaryExpr("union", terms);
+    if (activeOp === "and") return buildBalancedBinaryExpr("intersection", terms);
+    return terms[0]!;
   }
 
   private parseAtom(): UsersetExpr {
@@ -300,43 +350,15 @@ function stripComment(line: string): string {
   return line;
 }
 
-function parseConditionParamType(raw: string, lineNumber: number, depth = 0): ConditionParamType {
-  if (depth > MAX_DSL_NESTING_DEPTH) {
+function parseConditionParamType(raw: string, lineNumber: number): ConditionParamType {
+  try {
+    return parseConditionParamTypeString(raw, MAX_DSL_NESTING_DEPTH);
+  } catch (err) {
     throw new ModelParseError({
-      message: `Condition parameter type exceeds maximum nesting depth (${MAX_DSL_NESTING_DEPTH})`,
+      message: err instanceof Error ? err.message : String(err),
       line: lineNumber,
     });
   }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new ModelParseError({ message: "Empty condition parameter type", line: lineNumber });
-  }
-  const lt = trimmed.indexOf("<");
-  const gt = trimmed.lastIndexOf(">");
-  if (lt === -1) {
-    if (gt !== -1 || !DSL_PARAM_TYPE_IDENT_RE.test(trimmed)) {
-      throw new ModelParseError({
-        message: `Malformed condition parameter type '${raw}'`,
-        line: lineNumber,
-      });
-    }
-    return { typeName: trimmed };
-  }
-  if (gt !== trimmed.length - 1 || gt <= lt) {
-    throw new ModelParseError({
-      message: `Malformed generic parameter type '${raw}'`,
-      line: lineNumber,
-    });
-  }
-  const base = trimmed.slice(0, lt).trim();
-  const inner = trimmed.slice(lt + 1, gt).trim();
-  if (!DSL_PARAM_TYPE_IDENT_RE.test(base) || !inner) {
-    throw new ModelParseError({
-      message: `Malformed generic parameter type '${raw}'`,
-      line: lineNumber,
-    });
-  }
-  return { typeName: base, genericTypes: [parseConditionParamType(inner, lineNumber, depth + 1)] };
 }
 
 function parseConditionBlock(block: string, lineNumber: number): ConditionDef {
@@ -367,12 +389,26 @@ function parseConditionBlock(block: string, lineNumber: number): ConditionDef {
     const parts: string[] = [];
     for (let i = 0; i <= paramListStr.length; i++) {
       const ch = paramListStr[i];
-      if (ch === "<") depth++;
-      else if (ch === ">") depth--;
-      else if ((ch === "," || i === paramListStr.length) && depth === 0) {
+      if (ch === "<") {
+        depth++;
+      } else if (ch === ">") {
+        depth--;
+        if (depth < 0) {
+          throw new ModelParseError({
+            message: `Unbalanced '>' in parameter list of condition '${name}'`,
+            line: lineNumber,
+          });
+        }
+      } else if ((ch === "," || i === paramListStr.length) && depth === 0) {
         parts.push(paramListStr.slice(start, i).trim());
         start = i + 1;
       }
+    }
+    if (depth !== 0) {
+      throw new ModelParseError({
+        message: `Unbalanced '<' in parameter list of condition '${name}'`,
+        line: lineNumber,
+      });
     }
     for (const part of parts) {
       if (!part) continue;
@@ -777,14 +813,27 @@ const openFgaJsonToExpr = (raw: unknown, depth = 0): UsersetExpr => {
         tupleset: u.tupleToUserset.tupleset.relation,
         computedUserset: u.tupleToUserset.computedUserset.relation,
       };
-    case "union":
+    case "union": {
       if (!isPlainRecord(u.union) || !Array.isArray(u.union.child) || u.union.child.length === 0) {
         throw new ModelParseError({ message: "OpenFGA JSON 'union.child' must be a non-empty array" });
       }
-      return u.union.child
-        .map((child) => openFgaJsonToExpr(child, depth + 1))
-        .reduce((lhs, rhs) => ({ kind: "union", lhs, rhs }));
-    case "intersection":
+      if (u.union.child.length > MAX_DSL_OPERATOR_TERMS) {
+        throw new ModelParseError({
+          message: `OpenFGA JSON 'union.child' length (${u.union.child.length}) exceeds maximum (${MAX_DSL_OPERATOR_TERMS})`,
+        });
+      }
+      const expr = buildBalancedBinaryExpr(
+        "union",
+        u.union.child.map((child) => openFgaJsonToExpr(child, depth + 1)),
+      );
+      if (depth === 0 && exceedsUsersetExprDepth(expr, MAX_DSL_NESTING_DEPTH)) {
+        throw new ModelParseError({
+          message: `OpenFGA JSON userset exceeds maximum nesting depth (${MAX_DSL_NESTING_DEPTH})`,
+        });
+      }
+      return expr;
+    }
+    case "intersection": {
       if (
         !isPlainRecord(u.intersection) ||
         !Array.isArray(u.intersection.child) ||
@@ -792,18 +841,38 @@ const openFgaJsonToExpr = (raw: unknown, depth = 0): UsersetExpr => {
       ) {
         throw new ModelParseError({ message: "OpenFGA JSON 'intersection.child' must be a non-empty array" });
       }
-      return u.intersection.child
-        .map((child) => openFgaJsonToExpr(child, depth + 1))
-        .reduce((lhs, rhs) => ({ kind: "intersection", lhs, rhs }));
-    case "difference":
+      if (u.intersection.child.length > MAX_DSL_OPERATOR_TERMS) {
+        throw new ModelParseError({
+          message: `OpenFGA JSON 'intersection.child' length (${u.intersection.child.length}) exceeds maximum (${MAX_DSL_OPERATOR_TERMS})`,
+        });
+      }
+      const expr = buildBalancedBinaryExpr(
+        "intersection",
+        u.intersection.child.map((child) => openFgaJsonToExpr(child, depth + 1)),
+      );
+      if (depth === 0 && exceedsUsersetExprDepth(expr, MAX_DSL_NESTING_DEPTH)) {
+        throw new ModelParseError({
+          message: `OpenFGA JSON userset exceeds maximum nesting depth (${MAX_DSL_NESTING_DEPTH})`,
+        });
+      }
+      return expr;
+    }
+    case "difference": {
       if (!isPlainRecord(u.difference) || u.difference.base === undefined || u.difference.subtract === undefined) {
         throw new ModelParseError({ message: "OpenFGA JSON 'difference' requires 'base' and 'subtract'" });
       }
-      return {
+      const expr: UsersetExpr = {
         kind: "exclusion",
         base: openFgaJsonToExpr(u.difference.base, depth + 1),
         subtract: openFgaJsonToExpr(u.difference.subtract, depth + 1),
       };
+      if (depth === 0 && exceedsUsersetExprDepth(expr, MAX_DSL_NESTING_DEPTH)) {
+        throw new ModelParseError({
+          message: `OpenFGA JSON userset exceeds maximum nesting depth (${MAX_DSL_NESTING_DEPTH})`,
+        });
+      }
+      return expr;
+    }
     default:
       throw new ModelParseError({ message: `Unrecognized OpenFGA JSON userset` });
   }
@@ -1054,34 +1123,48 @@ export function validateModel(model: AuthModel): readonly string[] {
     typeMap.set(td.name, relMap);
   }
 
-  const walkExpr = (typeName: string, relName: string, e: UsersetExpr) => {
+  const walkExpr = (typeName: string, relName: string, root: UsersetExpr) => {
     const rels = typeMap.get(typeName)!;
-    switch (e.kind) {
-      case "this":
-        return;
-      case "computed":
-        if (!rels.has(e.relation)) {
-          issues.push(`Relation '${typeName}#${relName}' references undefined computed relation '${e.relation}'`);
+    const stack: Array<{ readonly expr: UsersetExpr; readonly depth: number }> = [
+      { expr: root, depth: 0 },
+    ];
+    let reportedDepth = false;
+    while (stack.length > 0) {
+      const { expr: e, depth } = stack.pop()!;
+      if (depth > MAX_DSL_NESTING_DEPTH) {
+        if (!reportedDepth) {
+          issues.push(
+            `Relation '${typeName}#${relName}' rewrite exceeds maximum nesting depth (${MAX_DSL_NESTING_DEPTH})`,
+          );
+          reportedDepth = true;
         }
-        return;
-      case "ttu": {
-        const tuplesetDef = rels.get(e.tupleset);
-        if (!tuplesetDef) {
-          issues.push(`Relation '${typeName}#${relName}' references undefined tupleset '${e.tupleset}'`);
-        } else if (tuplesetDef.rewrite.kind !== "this") {
-          issues.push(`Tupleset '${typeName}#${e.tupleset}' must be directly assignable`);
-        }
-        return;
+        continue;
       }
-      case "union":
-      case "intersection":
-        walkExpr(typeName, relName, e.lhs);
-        walkExpr(typeName, relName, e.rhs);
-        return;
-      case "exclusion":
-        walkExpr(typeName, relName, e.base);
-        walkExpr(typeName, relName, e.subtract);
-        return;
+      switch (e.kind) {
+        case "this":
+          break;
+        case "computed":
+          if (!rels.has(e.relation)) {
+            issues.push(`Relation '${typeName}#${relName}' references undefined computed relation '${e.relation}'`);
+          }
+          break;
+        case "ttu": {
+          const tuplesetDef = rels.get(e.tupleset);
+          if (!tuplesetDef) {
+            issues.push(`Relation '${typeName}#${relName}' references undefined tupleset '${e.tupleset}'`);
+          } else if (tuplesetDef.rewrite.kind !== "this") {
+            issues.push(`Tupleset '${typeName}#${e.tupleset}' must be directly assignable`);
+          }
+          break;
+        }
+        case "union":
+        case "intersection":
+          stack.push({ expr: e.rhs, depth: depth + 1 }, { expr: e.lhs, depth: depth + 1 });
+          break;
+        case "exclusion":
+          stack.push({ expr: e.subtract, depth: depth + 1 }, { expr: e.base, depth: depth + 1 });
+          break;
+      }
     }
   };
 
@@ -1123,15 +1206,31 @@ export function validateModel(model: AuthModel): readonly string[] {
       "list",
       "map",
     ]);
-    const checkParamType = (condName: string, paramName: string, pt: ConditionParamType): void => {
-      if (!KNOWN_PARAM_TYPES.has(pt.typeName)) {
-        issues.push(
-          `Condition '${condName}' parameter '${paramName}' uses unsupported type '${pt.typeName}'`,
-        );
-      }
-      if (pt.genericTypes) {
-        for (const g of pt.genericTypes) {
-          checkParamType(condName, paramName, g);
+    const checkParamType = (condName: string, paramName: string, rootPt: ConditionParamType): void => {
+      const stack: Array<{ readonly pt: ConditionParamType; readonly depth: number }> = [
+        { pt: rootPt, depth: 0 },
+      ];
+      let reportedDepth = false;
+      while (stack.length > 0) {
+        const { pt, depth } = stack.pop()!;
+        if (depth > MAX_DSL_NESTING_DEPTH) {
+          if (!reportedDepth) {
+            issues.push(
+              `Condition '${condName}' parameter '${paramName}' exceeds maximum type nesting depth (${MAX_DSL_NESTING_DEPTH})`,
+            );
+            reportedDepth = true;
+          }
+          continue;
+        }
+        if (!KNOWN_PARAM_TYPES.has(pt.typeName)) {
+          issues.push(
+            `Condition '${condName}' parameter '${paramName}' uses unsupported type '${pt.typeName}'`,
+          );
+        }
+        if (pt.genericTypes) {
+          for (let i = pt.genericTypes.length - 1; i >= 0; i--) {
+            stack.push({ pt: pt.genericTypes[i]!, depth: depth + 1 });
+          }
         }
       }
     };

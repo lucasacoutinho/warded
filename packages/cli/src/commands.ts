@@ -402,7 +402,7 @@ export async function startWardedNodeServer<E = never>(options?: {
   readonly maxBodyBytes?: number;
   readonly wardedLayer?: Layer.Layer<Warded, E>;
   readonly webOptions?: WardedWebHandlerOptions;
-  readonly onServerError?: (err: unknown) => void;
+  readonly onServerError?: (err: unknown) => void | Promise<void>;
 }): Promise<RunningWardedServer> {
   const host = options?.host ?? "127.0.0.1";
   const requestedPort = options?.port ?? 8080;
@@ -467,9 +467,11 @@ export async function startWardedNodeServer<E = never>(options?: {
         return;
       }
       try {
-        logError(err);
+        void Promise.resolve(logError(err)).catch(() => {
+          // Preserve Warded's JSON 500 fallback response even if an async observer rejects.
+        });
       } catch {
-        // Preserve Warded's JSON 500 fallback response even if the observer throws.
+        // Preserve Warded's JSON 500 fallback response even if the observer throws synchronously.
       }
       if (!res.headersSent) {
         res.removeHeader("content-length");

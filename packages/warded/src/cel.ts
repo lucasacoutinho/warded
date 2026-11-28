@@ -14,6 +14,7 @@ interface CelTimestamp {
 interface CelDuration {
   readonly [CEL_TAG]: "duration";
   readonly ms: number;
+  readonly ns: bigint;
 }
 
 interface CelIpAddress {
@@ -56,8 +57,31 @@ const isCelMap = (v: unknown): v is CelMap =>
   !isCelDuration(v) &&
   !isCelIpAddress(v);
 
-const makeCelTimestamp = (ms: number): CelTimestamp => ({ [CEL_TAG]: "timestamp", ms });
-const makeCelDuration = (ms: number): CelDuration => ({ [CEL_TAG]: "duration", ms });
+const MAX_TIMESTAMP_MS = 8.64e15;
+const MAX_DURATION_NS = 315_576_000_000_000_000_000n;
+
+const makeCelTimestamp = (ms: number): CelTimestamp => {
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_TIMESTAMP_MS) {
+    throw new CelEvalError("Timestamp value out of representable range");
+  }
+  return { [CEL_TAG]: "timestamp", ms: ms === 0 ? 0 : ms };
+};
+
+const makeCelDurationFromNs = (ns: bigint): CelDuration => {
+  if (ns > MAX_DURATION_NS || ns < -MAX_DURATION_NS) {
+    throw new CelEvalError("Duration value out of representable range");
+  }
+  const ms = Number(ns) / 1_000_000;
+  return { [CEL_TAG]: "duration", ms: ms === 0 ? 0 : ms, ns };
+};
+
+const makeCelDurationFromMs = (ms: number): CelDuration => {
+  if (!Number.isFinite(ms)) {
+    throw new CelEvalError("Duration value out of representable range");
+  }
+  const ns = BigInt(Math.round(ms)) * 1_000_000n;
+  return makeCelDurationFromNs(ns);
+};
 
 class CelEvalError extends Error {
   constructor(message: string) {
@@ -797,36 +821,53 @@ export function parseTimestamp(raw: string): CelTimestamp {
   return ts;
 }
 
+const DURATION_UNIT_NS: Readonly<Record<string, bigint>> = {
+  ns: 1n,
+  us: 1_000n,
+  "µs": 1_000n,
+  ms: 1_000_000n,
+  s: 1_000_000_000n,
+  m: 60_000_000_000n,
+  h: 3_600_000_000_000n,
+};
+
 export function parseDuration(raw: string): CelDuration {
-  if (typeof raw !== "string" || raw.length === 0) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 256) {
     throw new CelEvalError(`Invalid duration '${String(raw)}'`);
   }
   let s = raw.trim();
-  let sign = 1;
+  let sign = 1n;
   if (s.startsWith("-")) {
-    sign = -1;
+    sign = -1n;
     s = s.slice(1);
   } else if (s.startsWith("+")) {
     s = s.slice(1);
   }
-  const regex = /(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)/g;
-  let totalMs = 0;
+  const regex = /(\d+)(?:\.(\d+))?(ns|us|µs|ms|s|m|h)/g;
+  let totalNs = 0n;
   let matchedLen = 0;
   for (const match of s.matchAll(regex)) {
     matchedLen += match[0].length;
-    const val = Number(match[1]);
-    const unit = match[2];
-    if (unit === "h") totalMs += val * 3_600_000;
-    else if (unit === "m") totalMs += val * 60_000;
-    else if (unit === "s") totalMs += val * 1_000;
-    else if (unit === "ms") totalMs += val;
-    else if (unit === "us" || unit === "µs") totalMs += val / 1_000;
-    else if (unit === "ns") totalMs += val / 1_000_000;
+    const intPart = match[1]!;
+    const fracPart = match[2];
+    const unit = match[3]!;
+    const unitNs = DURATION_UNIT_NS[unit]!;
+    if (intPart.length > 25) {
+      throw new CelEvalError(`Duration '${raw}' out of representable range`);
+    }
+    totalNs += BigInt(intPart) * unitNs;
+    if (fracPart !== undefined && fracPart.length > 0) {
+      const clipped = fracPart.slice(0, 15);
+      totalNs += (BigInt(clipped) * unitNs) / 10n ** BigInt(clipped.length);
+    }
+    if (totalNs > MAX_DURATION_NS) {
+      throw new CelEvalError(`Duration '${raw}' out of representable range`);
+    }
   }
   if (matchedLen !== s.length || matchedLen === 0) {
     throw new CelEvalError(`Invalid duration '${raw}'`);
   }
-  return makeCelDuration(sign * totalMs);
+  return makeCelDurationFromNs(sign * totalNs);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -872,6 +913,9 @@ function readCelHexEscape(src: string, start: number, digits: number, label: str
 }
 
 function tokenizeCel(src: string): CelToken[] {
+  if (src.length > MAX_CEL_STRING_LENGTH) {
+    throw new CelEvalError(`CEL expression exceeds maximum length (${MAX_CEL_STRING_LENGTH})`);
+  }
   const tokens: CelToken[] = [];
   let i = 0;
   while (i < src.length) {
@@ -1029,6 +1073,8 @@ type CelAst =
 
 const MAX_CEL_AST_DEPTH = 64;
 const MAX_CEL_EVAL_STEPS = 10_000;
+const MAX_CEL_COLLECTION_SIZE = 4_096;
+const MAX_CEL_STRING_LENGTH = 16_384;
 
 class CelParser {
   private pos = 0;
@@ -1308,17 +1354,34 @@ function parseCelCached(expression: string): CelAst {
   return ast;
 }
 
-const BUILTIN_FUNCTIONS = new Set([
-  "timestamp",
-  "duration",
-  "ipaddress",
-  "int",
-  "uint",
-  "double",
-  "string",
-  "bool",
-  "size",
-  "has",
+const BUILTIN_ARITIES = new Map<string, number>([
+  ["timestamp", 1],
+  ["duration", 1],
+  ["ipaddress", 1],
+  ["int", 1],
+  ["uint", 1],
+  ["double", 1],
+  ["string", 1],
+  ["bool", 1],
+  ["size", 1],
+  ["has", 1],
+]);
+
+const METHOD_ARITIES = new Map<string, number>([
+  ["in_cidr", 1],
+  ["getFullYear", 0],
+  ["getMonth", 0],
+  ["getDate", 0],
+  ["getDayOfWeek", 0],
+  ["getHours", 0],
+  ["getMinutes", 0],
+  ["getSeconds", 0],
+  ["getMilliseconds", 0],
+  ["contains", 1],
+  ["startsWith", 1],
+  ["endsWith", 1],
+  ["matches", 1],
+  ["size", 0],
 ]);
 
 const COMPREHENSION_MACROS = new Set(["exists", "all", "filter", "exists_one", "map"]);
@@ -1368,7 +1431,7 @@ function forEachCelChild(ast: CelAst, visit: (child: CelAst) => void): void {
 
 function collectFreeIdentifiers(ast: CelAst, bound: ReadonlySet<string>, out: Set<string>): void {
   if (ast.kind === "ident") {
-    if (!bound.has(ast.name) && !BUILTIN_FUNCTIONS.has(ast.name)) {
+    if (!bound.has(ast.name) && !BUILTIN_ARITIES.has(ast.name)) {
       out.add(ast.name);
     }
     return;
@@ -1388,17 +1451,45 @@ function collectFreeIdentifiers(ast: CelAst, bound: ReadonlySet<string>, out: Se
   forEachCelChild(ast, (child) => collectFreeIdentifiers(child, bound, out));
 }
 
-function validateStaticRegexLiterals(ast: CelAst): void {
-  if (
-    ast.kind === "method" &&
-    ast.method === "matches" &&
-    ast.args.length === 1 &&
-    ast.args[0]!.kind === "literal" &&
-    typeof ast.args[0]!.value === "string"
-  ) {
-    getCachedLinearRegex(ast.args[0]!.value);
+function validateStaticCel(ast: CelAst): void {
+  if (ast.kind === "call") {
+    const expected = BUILTIN_ARITIES.get(ast.fn);
+    if (expected === undefined) {
+      throw new CelEvalError(`Unknown CEL function '${ast.fn}'`);
+    }
+    if (ast.args.length !== expected) {
+      throw new CelEvalError(
+        `CEL function '${ast.fn}' expects ${expected} argument(s), got ${ast.args.length}`,
+      );
+    }
+    if (ast.fn === "has" && ast.args[0]!.kind !== "member") {
+      throw new CelEvalError("has() macro expects a single member selection (e.g. has(m.field))");
+    }
+  } else if (ast.kind === "method") {
+    if (COMPREHENSION_MACROS.has(ast.method)) {
+      if (ast.args.length !== 2 || ast.args[0]!.kind !== "ident") {
+        throw new CelEvalError(`Macro '${ast.method}' expects (ident, expr)`);
+      }
+    } else {
+      const expected = METHOD_ARITIES.get(ast.method);
+      if (expected === undefined) {
+        throw new CelEvalError(`Unknown CEL method '${ast.method}'`);
+      }
+      if (ast.args.length !== expected) {
+        throw new CelEvalError(
+          `CEL method '${ast.method}' expects ${expected} argument(s), got ${ast.args.length}`,
+        );
+      }
+      if (
+        ast.method === "matches" &&
+        ast.args[0]!.kind === "literal" &&
+        typeof ast.args[0]!.value === "string"
+      ) {
+        getCachedLinearRegex(ast.args[0]!.value);
+      }
+    }
   }
-  forEachCelChild(ast, validateStaticRegexLiterals);
+  forEachCelChild(ast, validateStaticCel);
 }
 
 export function validateCelExpression(
@@ -1406,7 +1497,7 @@ export function validateCelExpression(
   declaredParameters?: Readonly<Record<string, ConditionParamType>>,
 ): void {
   const ast = parseCelCached(expression);
-  validateStaticRegexLiterals(ast);
+  validateStaticCel(ast);
   if (declaredParameters) {
     const free = new Set<string>();
     collectFreeIdentifiers(ast, new Set(), free);
@@ -1424,11 +1515,118 @@ export function validateCelExpression(
 /*  Parameter coercion & validation                                           */
 /* -------------------------------------------------------------------------- */
 
-function coerceParamValue(name: string, raw: unknown, paramType: ConditionParamType): CelValue {
+interface EvalBudget {
+  steps: number;
+  regexWork: number;
+}
+
+function chargeWork(budget: EvalBudget, cost: number): void {
+  budget.steps += cost;
+  if (budget.steps > MAX_CEL_EVAL_STEPS) {
+    throw new CelEvalError(`CEL evaluation exceeded work budget (${MAX_CEL_EVAL_STEPS})`);
+  }
+}
+
+function assertFiniteNumber(n: number, op: string): number {
+  if (!Number.isFinite(n)) {
+    throw new CelEvalError(`Non-finite numeric result in '${op}'`);
+  }
+  return n === 0 ? 0 : n;
+}
+
+function requireMapKey(key: CelValue, context: string): string {
+  if (typeof key !== "string") {
+    throw new CelEvalError(`${context} expects string map key`);
+  }
+  return key;
+}
+
+function coerceAnyValue(
+  name: string,
+  raw: unknown,
+  budget: EvalBudget,
+  depth: number,
+  ancestors: Set<object>,
+): CelValue {
+  if (depth > MAX_CEL_AST_DEPTH) {
+    throw new CelEvalError(`Parameter '${name}' exceeds maximum nesting depth (${MAX_CEL_AST_DEPTH})`);
+  }
+  chargeWork(budget, 1);
+  if (raw === null || typeof raw === "boolean") return raw;
+  if (typeof raw === "string") {
+    if (raw.length > MAX_CEL_STRING_LENGTH) {
+      throw new CelEvalError(`Parameter '${name}' exceeds maximum string length (${MAX_CEL_STRING_LENGTH})`);
+    }
+    return raw;
+  }
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw)) {
+      throw new CelEvalError(`Parameter '${name}' must be a finite number`);
+    }
+    return raw === 0 ? 0 : raw;
+  }
+  if (isCelTimestamp(raw) || isCelDuration(raw) || isCelIpAddress(raw)) return raw;
+  if (raw instanceof Date && Number.isFinite(raw.getTime())) {
+    return makeCelTimestamp(raw.getTime());
+  }
+  if (Array.isArray(raw)) {
+    if (raw.length > MAX_CEL_COLLECTION_SIZE) {
+      throw new CelEvalError(
+        `Parameter '${name}' list length (${raw.length}) exceeds maximum (${MAX_CEL_COLLECTION_SIZE})`,
+      );
+    }
+    if (ancestors.has(raw)) {
+      throw new CelEvalError(`Parameter '${name}' cannot contain circular references`);
+    }
+    ancestors.add(raw);
+    const out: CelValue[] = new Array(raw.length);
+    for (let i = 0; i < raw.length; i++) {
+      out[i] = coerceAnyValue(`${name}[${i}]`, raw[i], budget, depth + 1, ancestors);
+    }
+    ancestors.delete(raw);
+    return out;
+  }
+  if (isCelMap(raw)) {
+    const proto = Object.getPrototypeOf(raw);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new CelEvalError(`Parameter '${name}' expects plain object map`);
+    }
+    if (ancestors.has(raw)) {
+      throw new CelEvalError(`Parameter '${name}' cannot contain circular references`);
+    }
+    const entries = Object.entries(raw as Record<string, unknown>);
+    if (entries.length > MAX_CEL_COLLECTION_SIZE) {
+      throw new CelEvalError(
+        `Parameter '${name}' map size (${entries.length}) exceeds maximum (${MAX_CEL_COLLECTION_SIZE})`,
+      );
+    }
+    ancestors.add(raw);
+    const out = Object.create(null) as Record<string, CelValue>;
+    for (let i = 0; i < entries.length; i++) {
+      const [k, v] = entries[i]!;
+      out[k] = coerceAnyValue(`${name}.${k}`, v, budget, depth + 1, ancestors);
+    }
+    ancestors.delete(raw);
+    return out;
+  }
+  throw new CelEvalError(`Unsupported value for parameter '${name}'`);
+}
+
+function coerceParamValue(
+  name: string,
+  raw: unknown,
+  paramType: ConditionParamType,
+  budget: EvalBudget,
+  depth = 0,
+): CelValue {
+  if (depth > MAX_CEL_AST_DEPTH) {
+    throw new CelEvalError(`Parameter '${name}' exceeds maximum nesting depth (${MAX_CEL_AST_DEPTH})`);
+  }
+  chargeWork(budget, 1);
   const t = paramType.typeName.toLowerCase();
   switch (t) {
     case "any":
-      return raw as CelValue;
+      return coerceAnyValue(name, raw, budget, depth, new Set());
     case "bool":
       if (typeof raw !== "boolean") {
         throw new CelEvalError(`Parameter '${name}' expects bool, got ${typeof raw}`);
@@ -1438,33 +1636,38 @@ function coerceParamValue(name: string, raw: unknown, paramType: ConditionParamT
       if (typeof raw !== "string") {
         throw new CelEvalError(`Parameter '${name}' expects string, got ${typeof raw}`);
       }
+      if (raw.length > MAX_CEL_STRING_LENGTH) {
+        throw new CelEvalError(
+          `Parameter '${name}' exceeds maximum string length (${MAX_CEL_STRING_LENGTH})`,
+        );
+      }
       return raw;
     case "int": {
       if (typeof raw === "number" && Number.isInteger(raw) && Number.isSafeInteger(raw)) {
-        return raw;
+        return raw === 0 ? 0 : raw;
       }
       if (typeof raw === "string" && /^-?\d+$/.test(raw)) {
         const n = Number(raw);
-        if (Number.isSafeInteger(n)) return n;
+        if (Number.isSafeInteger(n)) return n === 0 ? 0 : n;
       }
-      throw new CelEvalError(`Parameter '${name}' expects int, got ${JSON.stringify(raw)}`);
+      throw new CelEvalError(`Parameter '${name}' expects int`);
     }
     case "uint": {
       if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && Number.isSafeInteger(raw)) {
-        return raw;
+        return raw === 0 ? 0 : raw;
       }
       if (typeof raw === "string" && /^\d+$/.test(raw)) {
         const n = Number(raw);
-        if (Number.isSafeInteger(n)) return n;
+        if (Number.isSafeInteger(n)) return n === 0 ? 0 : n;
       }
-      throw new CelEvalError(`Parameter '${name}' expects uint, got ${JSON.stringify(raw)}`);
+      throw new CelEvalError(`Parameter '${name}' expects uint`);
     }
     case "double": {
       if (typeof raw === "number") {
         if (!Number.isFinite(raw)) {
           throw new CelEvalError(`Parameter '${name}' must be a finite double`);
         }
-        return raw;
+        return raw === 0 ? 0 : raw;
       }
       throw new CelEvalError(`Parameter '${name}' expects double, got ${typeof raw}`);
     }
@@ -1487,17 +1690,32 @@ function coerceParamValue(name: string, raw: unknown, paramType: ConditionParamT
       if (!Array.isArray(raw)) {
         throw new CelEvalError(`Parameter '${name}' expects list`);
       }
+      if (raw.length > MAX_CEL_COLLECTION_SIZE) {
+        throw new CelEvalError(
+          `Parameter '${name}' list length (${raw.length}) exceeds maximum (${MAX_CEL_COLLECTION_SIZE})`,
+        );
+      }
       const elemType = paramType.genericTypes?.[0];
-      if (!elemType) return raw as CelValue[];
+      if (!elemType) {
+        return coerceAnyValue(name, raw, budget, depth, new Set());
+      }
       if (elemType.typeName === "string") {
+        chargeWork(budget, raw.length);
         for (let i = 0; i < raw.length; i++) {
-          if (typeof raw[i] !== "string") {
+          const el = raw[i];
+          if (typeof el !== "string") {
             throw new CelEvalError(`Parameter '${name}[${i}]' expects string`);
+          }
+          if (el.length > MAX_CEL_STRING_LENGTH) {
+            throw new CelEvalError(
+              `Parameter '${name}[${i}]' exceeds maximum string length (${MAX_CEL_STRING_LENGTH})`,
+            );
           }
         }
         return raw as CelValue[];
       }
       if (elemType.typeName === "bool") {
+        chargeWork(budget, raw.length);
         for (let i = 0; i < raw.length; i++) {
           if (typeof raw[i] !== "boolean") {
             throw new CelEvalError(`Parameter '${name}[${i}]' expects bool`);
@@ -1505,17 +1723,33 @@ function coerceParamValue(name: string, raw: unknown, paramType: ConditionParamT
         }
         return raw as CelValue[];
       }
-      return raw.map((el, idx) => coerceParamValue(`${name}[${idx}]`, el, elemType));
+      const out: CelValue[] = new Array(raw.length);
+      for (let i = 0; i < raw.length; i++) {
+        out[i] = coerceParamValue(`${name}[${i}]`, raw[i], elemType, budget, depth + 1);
+      }
+      return out;
     }
     case "map": {
       if (!isCelMap(raw)) {
         throw new CelEvalError(`Parameter '${name}' expects map`);
       }
+      const proto = Object.getPrototypeOf(raw);
+      if (proto !== Object.prototype && proto !== null) {
+        throw new CelEvalError(`Parameter '${name}' expects plain object map`);
+      }
       const valType = paramType.genericTypes?.[0];
-      const obj = raw as Record<string, unknown>;
+      const entries = Object.entries(raw as Record<string, unknown>);
+      if (entries.length > MAX_CEL_COLLECTION_SIZE) {
+        throw new CelEvalError(
+          `Parameter '${name}' map size (${entries.length}) exceeds maximum (${MAX_CEL_COLLECTION_SIZE})`,
+        );
+      }
       const coerced = Object.create(null) as Record<string, CelValue>;
-      for (const [k, v] of Object.entries(obj)) {
-        coerced[k] = valType ? coerceParamValue(`${name}.${k}`, v, valType) : (v as CelValue);
+      for (let i = 0; i < entries.length; i++) {
+        const [k, v] = entries[i]!;
+        coerced[k] = valType
+          ? coerceParamValue(`${name}.${k}`, v, valType, budget, depth + 1)
+          : coerceAnyValue(`${name}.${k}`, v, budget, depth + 1, new Set());
       }
       return coerced;
     }
@@ -1528,22 +1762,23 @@ function coerceParamValue(name: string, raw: unknown, paramType: ConditionParamT
 /*  AST Evaluator                                                             */
 /* -------------------------------------------------------------------------- */
 
-function celEqual(a: CelValue, b: CelValue, depth = 0): boolean {
+function celEqual(a: CelValue, b: CelValue, budget: EvalBudget, depth = 0): boolean {
   if (depth > MAX_CEL_AST_DEPTH) {
     throw new CelEvalError(`CEL equality comparison exceeded maximum depth (${MAX_CEL_AST_DEPTH})`);
   }
+  chargeWork(budget, 1);
   if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {
     return a === b;
   }
   if (isCelTimestamp(a) && isCelTimestamp(b)) return a.ms === b.ms;
-  if (isCelDuration(a) && isCelDuration(b)) return a.ms === b.ms;
+  if (isCelDuration(a) && isCelDuration(b)) return a.ns === b.ns;
   if (isCelIpAddress(a) && isCelIpAddress(b)) {
     return a.version === b.version && (a.version === 4 ? a.v4 === b.v4 : a.bits === b.bits);
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
-      if (!celEqual(a[i]!, b[i]!, depth + 1)) return false;
+      if (!celEqual(a[i]!, b[i]!, budget, depth + 1)) return false;
     }
     return true;
   }
@@ -1554,7 +1789,7 @@ function celEqual(a: CelValue, b: CelValue, depth = 0): boolean {
     for (let i = 0; i < keysA.length; i++) {
       const k = keysA[i]!;
       if (!Object.hasOwn(b, k)) return false;
-      if (!celEqual(a[k]!, b[k]!, depth + 1)) return false;
+      if (!celEqual(a[k]!, b[k]!, budget, depth + 1)) return false;
     }
     return true;
   }
@@ -1562,16 +1797,16 @@ function celEqual(a: CelValue, b: CelValue, depth = 0): boolean {
 }
 
 function celCompare(a: CelValue, b: CelValue): number {
-  if (typeof a === "number" && typeof b === "number") return a < b ? -1 : a > b ? 1 : 0;
+  if (typeof a === "number" && typeof b === "number") {
+    if (!Number.isFinite(a) || !Number.isFinite(b)) {
+      throw new CelEvalError("Cannot compare non-finite number");
+    }
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
   if (typeof a === "string" && typeof b === "string") return a < b ? -1 : a > b ? 1 : 0;
   if (isCelTimestamp(a) && isCelTimestamp(b)) return a.ms < b.ms ? -1 : a.ms > b.ms ? 1 : 0;
-  if (isCelDuration(a) && isCelDuration(b)) return a.ms < b.ms ? -1 : a.ms > b.ms ? 1 : 0;
+  if (isCelDuration(a) && isCelDuration(b)) return a.ns < b.ns ? -1 : a.ns > b.ns ? 1 : 0;
   throw new CelEvalError("Incompatible types for relational comparison");
-}
-
-interface EvalBudget {
-  steps: number;
-  regexWork: number;
 }
 
 const STRICT_INT_STRING_RE = /^[+-]?\d+$/;
@@ -1582,11 +1817,11 @@ function convertToCelNumber(fn: "int" | "uint" | "double", value: CelValue): num
   if (fn === "double") {
     if (typeof value === "number") {
       if (!Number.isFinite(value)) throw new CelEvalError("Cannot convert non-finite number to double");
-      return value;
+      return value === 0 ? 0 : value;
     }
     if (typeof value === "string" && STRICT_DOUBLE_STRING_RE.test(value)) {
       const n = Number(value);
-      if (Number.isFinite(n)) return n;
+      if (Number.isFinite(n)) return n === 0 ? 0 : n;
     }
     throw new CelEvalError("Cannot convert value to double");
   }
@@ -1596,6 +1831,9 @@ function convertToCelNumber(fn: "int" | "uint" | "double", value: CelValue): num
   let n: number;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new CelEvalError(`Cannot convert non-finite number to ${fn}`);
+    if (fn === "uint" && value < 0) {
+      throw new CelEvalError("Cannot convert negative number to uint");
+    }
     n = Math.trunc(value);
   } else if (typeof value === "string") {
     const pattern = fn === "uint" ? STRICT_UINT_STRING_RE : STRICT_INT_STRING_RE;
@@ -1611,15 +1849,29 @@ function convertToCelNumber(fn: "int" | "uint" | "double", value: CelValue): num
   return n === 0 ? 0 : n;
 }
 
+function formatCelDuration(ns: bigint): string {
+  if (ns > MAX_DURATION_NS || ns < -MAX_DURATION_NS) {
+    throw new CelEvalError("Cannot convert out-of-range duration to string");
+  }
+  if (ns === 0n) return "0s";
+  const sign = ns < 0n ? "-" : "";
+  const abs = ns < 0n ? -ns : ns;
+  const whole = abs / 1_000_000_000n;
+  const frac = abs % 1_000_000_000n;
+  if (frac === 0n) return `${sign}${whole.toString()}s`;
+  const fracStr = frac.toString().padStart(9, "0").replace(/0+$/, "");
+  return `${sign}${whole.toString()}.${fracStr}s`;
+}
+
 function convertToCelString(value: CelValue): string {
   if (typeof value === "string") return value;
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new CelEvalError("Cannot convert non-finite number to string");
-    return String(value);
+    return String(value === 0 ? 0 : value);
   }
   if (isCelTimestamp(value)) return new Date(value.ms).toISOString();
-  if (isCelDuration(value)) return `${value.ms / 1000}s`;
+  if (isCelDuration(value)) return formatCelDuration(value.ns);
   if (isCelIpAddress(value)) return value.raw;
   throw new CelEvalError("Cannot convert value to string");
 }
@@ -1649,46 +1901,71 @@ function evalBinaryExpr(
   const l = evalCelAst(ast.lhs, env, budget, nextDepth);
   const r = evalCelAst(ast.rhs, env, budget, nextDepth);
   switch (ast.op) {
-    case "==": return celEqual(l, r);
-    case "!=": return !celEqual(l, r);
+    case "==": return celEqual(l, r, budget);
+    case "!=": return !celEqual(l, r, budget);
     case "<": return celCompare(l, r) < 0;
     case "<=": return celCompare(l, r) <= 0;
     case ">": return celCompare(l, r) > 0;
     case ">=": return celCompare(l, r) >= 0;
     case "in": {
-      if (Array.isArray(r)) return r.some((el) => celEqual(l, el));
-      if (isCelMap(r)) return Object.hasOwn(r, String(l));
+      if (Array.isArray(r)) {
+        for (let i = 0; i < r.length; i++) {
+          if (celEqual(l, r[i]!, budget)) return true;
+        }
+        return false;
+      }
+      if (isCelMap(r)) {
+        return Object.hasOwn(r, requireMapKey(l, "Operator 'in' on map"));
+      }
       throw new CelEvalError("Operator 'in' expects list or map on RHS");
     }
     case "+": {
-      if (typeof l === "number" && typeof r === "number") return l + r;
-      if (typeof l === "string" && typeof r === "string") return l + r;
-      if (Array.isArray(l) && Array.isArray(r)) return [...l, ...r];
+      if (typeof l === "number" && typeof r === "number") return assertFiniteNumber(l + r, "+");
+      if (typeof l === "string" && typeof r === "string") {
+        const totalLen = l.length + r.length;
+        if (totalLen > MAX_CEL_STRING_LENGTH) {
+          throw new CelEvalError(
+            `CEL string length (${totalLen}) exceeds maximum (${MAX_CEL_STRING_LENGTH})`,
+          );
+        }
+        chargeWork(budget, Math.ceil(totalLen / 64));
+        return l + r;
+      }
+      if (Array.isArray(l) && Array.isArray(r)) {
+        const totalLen = l.length + r.length;
+        if (totalLen > MAX_CEL_COLLECTION_SIZE) {
+          throw new CelEvalError(
+            `CEL list size (${totalLen}) exceeds maximum (${MAX_CEL_COLLECTION_SIZE})`,
+          );
+        }
+        chargeWork(budget, totalLen);
+        return [...l, ...r];
+      }
       if (isCelTimestamp(l) && isCelDuration(r)) return makeCelTimestamp(l.ms + r.ms);
       if (isCelDuration(l) && isCelTimestamp(r)) return makeCelTimestamp(l.ms + r.ms);
-      if (isCelDuration(l) && isCelDuration(r)) return makeCelDuration(l.ms + r.ms);
+      if (isCelDuration(l) && isCelDuration(r)) return makeCelDurationFromNs(l.ns + r.ns);
       throw new CelEvalError("Incompatible types for '+'");
     }
     case "-": {
-      if (typeof l === "number" && typeof r === "number") return l - r;
+      if (typeof l === "number" && typeof r === "number") return assertFiniteNumber(l - r, "-");
       if (isCelTimestamp(l) && isCelDuration(r)) return makeCelTimestamp(l.ms - r.ms);
-      if (isCelTimestamp(l) && isCelTimestamp(r)) return makeCelDuration(l.ms - r.ms);
-      if (isCelDuration(l) && isCelDuration(r)) return makeCelDuration(l.ms - r.ms);
+      if (isCelTimestamp(l) && isCelTimestamp(r)) return makeCelDurationFromMs(l.ms - r.ms);
+      if (isCelDuration(l) && isCelDuration(r)) return makeCelDurationFromNs(l.ns - r.ns);
       throw new CelEvalError("Incompatible types for '-'");
     }
     case "*":
-      if (typeof l === "number" && typeof r === "number") return l * r;
+      if (typeof l === "number" && typeof r === "number") return assertFiniteNumber(l * r, "*");
       throw new CelEvalError("Incompatible types for '*'");
     case "/":
       if (typeof l === "number" && typeof r === "number") {
         if (r === 0) throw new CelEvalError("Division by zero");
-        return l / r;
+        return assertFiniteNumber(l / r, "/");
       }
       throw new CelEvalError("Incompatible types for '/'");
     case "%":
       if (typeof l === "number" && typeof r === "number") {
         if (r === 0) throw new CelEvalError("Modulo by zero");
-        return l % r;
+        return assertFiniteNumber(l % r, "%");
       }
       throw new CelEvalError("Incompatible types for '%'");
     default:
@@ -1702,51 +1979,55 @@ function evalCallExpr(
   budget: EvalBudget,
   nextDepth: number,
 ): CelValue {
+  const expectedArity = BUILTIN_ARITIES.get(ast.fn);
+  if (expectedArity === undefined) {
+    throw new CelEvalError(`Unknown CEL function '${ast.fn}'`);
+  }
+  if (ast.args.length !== expectedArity) {
+    throw new CelEvalError(
+      `CEL function '${ast.fn}' expects ${expectedArity} argument(s), got ${ast.args.length}`,
+    );
+  }
   if (ast.fn === "has") {
-    if (ast.args.length !== 1 || ast.args[0]!.kind !== "member") {
+    if (ast.args[0]!.kind !== "member") {
       throw new CelEvalError("has() macro expects a single member selection (e.g. has(m.field))");
     }
     const memberNode = ast.args[0]!;
     const target = evalCelAst(memberNode.target, env, budget, nextDepth);
     return isCelMap(target) ? Object.hasOwn(target, memberNode.field) : false;
   }
-  const args = ast.args.map((a) => evalCelAst(a, env, budget, nextDepth));
+  const arg0 = evalCelAst(ast.args[0]!, env, budget, nextDepth);
   switch (ast.fn) {
     case "timestamp":
-      if (args.length !== 1 || typeof args[0] !== "string") {
+      if (typeof arg0 !== "string") {
         throw new CelEvalError("timestamp() requires 1 string argument");
       }
-      return parseTimestamp(args[0]);
+      return parseTimestamp(arg0);
     case "duration":
-      if (args.length !== 1 || typeof args[0] !== "string") {
+      if (typeof arg0 !== "string") {
         throw new CelEvalError("duration() requires 1 string argument");
       }
-      return parseDuration(args[0]);
+      return parseDuration(arg0);
     case "ipaddress":
-      if (args.length !== 1 || typeof args[0] !== "string") {
+      if (typeof arg0 !== "string") {
         throw new CelEvalError("ipaddress() requires 1 string argument");
       }
-      return parseIpAddress(args[0]);
+      return parseIpAddress(arg0);
     case "size": {
-      if (args.length !== 1) throw new CelEvalError("size() requires 1 argument");
-      const v = args[0]!;
-      if (typeof v === "string" || Array.isArray(v)) return v.length;
-      if (isCelMap(v)) return Object.keys(v).length;
+      if (typeof arg0 === "string" || Array.isArray(arg0)) return arg0.length;
+      if (isCelMap(arg0)) return Object.keys(arg0).length;
       throw new CelEvalError("size() expects string, list, or map");
     }
     case "int":
     case "uint":
     case "double":
-      if (args.length !== 1) throw new CelEvalError(`${ast.fn}() requires 1 argument`);
-      return convertToCelNumber(ast.fn, args[0]!);
+      return convertToCelNumber(ast.fn, arg0);
     case "string":
-      if (args.length !== 1) throw new CelEvalError("string() requires 1 argument");
-      return convertToCelString(args[0]!);
+      return convertToCelString(arg0);
     case "bool":
-      if (args.length !== 1) throw new CelEvalError("bool() requires 1 argument");
-      if (typeof args[0] === "boolean") return args[0];
-      if (args[0] === "true") return true;
-      if (args[0] === "false") return false;
+      if (typeof arg0 === "boolean") return arg0;
+      if (arg0 === "true") return true;
+      if (arg0 === "false") return false;
       throw new CelEvalError("Cannot convert to bool");
     default:
       throw new CelEvalError(`Unknown CEL function '${ast.fn}'`);
@@ -1779,13 +2060,27 @@ function evalComprehensionMacro(
   }
   const varName = ast.args[0]!.name;
   const body = ast.args[1]!;
-  const items: CelValue[] = Array.isArray(target)
-    ? [...target]
-    : isCelMap(target)
-      ? Object.keys(target)
-      : (() => {
-          throw new CelEvalError(`Macro '${ast.method}' requires list or map`);
-        })();
+  let items: CelValue[];
+  if (Array.isArray(target)) {
+    if (target.length > MAX_CEL_COLLECTION_SIZE) {
+      throw new CelEvalError(
+        `Macro '${ast.method}' target length (${target.length}) exceeds maximum (${MAX_CEL_COLLECTION_SIZE})`,
+      );
+    }
+    chargeWork(budget, target.length);
+    items = [...target];
+  } else if (isCelMap(target)) {
+    const keys = Object.keys(target);
+    if (keys.length > MAX_CEL_COLLECTION_SIZE) {
+      throw new CelEvalError(
+        `Macro '${ast.method}' target size (${keys.length}) exceeds maximum (${MAX_CEL_COLLECTION_SIZE})`,
+      );
+    }
+    chargeWork(budget, keys.length);
+    items = keys;
+  } else {
+    throw new CelEvalError(`Macro '${ast.method}' requires list or map`);
+  }
 
   const hadPrev = Object.hasOwn(env, varName);
   const prevVal = env[varName];
@@ -1842,11 +2137,19 @@ function evalMethodExpr(
   if (COMPREHENSION_MACROS.has(ast.method)) {
     return evalComprehensionMacro(ast, target, env, budget, nextDepth);
   }
-  const argCount = ast.args.length;
-  const arg0 = argCount === 1 ? evalCelAst(ast.args[0]!, env, budget, nextDepth) : undefined;
+  const expectedArity = METHOD_ARITIES.get(ast.method);
+  if (expectedArity === undefined) {
+    throw new CelEvalError(`Unknown CEL method '${ast.method}'`);
+  }
+  if (ast.args.length !== expectedArity) {
+    throw new CelEvalError(
+      `CEL method '${ast.method}' expects ${expectedArity} argument(s), got ${ast.args.length}`,
+    );
+  }
+  const arg0 = expectedArity === 1 ? evalCelAst(ast.args[0]!, env, budget, nextDepth) : undefined;
   switch (ast.method) {
     case "in_cidr": {
-      if (!isCelIpAddress(target) || argCount !== 1 || typeof arg0 !== "string") {
+      if (!isCelIpAddress(target) || typeof arg0 !== "string") {
         throw new CelEvalError("in_cidr() requires ipaddress target and string CIDR argument");
       }
       return ipInCidr(target, arg0);
@@ -1880,22 +2183,25 @@ function evalMethodExpr(
       if (isCelDuration(target)) return target.ms;
       throw new CelEvalError("getMilliseconds() requires timestamp or duration");
     case "contains":
-      if (typeof target !== "string" || argCount !== 1 || typeof arg0 !== "string") {
+      if (typeof target !== "string" || typeof arg0 !== "string") {
         throw new CelEvalError("contains() requires string target and string argument");
       }
+      chargeWork(budget, Math.ceil((target.length + arg0.length) / 64));
       return target.includes(arg0);
     case "startsWith":
-      if (typeof target !== "string" || argCount !== 1 || typeof arg0 !== "string") {
+      if (typeof target !== "string" || typeof arg0 !== "string") {
         throw new CelEvalError("startsWith() requires string target and string argument");
       }
+      chargeWork(budget, Math.ceil((target.length + arg0.length) / 64));
       return target.startsWith(arg0);
     case "endsWith":
-      if (typeof target !== "string" || argCount !== 1 || typeof arg0 !== "string") {
+      if (typeof target !== "string" || typeof arg0 !== "string") {
         throw new CelEvalError("endsWith() requires string target and string argument");
       }
+      chargeWork(budget, Math.ceil((target.length + arg0.length) / 64));
       return target.endsWith(arg0);
     case "matches": {
-      if (typeof target !== "string" || argCount !== 1 || typeof arg0 !== "string") {
+      if (typeof target !== "string" || typeof arg0 !== "string") {
         throw new CelEvalError("matches() requires string target and regex string argument");
       }
       if (target.length > MAX_REGEX_SUBJECT_LENGTH) {
@@ -1930,10 +2236,7 @@ function evalCelAst(
   if (depth > MAX_CEL_AST_DEPTH) {
     throw new CelEvalError(`CEL evaluation exceeded maximum depth (${MAX_CEL_AST_DEPTH})`);
   }
-  budget.steps++;
-  if (budget.steps > MAX_CEL_EVAL_STEPS) {
-    throw new CelEvalError(`CEL evaluation exceeded step budget (${MAX_CEL_EVAL_STEPS})`);
-  }
+  chargeWork(budget, 1);
   const nextDepth = depth + 1;
   switch (ast.kind) {
     case "literal":
@@ -1945,12 +2248,22 @@ function evalCelAst(
       return env[ast.name]!;
     }
     case "list":
+      if (ast.items.length > MAX_CEL_COLLECTION_SIZE) {
+        throw new CelEvalError(
+          `CEL list literal length (${ast.items.length}) exceeds maximum (${MAX_CEL_COLLECTION_SIZE})`,
+        );
+      }
       return ast.items.map((item) => evalCelAst(item, env, budget, nextDepth));
     case "map": {
+      if (ast.entries.length > MAX_CEL_COLLECTION_SIZE) {
+        throw new CelEvalError(
+          `CEL map literal size (${ast.entries.length}) exceeds maximum (${MAX_CEL_COLLECTION_SIZE})`,
+        );
+      }
       const out = Object.create(null) as Record<string, CelValue>;
       for (const e of ast.entries) {
-        const k = evalCelAst(e.key, env, budget, nextDepth);
-        out[String(k)] = evalCelAst(e.value, env, budget, nextDepth);
+        const k = requireMapKey(evalCelAst(e.key, env, budget, nextDepth), "Map literal");
+        out[k] = evalCelAst(e.value, env, budget, nextDepth);
       }
       return out;
     }
@@ -1961,7 +2274,7 @@ function evalCelAst(
         return !v;
       }
       if (typeof v !== "number") throw new CelEvalError("Unary '-' expects number");
-      return -v;
+      return assertFiniteNumber(-v, "unary -");
     }
     case "ternary": {
       const cond = evalCelAst(ast.cond, env, budget, nextDepth);
@@ -1994,7 +2307,7 @@ function evalCelAst(
         return target[idx]!;
       }
       if (isCelMap(target)) {
-        const key = String(idx);
+        const key = requireMapKey(idx, "Map index");
         if (!Object.hasOwn(target, key)) throw new CelEvalError(`Key '${key}' not found in map`);
         return target[key]!;
       }
@@ -2011,9 +2324,13 @@ function evalCelAst(
 
 const PARAM_TYPE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
-function parseParamTypeString(raw: string, depth = 0): ConditionParamType {
-  if (depth > MAX_CEL_AST_DEPTH) {
-    throw new CelEvalError(`Parameter type nesting exceeds maximum depth (${MAX_CEL_AST_DEPTH})`);
+export function parseConditionParamTypeString(
+  raw: string,
+  maxDepth: number = MAX_CEL_AST_DEPTH,
+  depth = 0,
+): ConditionParamType {
+  if (depth > maxDepth) {
+    throw new CelEvalError(`Parameter type nesting exceeds maximum depth (${maxDepth})`);
   }
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -2035,7 +2352,10 @@ function parseParamTypeString(raw: string, depth = 0): ConditionParamType {
   if (!PARAM_TYPE_IDENT_RE.test(base) || !inner) {
     throw new CelEvalError(`Malformed parameter type '${raw}'`);
   }
-  return { typeName: base, genericTypes: [parseParamTypeString(inner, depth + 1)] };
+  return {
+    typeName: base,
+    genericTypes: [parseConditionParamTypeString(inner, maxDepth, depth + 1)],
+  };
 }
 
 interface CompiledCondition {
@@ -2074,6 +2394,7 @@ function evalCompiledConditionDirect(
 ): CondOutcome {
   try {
     const compiled = getCompiledCondition(condDef);
+    const budget: EvalBudget = { steps: 0, regexWork: 0 };
     const env = Object.create(null) as Record<string, CelValue>;
     const names = compiled.paramNames;
     const types = compiled.paramTypes;
@@ -2096,9 +2417,8 @@ function evalCompiledConditionDirect(
         onError(`Missing required parameter '${paramName}' for condition '${condDef.name}'`);
         return "error";
       }
-      env[paramName] = coerceParamValue(paramName, raw, types[i]!);
+      env[paramName] = coerceParamValue(paramName, raw, types[i]!, budget);
     }
-    const budget: EvalBudget = { steps: 0, regexWork: 0 };
     const result = evalCelAst(compiled.ast, env, budget, 0);
     if (typeof result !== "boolean") {
       onError(`Condition '${condDef.name}' evaluated to non-boolean value`);
@@ -2135,6 +2455,7 @@ function evaluateInlineExpression(
   let ast: CelAst;
   try {
     ast = parseCelCached(expr);
+    validateStaticCel(ast);
   } catch (err) {
     return { outcome: "error", message: err instanceof Error ? err.message : String(err) };
   }
@@ -2153,7 +2474,7 @@ function evaluateInlineExpression(
         return { outcome: "error", message: `Inline $expression parameter '${k}' type must be string` };
       }
       try {
-        parameters[k] = parseParamTypeString(v);
+        parameters[k] = parseConditionParamTypeString(v);
       } catch (err) {
         return { outcome: "error", message: err instanceof Error ? err.message : String(err) };
       }

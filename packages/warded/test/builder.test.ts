@@ -32,6 +32,7 @@ import {
   toOpenFgaJson,
   TupleIndex,
   UnauthorizedError,
+  validateConditionContext,
   validateModel,
   Warded,
   WardedMemoryLive,
@@ -1244,5 +1245,268 @@ describe("Entity handles, typed model evolution, CEL builder, and Warded clients
         type_definitions: [{ type: "doc", relations: { viewer: deepJsonExpr } }],
       }),
     ).toThrow(ModelParseError);
+  });
+
+  test("enforces CEL method arity, finite arithmetic, work budgets, string-keyed maps, lower-bound context sizing, balanced DSL trees, and descriptive tuple errors", async () => {
+    // 1. Strict method arity (0-arg UTC-only timestamp accessors and size()) rejected both eagerly and at runtime
+    const tzModel = parseDsl(
+      `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with office_hours]\ncondition office_hours(ts: timestamp) {\n  ts.getHours("America/Los_Angeles") >= 9 && ts.getHours("America/Los_Angeles") < 17\n}\n`,
+    );
+    expect(validateModel(tzModel).length).toBeGreaterThan(0);
+
+    const evalExpr = (
+      expression: string,
+      ctx: Record<string, unknown> = {},
+      params: Record<string, { typeName: string }> = {},
+    ) => evaluateConditionExpression({ name: "c", parameters: params, expression }, ctx);
+
+    for (const badArity of [
+      "ts.getHours('America/Los_Angeles') >= 9",
+      "ts.getFullYear('America/New_York') == 2026",
+      "ts.getDayOfWeek('Asia/Tokyo') == 4",
+      "ts.getHours(1, 2, 3) >= 9",
+      "'abc'.size(1, 2) == 3",
+    ]) {
+      expect(
+        evalExpr(badArity, { ts: "2026-01-01T01:00:00Z" }, { ts: { typeName: "timestamp" } }).outcome,
+      ).toBe("error");
+    }
+
+    // 2. Finite IEEE-754 arithmetic, NaN rejection, uint(-0.5), and decimal duration round-trip
+    for (const overflowExpr of [
+      "a + b > 0",
+      "a * b - c * d >= 10.0",
+      "a * b - c * d <= -10.0",
+      "(a * b) % 2.0 >= 5.0",
+      "a / e > 0",
+      "uint(-0.5) == 0",
+    ]) {
+      expect(
+        evalExpr(
+          overflowExpr,
+          { a: 1e308, b: 1e308, c: 1e308, d: 1e308, e: 1e-10 },
+          {
+            a: { typeName: "double" },
+            b: { typeName: "double" },
+            c: { typeName: "double" },
+            d: { typeName: "double" },
+            e: { typeName: "double" },
+          },
+        ).outcome,
+      ).toBe("error");
+    }
+    expect(evalExpr("duration(string(duration('1ns'))) == duration('1ns')")).toEqual({
+      outcome: "satisfied",
+    });
+    expect(evalExpr("string(duration('1ns')) == '0.000000001s'")).toEqual({ outcome: "satisfied" });
+    expect(evalExpr("string(duration('1h')) == '3600s'")).toEqual({ outcome: "satisfied" });
+    expect(evalExpr("string(duration('-250ms')) == '-0.25s'")).toEqual({ outcome: "satisfied" });
+
+    // 3. Data-proportional work budget blocks list-concatenation and wide `in` / `celEqual` CPU/memory bombs
+    const exprModel = parseDsl(
+      `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with $expression, user with has_all]\ncondition has_all(required: list<string>, granted: list<string>) {\n  required.all(r, r in granted)\n}\n`,
+    );
+    const budgetClient = createWarded(exprModel);
+    try {
+      await budgetClient.syncModel("t_budget");
+      const chain16 = (term: string) => `(${Array.from({ length: 16 }, () => term).join("+")})`;
+      const bombExpr = `size(${chain16(chain16(chain16("l")))}) > 0`;
+      await budgetClient.write({
+        tenantId: "t_budget",
+        writes: [
+          {
+            user: "user:mallory",
+            relation: "viewer",
+            object: "doc:concat_bomb",
+            condition: {
+              name: "$expression",
+              context: {
+                expression: bombExpr,
+                parameters: { l: "list<int>" },
+                l: Array.from({ length: 3300 }, () => 0),
+              },
+            },
+          },
+          {
+            user: "user:mallory",
+            relation: "viewer",
+            object: "doc:in_bomb",
+            condition: { name: "has_all" },
+          },
+        ],
+      });
+      const tConcat = performance.now();
+      await expect(
+        budgetClient.check({
+          tenantId: "t_budget",
+          user: "user:mallory",
+          relation: "viewer",
+          object: "doc:concat_bomb",
+        }),
+      ).rejects.toBeInstanceOf(WardedValidationError);
+      expect(performance.now() - tConcat).toBeLessThan(200);
+
+      const tIn = performance.now();
+      await expect(
+        budgetClient.check({
+          tenantId: "t_budget",
+          user: "user:mallory",
+          relation: "viewer",
+          object: "doc:in_bomb",
+          context: {
+            required: Array.from({ length: 200 }, () => "hit"),
+            granted: [...Array.from({ length: 200 }, (_, i) => `g_${i}`), "hit"],
+          },
+        }),
+      ).rejects.toBeInstanceOf(WardedValidationError);
+      expect(performance.now() - tIn).toBeLessThan(200);
+
+      // Malformed object-form tuple refs return descriptive WardedValidationError (never [object Object] or TypeError)
+      try {
+        await Effect.runPromise(
+          budgetClient.raw.write({
+            tenantId: "t_budget",
+            writes: [
+              {
+                user: { kind: "direct", ref: { typeName: "user", id: "" } },
+                relation: "viewer",
+                object: "doc:1",
+              },
+            ],
+          }),
+        );
+        expect.unreachable("expected WardedValidationError");
+      } catch (err) {
+        expect(String(err)).not.toContain("[object Object]");
+        expect(String(err)).toContain("invalid user reference");
+      }
+      const malformedRefExit = await Effect.runPromise(
+        Effect.exit(
+          budgetClient.raw.write({
+            tenantId: "t_budget",
+            writes: [
+              {
+                user: { type: "user", id: "" } as never,
+                relation: "viewer",
+                object: "doc:1",
+              },
+            ],
+          }),
+        ),
+      );
+      expect(malformedRefExit._tag).toBe("Failure");
+      if (malformedRefExit._tag === "Failure") {
+        expect(String(malformedRefExit.cause)).toContain("WardedValidationError");
+        expect(String(malformedRefExit.cause)).not.toContain("TypeError");
+      }
+    } finally {
+      await budgetClient.dispose();
+    }
+
+    // 4. Strict string-keyed maps (no JS String() coercion)
+    for (const badMapExpr of [
+      "['admin', 'ops'] in {'admin,ops': true}",
+      "{'1': true}[1]",
+      "null in {'null': true}",
+      "true in {'true': 1}",
+      "{1: true}['1']",
+      "{{'a': 1}: true}['x']",
+    ]) {
+      expect(evalExpr(badMapExpr).outcome).toBe("error");
+    }
+
+    // 5. Lower-bound validateConditionContext: property-order independent & blocks DAG/array amplification
+    const zeros2100 = Array.from({ length: 2100 }, () => 0);
+    expect(validateConditionContext({ samples: zeros2100, tag: "a" }).ok).toBe(true);
+    expect(validateConditionContext({ tag: "a", samples: zeros2100 }).ok).toBe(true);
+
+    let dagNode: unknown = [0, 0, 0, 0];
+    for (let i = 0; i < 10; i++) {
+      dagNode = [dagNode, dagNode, dagNode, dagNode];
+    }
+    const tDag = performance.now();
+    expect(validateConditionContext({ dag: dagNode }).ok).toBe(false);
+    expect(validateConditionContext({ huge: Array.from({ length: 100_000 }, () => 0) }).ok).toBe(false);
+    expect(performance.now() - tDag).toBeLessThan(100);
+
+    // 6. Balanced flat union/intersection trees, operator term limits, unbalanced '<'/'>', iterative validateModel, and POSIX examples
+    const flat100Dsl = parseDsl(
+      `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define a: [user]\n    define wide: ${Array.from({ length: 100 }, () => "a").join(" or ")}\n`,
+    );
+    expect(validateModel(flat100Dsl)).toEqual([]);
+
+    const flat100Json = fromOpenFgaJson({
+      schema_version: "1.1",
+      type_definitions: [
+        { type: "user" },
+        {
+          type: "doc",
+          relations: {
+            a: { this: {} },
+            wide: { union: { child: Array.from({ length: 100 }, () => ({ computedUserset: { relation: "a" } })) } },
+          },
+          metadata: { relations: { a: { directly_related_user_types: [{ type: "user" }] } } },
+        },
+      ],
+    });
+    expect(validateModel(flat100Json)).toEqual([]);
+
+    expect(() =>
+      parseDsl(
+        `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define a: [user]\n    define huge: ${Array.from({ length: 1200 }, () => "a").join(" or ")}\n`,
+      ),
+    ).toThrow(ModelParseError);
+    expect(() =>
+      fromOpenFgaJson({
+        schema_version: "1.1",
+        type_definitions: [
+          {
+            type: "doc",
+            relations: {
+              a: { this: {} },
+              huge: {
+                union: { child: Array.from({ length: 1200 }, () => ({ computedUserset: { relation: "a" } })) },
+              },
+            },
+          },
+        ],
+      }),
+    ).toThrow(ModelParseError);
+
+    // Programmatically built depth-80 rewrite tree fails validateModel cleanly without RangeError
+    let deepRewrite: any = { kind: "computed", relation: "a" };
+    for (let i = 0; i < 80; i++) {
+      deepRewrite = { kind: "union", lhs: deepRewrite, rhs: { kind: "computed", relation: "a" } };
+    }
+    const deepIssues = validateModel({
+      types: [
+        { name: "user", relations: [] },
+        {
+          name: "doc",
+          relations: [
+            { name: "a", rewrite: { kind: "this" }, directRestrictions: [{ kind: "direct", typeName: "user" }] },
+            { name: "deep", rewrite: deepRewrite, directRestrictions: [] },
+          ],
+        },
+      ],
+    });
+    expect(deepIssues.some((msg) => msg.includes("maximum nesting depth"))).toBe(true);
+
+    // Unbalanced '<' or '>' in condition parameter lists throw ModelParseError (never silently drop params)
+    for (const badCondDsl of [
+      `model\n  schema 1.1\ntype user\ncondition bad(a: string, b: list<string) {\n  a == "ok"\n}\n`,
+      `model\n  schema 1.1\ntype user\ncondition bad(x: list<string) {\n  true\n}\n`,
+      `model\n  schema 1.1\ntype user\ncondition bad(x: string>, y: int) {\n  true\n}\n`,
+    ]) {
+      expect(() => parseDsl(badCondDsl)).toThrow(ModelParseError);
+    }
+
+    // All documented rejected POSIX bracket expressions fail validateModel eagerly
+    for (const posixPat of ["[[:alpha:]]", "[[=a=]]", "[[.a.]]"]) {
+      const m = parseDsl(
+        `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with p]\ncondition p(s: string) {\n  s.matches("${posixPat}")\n}\n`,
+      );
+      expect(validateModel(m).length).toBeGreaterThan(0);
+    }
   });
 });
