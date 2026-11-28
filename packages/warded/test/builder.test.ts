@@ -5,22 +5,29 @@ import {
   asReadonlyTupleIndex,
   cel,
   checkStrict,
+  collectReverseReachableObjects,
+  composeModularDsl,
   cond,
   createWarded,
   defineModel,
   diffModels,
   entity,
   evaluateConditionExpression,
+  expandWithIndex,
   extendModel,
   formatDsl,
   formatObjectRef,
   formatUserRef,
   fromOpenFgaJson,
+  listUsersStrictWithIndex,
+  makeMemoryTupleStore,
+  MAX_TUPLE_CONDITION_CONTEXT_BYTES,
   ModelParseError,
   ModelValidationError,
   parseDsl,
   r,
   reduceModel,
+  StoreError,
   t,
   toOpenFgaJson,
   TupleIndex,
@@ -808,5 +815,434 @@ describe("Entity handles, typed model evolution, CEL builder, and Warded clients
     });
     expect(Object.getPrototypeOf(protoBatch.results)).toBeNull();
     expect(protoBatch.results["__proto__"]).toEqual({ allowed: false, outcome: "denied" });
+  });
+
+  test("hardens CEL precedence, regex work budget, strict escapes/macros/conversions, deep-frozen snapshots, and prototype-safe DSL", async () => {
+    // 1. OpenFGA tuple-context precedence: persisted tuple values override overlapping request context
+    const precedenceModel = parseDsl(
+      `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with grant, user with $expression]\ncondition grant(current: string, limit: string) {\n  current == limit\n}\n`,
+    );
+    const precClient = createWarded(precedenceModel);
+    try {
+      await precClient.syncModel("t1");
+      await precClient.write({
+        tenantId: "t1",
+        writes: [
+          {
+            user: "user:bob",
+            relation: "viewer",
+            object: "doc:named",
+            condition: { name: "grant", context: { limit: "tuple-value" } },
+          },
+          {
+            user: "user:bob",
+            relation: "viewer",
+            object: "doc:inline",
+            condition: {
+              name: "$expression",
+              context: {
+                expression: "current == limit",
+                parameters: { current: "string", limit: "string" },
+                limit: "tuple-value",
+              },
+            },
+          },
+        ],
+      });
+
+      // Attacker supplies overlapping `limit` in Check, ListObjects, and ListUsers: tuple wins
+      expect(
+        (
+          await precClient.check({
+            tenantId: "t1",
+            user: "user:bob",
+            relation: "viewer",
+            object: "doc:named",
+            context: { current: "x", limit: "x" },
+          })
+        ).allowed,
+      ).toBe(false);
+      expect(
+        (
+          await precClient.check({
+            tenantId: "t1",
+            user: "user:bob",
+            relation: "viewer",
+            object: "doc:inline",
+            context: { current: "x", limit: "x" },
+          })
+        ).allowed,
+      ).toBe(false);
+      expect(
+        (
+          await precClient.listObjects({
+            tenantId: "t1",
+            user: "user:bob",
+            relation: "viewer",
+            type: "doc",
+            context: { current: "x", limit: "x" },
+          })
+        ).objects,
+      ).toEqual([]);
+      expect(
+        (
+          await precClient.listUsers({
+            tenantId: "t1",
+            object: "doc:named",
+            relation: "viewer",
+            filters: [{ typeName: "user" }],
+            context: { current: "x", limit: "x" },
+          })
+        ).users,
+      ).toEqual([]);
+
+      // Matching the persisted tuple value succeeds even if request also passes another limit
+      expect(
+        (
+          await precClient.check({
+            tenantId: "t1",
+            user: "user:bob",
+            relation: "viewer",
+            object: "doc:named",
+            context: { current: "tuple-value", limit: "ignored" },
+          })
+        ).allowed,
+      ).toBe(true);
+      expect(
+        (
+          await precClient.listObjects({
+            tenantId: "t1",
+            user: "user:bob",
+            relation: "viewer",
+            type: "doc",
+            context: { current: "tuple-value", limit: "ignored" },
+          })
+        ).objects.map(formatObjectRef),
+      ).toEqual(["doc:named", "doc:inline"]);
+
+      // 2. Per-evaluation regex work budget blocks nested-macro regex CPU bombs immediately
+      await precClient.write({
+        tenantId: "t1",
+        writes: [
+          {
+            user: "user:mallory",
+            relation: "viewer",
+            object: "doc:bomb",
+            condition: {
+              name: "$expression",
+              context: {
+                expression: "l.exists(a, l.exists(b, s.matches('(a?){150}a{150}c$')))",
+                parameters: { l: "list<string>", s: "string" },
+                l: Array.from({ length: 12 }, (_, i) => String(i)),
+                s: "a".repeat(4000),
+              },
+            },
+          },
+        ],
+      });
+      const tStart = performance.now();
+      await expect(
+        precClient.check({
+          tenantId: "t1",
+          user: "user:mallory",
+          relation: "viewer",
+          object: "doc:bomb",
+        }),
+      ).rejects.toBeInstanceOf(WardedValidationError);
+      expect(performance.now() - tStart).toBeLessThan(200);
+
+      // 3. Tuple condition context enforces size cap and supported value domain at write boundary
+      await expect(
+        precClient.write({
+          tenantId: "t1",
+          writes: [
+            {
+              user: "user:alice",
+              relation: "viewer",
+              object: "doc:huge",
+              condition: {
+                name: "grant",
+                context: { limit: "x".repeat(MAX_TUPLE_CONDITION_CONTEXT_BYTES + 10) },
+              },
+            },
+          ],
+        }),
+      ).rejects.toBeInstanceOf(WardedValidationError);
+
+      const cyclic: Record<string, unknown> = { limit: "ok" };
+      cyclic.self = cyclic;
+      for (const badCtx of [
+        { limit: Number.NaN },
+        { limit: () => "fn" },
+        { limit: new Map() },
+        cyclic,
+      ]) {
+        await expect(
+          precClient.write({
+            tenantId: "t1",
+            writes: [
+              {
+                user: "user:alice",
+                relation: "viewer",
+                object: "doc:badctx",
+                condition: { name: "grant", context: badCtx },
+              },
+            ],
+          }),
+        ).rejects.toBeInstanceOf(WardedValidationError);
+      }
+    } finally {
+      await precClient.dispose();
+    }
+
+    // 4. Strict CEL macro predicates, escapes, raw strings, conversions, structural map equality, and regex syntax
+    const evalExpr = (expression: string, ctx: Record<string, unknown> = {}, params: Record<string, { typeName: string }> = {}) =>
+      evaluateConditionExpression({ name: "c", parameters: params, expression }, ctx);
+
+    for (const nonBoolMacro of [
+      "[1, 2].exists(x, x)",
+      "['a'].all(x, x)",
+      "size([1, 0].filter(x, x)) == 1",
+      "[1].exists_one(x, x)",
+    ]) {
+      expect(evalExpr(nonBoolMacro).outcome).toBe("error");
+    }
+
+    expect(evalExpr("'\\x41' == 'A'")).toEqual({ outcome: "satisfied" });
+    expect(evalExpr("'\\u0041' == 'A'")).toEqual({ outcome: "satisfied" });
+    expect(evalExpr("'\\101' == 'A'")).toEqual({ outcome: "satisfied" });
+    expect(evalExpr("'123'.matches(r'^\\d+$')")).toEqual({ outcome: "satisfied" });
+    expect(evalExpr("'123'.matches('^\\\\d+$')")).toEqual({ outcome: "satisfied" });
+    expect(evalExpr("'1'.matches('^\\d$')").outcome).toBe("error");
+
+    expect(evalExpr("{'a': 1, 'b': [2, 3]} == {'b': [2, 3], 'a': 1}")).toEqual({
+      outcome: "satisfied",
+    });
+    expect(evalExpr("{'a': 1} == {'a': 2}")).toEqual({ outcome: "unsatisfied" });
+
+    expect(evalExpr("int('42') == 42")).toEqual({ outcome: "satisfied" });
+    expect(evalExpr("string(timestamp('2024-01-01T00:00:00Z')) == '2024-01-01T00:00:00.000Z'")).toEqual({
+      outcome: "satisfied",
+    });
+    expect(evalExpr("string(ipaddress('10.0.0.1')) == '10.0.0.1'")).toEqual({ outcome: "satisfied" });
+    for (const badConv of [
+      "int('') == 0",
+      "int([]) == 0",
+      "uint('-1') == 0",
+      "double('abc') == 0",
+      "string({'a': 1}) == 'x'",
+    ]) {
+      expect(evalExpr(badConv).outcome).toBe("error");
+    }
+
+    for (const badRegex of ["[[:alpha:]]", "[^[:digit:]]", "a**", "a*+", "a{1,2}+", "a{2}{3}", "{2}a"]) {
+      expect(
+        evalExpr("s.matches(pat)", { s: "aa", pat: badRegex }, {
+          s: { typeName: "string" },
+          pat: { typeName: "string" },
+        }).outcome,
+      ).toBe("error");
+    }
+    expect(
+      validateModel(
+        parseDsl(
+          `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with bad_posix]\ncondition bad_posix(s: string) {\n  s.matches("[[:alpha:]]")\n}\n`,
+        ),
+      ).length,
+    ).toBeGreaterThan(0);
+
+    // Inline $expression rejects trailing syntax after generic '>'
+    const inlineModel = parseDsl(
+      `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with $expression]\n`,
+    );
+    expect(() =>
+      checkStrict(
+        inlineModel,
+        [
+          {
+            object: { typeName: "doc", id: "1" },
+            relation: "viewer",
+            user: { kind: "direct", ref: { typeName: "user", id: "alice" } },
+            condition: {
+              name: "$expression",
+              context: { expression: "x == ['a']", parameters: { x: "list<string>garbage" } },
+            },
+          },
+        ],
+        { kind: "direct", ref: { typeName: "user", id: "alice" } },
+        { typeName: "doc", id: "1" },
+        "viewer",
+        undefined,
+        undefined,
+        { x: ["a"] },
+      ),
+    ).toThrow(WardedValidationError);
+
+    // 5. Deep-immutable snapshots & store ingestion: nested condition context cannot be mutated
+    const memStore = makeMemoryTupleStore();
+    const callerList = ["10.0.0.1"];
+    const callerNested = { k: "v" };
+    await Effect.runPromise(
+      memStore.mutate("t_iso", {
+        writes: [
+          {
+            object: { typeName: "doc", id: "1" },
+            relation: "viewer",
+            user: { kind: "direct", ref: { typeName: "user", id: "alice" } },
+            condition: { name: "grant", context: { allowed: callerList, nested: callerNested } },
+          },
+        ],
+      }),
+    );
+    callerList.push("6.6.6.6");
+    callerNested.k = "tampered";
+    const snap = await Effect.runPromise(memStore.getSnapshotIndex!("t_iso"));
+    const byObj = snap.index.getTuples({ typeName: "doc", id: "1" }, "viewer");
+    const byUser = snap.index.getByUserKey("user:alice");
+    for (const tuple of [byObj[0]!, byUser[0]!]) {
+      const ctx = tuple.condition!.context as { allowed: string[]; nested: { k: string } };
+      expect(ctx.allowed).toEqual(["10.0.0.1"]);
+      expect(ctx.nested).toEqual({ k: "v" });
+      expect(Object.isFrozen(ctx)).toBe(true);
+      expect(Object.isFrozen(ctx.allowed)).toBe(true);
+      expect(Object.isFrozen(ctx.nested)).toBe(true);
+      expect(() => ctx.allowed.push("9.9.9.9")).toThrow(TypeError);
+      expect(() => {
+        ctx.nested.k = "mutated";
+      }).toThrow(TypeError);
+    }
+
+    // Direct TupleIndex wrapped with asReadonlyTupleIndex also isolates nested context
+    const rawIdx = new TupleIndex();
+    const rawArr = ["a"];
+    rawIdx.add({
+      object: { typeName: "doc", id: "2" },
+      relation: "viewer",
+      user: { kind: "direct", ref: { typeName: "user", id: "bob" } },
+      condition: { name: "grant", context: { items: rawArr } },
+    });
+    const roView = asReadonlyTupleIndex(rawIdx);
+    const viewedItems = (roView.getTuples({ typeName: "doc", id: "2" }, "viewer")[0]!.condition!.context as {
+      items: string[];
+    }).items;
+    expect(Object.isFrozen(viewedItems)).toBe(true);
+    expect(() => viewedItems.push("b")).toThrow(TypeError);
+    expect(rawArr).toEqual(["a"]);
+
+    // Internal evaluators accept ReadonlyTupleIndex cleanly (unwrapping via WeakMap)
+    const simpleModel = parseDsl(
+      `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user]\n`,
+    );
+    await Effect.runPromise(
+      memStore.mutate("t_eval", {
+        writes: [
+          {
+            object: { typeName: "doc", id: "d1" },
+            relation: "viewer",
+            user: { kind: "direct", ref: { typeName: "user", id: "alice" } },
+          },
+        ],
+      }),
+    );
+    const evalSnap = await Effect.runPromise(memStore.getSnapshotIndex!("t_eval"));
+    expect(
+      collectReverseReachableObjects(
+        simpleModel,
+        evalSnap.index,
+        undefined,
+        { kind: "direct", ref: { typeName: "user", id: "alice" } },
+        "doc",
+        "viewer",
+      ).map(formatObjectRef),
+    ).toEqual(["doc:d1"]);
+    expect(expandWithIndex(simpleModel, evalSnap.index, undefined, { typeName: "doc", id: "d1" }, "viewer").kind).toBe(
+      "leaf",
+    );
+    expect(
+      listUsersStrictWithIndex(simpleModel, evalSnap.index, { typeName: "doc", id: "d1" }, "viewer", [
+        { typeName: "user" },
+      ]).map(formatUserRef),
+    ).toEqual(["user:alice"]);
+
+    // Direct MemoryTupleStore.mutate rejects unsupported condition context values
+    const badStoreExit = await Effect.runPromise(
+      Effect.exit(
+        memStore.mutate("t_iso", {
+          writes: [
+            {
+              object: { typeName: "doc", id: "bad" },
+              relation: "viewer",
+              user: { kind: "direct", ref: { typeName: "user", id: "eve" } },
+              condition: { name: "grant", context: { bad: new Set([1]) } },
+            },
+          ],
+        }),
+      ),
+    );
+    expect(badStoreExit._tag).toBe("Failure");
+    if (badStoreExit._tag === "Failure") {
+      expect(String(badStoreExit.cause)).toContain("Unsupported value type");
+    }
+    expect(StoreError).toBeDefined();
+
+    // 6. DSL prototype safety & nesting bounds
+    const modToString = composeModularDsl([
+      `model\n  schema 1.2\nmodule core\ntype user\ntype doc\n  relations\n    define viewer: [user with toString]\ncondition toString(x: string) {\n  x == "ok"\n}\n`,
+    ]);
+    expect(Object.getPrototypeOf(modToString.conditions)).toBeNull();
+    expect(Object.hasOwn(modToString.conditions!, "toString")).toBe(true);
+    expect(() =>
+      composeModularDsl([
+        `model\n  schema 1.2\nmodule a\ntype user\ncondition toString(x: string) {\n  x == "1"\n}\n`,
+        `module b\ntype doc\ncondition toString(x: string) {\n  x == "2"\n}\n`,
+      ]),
+    ).toThrow(ModelParseError);
+
+    const protoDsl = parseDsl(
+      `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define viewer: [user with __proto__]\ncondition __proto__(__proto__: string) {\n  __proto__ == "ok"\n}\n`,
+    );
+    expect(Object.getPrototypeOf(protoDsl.conditions)).toBeNull();
+    expect(Object.hasOwn(protoDsl.conditions!, "__proto__")).toBe(true);
+    expect(Object.getPrototypeOf(protoDsl.conditions!["__proto__"]!.parameters)).toBeNull();
+    expect(Object.hasOwn(protoDsl.conditions!["__proto__"]!.parameters, "__proto__")).toBe(true);
+
+    const jsonToStringRel = fromOpenFgaJson({
+      schema_version: "1.1",
+      type_definitions: [
+        { type: "user" },
+        {
+          type: "doc",
+          relations: { toString: { this: {} } },
+          metadata: { relations: {} },
+        },
+      ],
+    });
+    expect(jsonToStringRel.types[1]!.relations[0]!.name).toBe("toString");
+
+    expect(() =>
+      parseDsl(
+        `model\n  schema 1.1\ntype user\ncondition bad(x: list<string>garbage) {\n  size(x) > 0\n}\n`,
+      ),
+    ).toThrow(ModelParseError);
+    expect(() =>
+      parseDsl(
+        `model\n  schema 1.1\ntype user\ncondition deep(x: ${"list<".repeat(70)}string${">".repeat(70)}) {\n  size(x) > 0\n}\n`,
+      ),
+    ).toThrow(ModelParseError);
+    expect(() =>
+      parseDsl(
+        `model\n  schema 1.1\ntype user\ntype doc\n  relations\n    define a: [user]\n    define b: ${"(".repeat(70)}a${")".repeat(70)}\n`,
+      ),
+    ).toThrow(ModelParseError);
+    let deepJsonExpr: Record<string, unknown> = { this: {} };
+    for (let i = 0; i < 70; i++) {
+      deepJsonExpr = { union: { child: [deepJsonExpr] } };
+    }
+    expect(() =>
+      fromOpenFgaJson({
+        schema_version: "1.1",
+        type_definitions: [{ type: "doc", relations: { viewer: deepJsonExpr } }],
+      }),
+    ).toThrow(ModelParseError);
   });
 });

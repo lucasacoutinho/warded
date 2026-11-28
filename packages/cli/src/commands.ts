@@ -466,7 +466,11 @@ export async function startWardedNodeServer<E = never>(options?: {
         }
         return;
       }
-      logError(err);
+      try {
+        logError(err);
+      } catch {
+        // Preserve Warded's JSON 500 fallback response even if the observer throws.
+      }
       if (!res.headersSent) {
         res.removeHeader("content-length");
         res.removeHeader("transfer-encoding");

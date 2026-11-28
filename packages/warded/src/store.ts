@@ -6,6 +6,7 @@ import { asReadonlyTupleIndex, TupleIndex, type ReadonlyTupleIndex } from "./eva
 import {
   formatObjectRef,
   formatUserRef,
+  freezeTupleImmutable,
   objectRefEq,
   userRefEq,
   type AssertionInput,
@@ -419,7 +420,8 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
     getVersion: (tenantId) => Effect.sync(() => getBucket(tenantId).version),
 
     mutate: (tenantId, batch) =>
-      Effect.suspend(() => {
+      Effect.suspend(
+        (): Effect.Effect<{ readonly version: number }, TupleConflictError | StoreError> => {
         const bucket = getBucket(tenantId);
         const onDuplicate = batch.onDuplicate ?? "ignore";
         const onMissing = batch.onMissing ?? "ignore";
@@ -428,7 +430,12 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
 
         // Fast path for single-tuple write or single-tuple delete (zero Set / temp array allocations)
         if (deletes.length === 0 && writes.length === 1) {
-          const t = writes[0]!;
+          const rawTuple = writes[0]!;
+          const frozen = freezeTupleImmutable(rawTuple);
+          if (!frozen.ok) {
+            return Effect.fail(new StoreError({ message: frozen.message }));
+          }
+          const t = frozen.value;
           const key = makeTupleKey(t);
           if (bucket.byKey.has(key)) {
             if (onDuplicate === "error") {
@@ -442,12 +449,14 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
           } else {
             bucket.byKey.set(key, t);
             bucket.index.add(t);
-            bucket.changes.push({
-              sequence: bucket.nextSeq++,
-              operation: "TUPLE_OPERATION_WRITE",
-              tuple: t,
-              timestamp: new Date().toISOString(),
-            });
+            bucket.changes.push(
+              Object.freeze({
+                sequence: bucket.nextSeq++,
+                operation: "TUPLE_OPERATION_WRITE" as const,
+                tuple: t,
+                timestamp: new Date().toISOString(),
+              }),
+            );
           }
           bucket.version += 1;
           return Effect.succeed({ version: bucket.version });
@@ -469,12 +478,14 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
           } else {
             bucket.byKey.delete(key);
             bucket.index.remove(existing);
-            bucket.changes.push({
-              sequence: bucket.nextSeq++,
-              operation: "TUPLE_OPERATION_DELETE",
-              tuple: existing,
-              timestamp: new Date().toISOString(),
-            });
+            bucket.changes.push(
+              Object.freeze({
+                sequence: bucket.nextSeq++,
+                operation: "TUPLE_OPERATION_DELETE" as const,
+                tuple: existing,
+                timestamp: new Date().toISOString(),
+              }),
+            );
           }
           bucket.version += 1;
           return Effect.succeed({ version: bucket.version });
@@ -505,7 +516,12 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
         const toWrite: { key: string; tuple: Tuple }[] = [];
         const writtenKeys = new Set<string>();
         for (let i = 0; i < writes.length; i++) {
-          const t = writes[i]!;
+          const rawTuple = writes[i]!;
+          const frozen = freezeTupleImmutable(rawTuple);
+          if (!frozen.ok) {
+            return Effect.fail(new StoreError({ message: frozen.message }));
+          }
+          const t = frozen.value;
           const key = makeTupleKey(t);
           const alreadyPresent =
             writtenKeys.has(key) || (bucket.byKey.has(key) && !deletedKeys.has(key));
@@ -531,24 +547,28 @@ export const makeMemoryTupleStore = (): TupleStoreShape => {
           const { key, existing } = toDelete[i]!;
           bucket.byKey.delete(key);
           bucket.index.remove(existing);
-          bucket.changes.push({
-            sequence: seq++,
-            operation: "TUPLE_OPERATION_DELETE",
-            tuple: existing,
-            timestamp: now,
-          });
+          bucket.changes.push(
+            Object.freeze({
+              sequence: seq++,
+              operation: "TUPLE_OPERATION_DELETE" as const,
+              tuple: existing,
+              timestamp: now,
+            }),
+          );
         }
 
         for (let i = 0; i < toWrite.length; i++) {
           const { key, tuple } = toWrite[i]!;
           bucket.byKey.set(key, tuple);
           bucket.index.add(tuple);
-          bucket.changes.push({
-            sequence: seq++,
-            operation: "TUPLE_OPERATION_WRITE",
-            tuple,
-            timestamp: now,
-          });
+          bucket.changes.push(
+            Object.freeze({
+              sequence: seq++,
+              operation: "TUPLE_OPERATION_WRITE" as const,
+              tuple,
+              timestamp: now,
+            }),
+          );
         }
 
         bucket.nextSeq = seq;

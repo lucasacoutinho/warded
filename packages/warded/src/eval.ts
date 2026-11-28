@@ -4,6 +4,7 @@ import { ResolutionTooComplexError, WardedValidationError } from "./errors.ts";
 import {
   formatObjectRef,
   formatUserRef,
+  freezeTupleImmutable,
   objectRefEq,
   userRefEq,
   type AuthModel,
@@ -404,30 +405,11 @@ const cloneObjectRefImmutable = (ref: ObjectRef): ObjectRef =>
   Object.freeze({ typeName: ref.typeName, id: ref.id });
 
 const cloneTupleImmutable = (t: Tuple): Tuple => {
-  const user: UserRef =
-    t.user.kind === "direct"
-      ? Object.freeze({ kind: "direct", ref: cloneObjectRefImmutable(t.user.ref) })
-      : t.user.kind === "wildcard"
-        ? Object.freeze({ kind: "wildcard", typeName: t.user.typeName })
-        : Object.freeze({
-            kind: "userset",
-            object: cloneObjectRefImmutable(t.user.object),
-            relation: t.user.relation,
-          });
-  const condition = t.condition
-    ? Object.freeze({
-        name: t.condition.name,
-        ...(t.condition.context !== undefined
-          ? { context: Object.freeze({ ...t.condition.context }) }
-          : {}),
-      })
-    : undefined;
-  return Object.freeze({
-    object: cloneObjectRefImmutable(t.object),
-    relation: t.relation,
-    user,
-    ...(condition !== undefined ? { condition } : {}),
-  });
+  const frozen = freezeTupleImmutable(t);
+  if (!frozen.ok) {
+    throw new WardedValidationError({ code: 2000, message: frozen.message });
+  }
+  return frozen.value;
 };
 
 const resolveInternalIndex = (index: ReadonlyTupleIndex): TupleIndex | undefined => {
@@ -1612,6 +1594,8 @@ export const collectReverseReachableObjects = (
   targetType: string,
   targetRel: string,
 ): ObjectRef[] => {
+  const baseIndex = resolveInternalIndex(index) ?? index;
+  const extraIndex = ctxIndex ? (resolveInternalIndex(ctxIndex) ?? ctxIndex) : undefined;
   const cm = compileModel(m);
   const visitedNodes = new Set<string>();
   const queue: { o: ObjectRef; r: string }[] = [];
@@ -1633,7 +1617,7 @@ export const collectReverseReachableObjects = (
   };
 
   const seedFromUserKey = (uKey: string): void => {
-    const list1 = index.getByUserKey(uKey);
+    const list1 = baseIndex.getByUserKey(uKey);
     for (let i = 0; i < list1.length; i++) {
       const t = list1[i]!;
       const rel = getCompiledRelation(cm, t.object.typeName, t.relation);
@@ -1641,8 +1625,8 @@ export const collectReverseReachableObjects = (
         enqueue(t.object, t.relation);
       }
     }
-    if (ctxIndex) {
-      const list2 = ctxIndex.getByUserKey(uKey);
+    if (extraIndex) {
+      const list2 = extraIndex.getByUserKey(uKey);
       for (let i = 0; i < list2.length; i++) {
         const t = list2[i]!;
         const rel = getCompiledRelation(cm, t.object.typeName, t.relation);
@@ -1657,7 +1641,7 @@ export const collectReverseReachableObjects = (
   if (u.kind === "direct") {
     seedFromUserKey(`${u.ref.typeName}:*`);
   } else if (u.kind === "userset") {
-    if (index.hasObject(u.object) || ctxIndex?.hasObject(u.object)) {
+    if (baseIndex.hasObject(u.object) || extraIndex?.hasObject(u.object)) {
       enqueue(u.object, u.relation);
     }
   }
@@ -1696,8 +1680,8 @@ export const collectReverseReachableObjects = (
           }
         }
       };
-      scanTtuTuples(index.getByUserKey(curObjStr));
-      if (ctxIndex) scanTtuTuples(ctxIndex.getByUserKey(curObjStr));
+      scanTtuTuples(baseIndex.getByUserKey(curObjStr));
+      if (extraIndex) scanTtuTuples(extraIndex.getByUserKey(curObjStr));
     }
   }
 
@@ -1831,7 +1815,9 @@ export const expandWithIndex = (
       message: `Relation '${o.typeName}#${r}' is not defined in model`,
     });
   }
-  return expandExpr(cm, index, ctxIndex, o, r, rel, rel.def.rewrite);
+  const baseIndex = resolveInternalIndex(index) ?? index;
+  const extraIndex = ctxIndex ? (resolveInternalIndex(ctxIndex) ?? ctxIndex) : undefined;
+  return expandExpr(cm, baseIndex, extraIndex, o, r, rel, rel.def.rewrite);
 };
 
 export const expandStrict = (
@@ -2283,6 +2269,8 @@ const walkReachableForListUsers = (
   filter: UserFilter,
   maxDepth: number,
 ): { readonly concreteUsers: ObjectRef[]; readonly conditionError: boolean } => {
+  const baseIndex = resolveInternalIndex(index) ?? index;
+  const extraIndex = ctxIndex ? (resolveInternalIndex(ctxIndex) ?? ctxIndex) : undefined;
   const found: ObjectRef[] = [];
   const seenUsers = new Set<string>();
   const bestRemaining = new Map<string, number>();
@@ -2376,8 +2364,8 @@ const walkReachableForListUsers = (
     const walkExpr = (e: UsersetExpr, propagateErr: boolean): void => {
       switch (e.kind) {
         case "this":
-          scanBucket(index.getTuples(o, r), propagateErr);
-          if (ctxIndex) scanBucket(ctxIndex.getTuples(o, r), propagateErr);
+          scanBucket(baseIndex.getTuples(o, r), propagateErr);
+          if (extraIndex) scanBucket(extraIndex.getTuples(o, r), propagateErr);
           return;
         case "computed":
           walkNode(o, e.relation, remaining - 1, propagateErr);
@@ -2387,14 +2375,14 @@ const walkReachableForListUsers = (
           if (!tsRel) return;
           scanTtu(
             tsRel,
-            lookupInternalBucket(index, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES,
+            lookupInternalBucket(baseIndex, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES,
             e.computedUserset,
             propagateErr,
           );
-          if (ctxIndex) {
+          if (extraIndex) {
             scanTtu(
               tsRel,
-              lookupInternalBucket(ctxIndex, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES,
+              lookupInternalBucket(extraIndex, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES,
               e.computedUserset,
               propagateErr,
             );
@@ -2476,6 +2464,7 @@ export const listUsersStrictWithIndex = (
   }
   validateContextualTuples(m, contextualTuples, 2000);
 
+  const baseIndex = resolveInternalIndex(index) ?? index;
   const ctxIndex = contextualTuples.length > 0 ? getOrBuildTupleIndex(contextualTuples) : undefined;
   const { evalCond, getLastError } = createConditionEvaluator(m, context);
   const results: UserRef[] = [];
@@ -2490,7 +2479,7 @@ export const listUsersStrictWithIndex = (
 
   for (let fi = 0; fi < filters.length; fi++) {
     const filter = filters[fi]!;
-    const walked = walkReachableForListUsers(cm, index, ctxIndex, evalCond, o, r, filter, maxDepth);
+    const walked = walkReachableForListUsers(cm, baseIndex, ctxIndex, evalCond, o, r, filter, maxDepth);
     // Per OpenFGA 1.1 (`abac_tests.yaml` `relation_through_ttu_with_condition`), ListUsers must
     // fail with code 2000 whenever any reachable conditional edge cannot be evaluated, because
     // an unresolved branch could grant access to additional users beyond other union branches.
@@ -2501,7 +2490,7 @@ export const listUsersStrictWithIndex = (
     if (filter.relation !== undefined) {
       const objCandidates = dedupeObjectRefs([
         ...(o.typeName === filter.typeName ? [o] : []),
-        ...index.getObjectsOfType(filter.typeName),
+        ...baseIndex.getObjectsOfType(filter.typeName),
         ...(ctxIndex ? ctxIndex.getObjectsOfType(filter.typeName) : []),
       ]);
       for (let i = 0; i < objCandidates.length; i++) {
@@ -2510,13 +2499,13 @@ export const listUsersStrictWithIndex = (
           object: objCandidates[i]!,
           relation: filter.relation,
         };
-        const outcome = evalCheckWithIndex(m, index, ctxIndex, evalCond, maxDepth, usersetRef, o, r);
+        const outcome = evalCheckWithIndex(m, baseIndex, ctxIndex, evalCond, maxDepth, usersetRef, o, r);
         raiseIndeterminateError(outcome, maxDepth, getLastError);
         if (outcome === "allowed") addUnique(usersetRef);
       }
     } else {
-      const probe = makeFreshWildcardProbe(index, ctxIndex, filter.typeName);
-      const probeOutcome = evalCheckWithIndex(m, index, ctxIndex, evalCond, maxDepth, probe, o, r);
+      const probe = makeFreshWildcardProbe(baseIndex, ctxIndex, filter.typeName);
+      const probeOutcome = evalCheckWithIndex(m, baseIndex, ctxIndex, evalCond, maxDepth, probe, o, r);
       raiseIndeterminateError(probeOutcome, maxDepth, getLastError);
       if (probeOutcome === "allowed") {
         addUnique({ kind: "wildcard", typeName: filter.typeName });
@@ -2538,7 +2527,7 @@ export const listUsersStrictWithIndex = (
       } else {
         for (let i = 0; i < concreteUsers.length; i++) {
           const userRef: UserRef = { kind: "direct", ref: concreteUsers[i]! };
-          const outcome = evalCheckWithIndex(m, index, ctxIndex, evalCond, maxDepth, userRef, o, r);
+          const outcome = evalCheckWithIndex(m, baseIndex, ctxIndex, evalCond, maxDepth, userRef, o, r);
           raiseIndeterminateError(outcome, maxDepth, getLastError);
           if (outcome === "allowed") addUnique(userRef);
         }

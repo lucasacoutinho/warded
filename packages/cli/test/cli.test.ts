@@ -1,7 +1,10 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { describe, expect, test } from "vitest";
+import { Warded } from "warded";
 import { runCli, runFgaTestFile, startWardedNodeServer } from "../src/index.ts";
 
 describe("@warded/cli", () => {
@@ -253,6 +256,27 @@ tests:
         expect(await v6Health.json()).toEqual({ status: "ok", engine: "warded" });
       } finally {
         await ipv6Server.close();
+      }
+
+      // Throwing onServerError observer does not bypass Warded's JSON 500 fallback
+      let observerCalled = false;
+      const errServer = await startWardedNodeServer({
+        port: 0,
+        wardedLayer: Layer.effect(Warded, Effect.fail(new Error("simulated runtime outage"))),
+        webOptions: { disableLogger: true },
+        onServerError: () => {
+          observerCalled = true;
+          throw new Error("observer exploded");
+        },
+      });
+      try {
+        const res = await fetch(`${errServer.url}/stores`);
+        expect(observerCalled).toBe(true);
+        expect(res.status).toBe(500);
+        expect(res.headers.get("content-type")).toContain("application/json");
+        expect(await res.json()).toEqual({ code: 5000, message: "Internal server error" });
+      } finally {
+        await errServer.close();
       }
     } finally {
       await server.close();

@@ -61,6 +61,7 @@ import {
   normalizeTuple,
   normalizeUserRef,
   parseUserFilter,
+  validateConditionContext,
   type AssertionInput,
   type AssertionResult,
   type AuthModel,
@@ -323,11 +324,20 @@ const parseTupleInputs = (
   const out: Tuple[] = new Array(inputs.length);
   for (let i = 0; i < inputs.length; i++) {
     const item = inputs[i]!;
+    if (item.condition?.context !== undefined) {
+      const ctxCheck = validateConditionContext(item.condition.context);
+      if (!ctxCheck.ok) {
+        return new WardedValidationError({
+          code: errorCode,
+          message: `Invalid ${label}: ${ctxCheck.message}`,
+        });
+      }
+    }
     const tuple = normalizeTuple(item);
     if (!tuple) {
       return new WardedValidationError({
         code: errorCode,
-        message: `Invalid ${label}: ${JSON.stringify(item)}`,
+        message: `Invalid ${label} (${String(item.user)}, ${String(item.relation)}, ${String(item.object)})`,
       });
     }
     out[i] = tuple;

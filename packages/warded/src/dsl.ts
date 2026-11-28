@@ -79,8 +79,12 @@ function parseRestrictionItem(
   return { kind: "direct", typeName: raw, ...condPart };
 }
 
+const MAX_DSL_NESTING_DEPTH = 64;
+const DSL_PARAM_TYPE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
 class ExprParser {
   private pos = 0;
+  private depth = 0;
   readonly restrictions: DirectRestriction[] = [];
 
   constructor(
@@ -175,16 +179,27 @@ class ExprParser {
 
     if (tok.kind === "lparen") {
       this.consume();
-      const inner = this.parseBinary();
-      const close = this.peek();
-      if (!close || close.kind !== "rparen") {
+      this.depth++;
+      if (this.depth > MAX_DSL_NESTING_DEPTH) {
         throw new ModelParseError({
-          message: "Missing closing ')' in relation expression",
+          message: `Relation expression exceeds maximum nesting depth (${MAX_DSL_NESTING_DEPTH})`,
           line: this.lineNumber,
         });
       }
-      this.consume();
-      return inner;
+      try {
+        const inner = this.parseBinary();
+        const close = this.peek();
+        if (!close || close.kind !== "rparen") {
+          throw new ModelParseError({
+            message: "Missing closing ')' in relation expression",
+            line: this.lineNumber,
+          });
+        }
+        this.consume();
+        return inner;
+      } finally {
+        this.depth--;
+      }
     }
 
     if (tok.kind === "lbracket") {
@@ -252,17 +267,30 @@ class ExprParser {
   }
 }
 
+const isRawStringQuoteAt = (line: string, i: number): boolean =>
+  i > 0 &&
+  (line[i - 1] === "r" || line[i - 1] === "R") &&
+  (i === 1 || !/[a-zA-Z0-9_$]/.test(line[i - 2]!));
+
 function stripComment(line: string): string {
   let inBracket = false;
   let inQuote: string | undefined;
+  let inRawQuote = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
     if (inQuote) {
-      if (ch === "\\") { i++; continue; }
-      if (ch === inQuote) inQuote = undefined;
+      if (!inRawQuote && ch === "\\") { i++; continue; }
+      if (ch === inQuote) {
+        inQuote = undefined;
+        inRawQuote = false;
+      }
       continue;
     }
-    if (ch === "'" || ch === '"') { inQuote = ch; continue; }
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      inRawQuote = isRawStringQuoteAt(line, i);
+      continue;
+    }
     if (ch === "[") inBracket = true;
     else if (ch === "]") inBracket = false;
     else if (ch === "#" && !inBracket && (i === 0 || /\s/.test(line[i - 1]!))) {
@@ -272,17 +300,29 @@ function stripComment(line: string): string {
   return line;
 }
 
-function parseConditionParamType(raw: string, lineNumber: number): ConditionParamType {
+function parseConditionParamType(raw: string, lineNumber: number, depth = 0): ConditionParamType {
+  if (depth > MAX_DSL_NESTING_DEPTH) {
+    throw new ModelParseError({
+      message: `Condition parameter type exceeds maximum nesting depth (${MAX_DSL_NESTING_DEPTH})`,
+      line: lineNumber,
+    });
+  }
   const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new ModelParseError({ message: "Empty condition parameter type", line: lineNumber });
+  }
   const lt = trimmed.indexOf("<");
+  const gt = trimmed.lastIndexOf(">");
   if (lt === -1) {
-    if (!trimmed) {
-      throw new ModelParseError({ message: "Empty condition parameter type", line: lineNumber });
+    if (gt !== -1 || !DSL_PARAM_TYPE_IDENT_RE.test(trimmed)) {
+      throw new ModelParseError({
+        message: `Malformed condition parameter type '${raw}'`,
+        line: lineNumber,
+      });
     }
     return { typeName: trimmed };
   }
-  const gt = trimmed.lastIndexOf(">");
-  if (gt <= lt) {
+  if (gt !== trimmed.length - 1 || gt <= lt) {
     throw new ModelParseError({
       message: `Malformed generic parameter type '${raw}'`,
       line: lineNumber,
@@ -290,7 +330,13 @@ function parseConditionParamType(raw: string, lineNumber: number): ConditionPara
   }
   const base = trimmed.slice(0, lt).trim();
   const inner = trimmed.slice(lt + 1, gt).trim();
-  return { typeName: base, genericTypes: [parseConditionParamType(inner, lineNumber)] };
+  if (!DSL_PARAM_TYPE_IDENT_RE.test(base) || !inner) {
+    throw new ModelParseError({
+      message: `Malformed generic parameter type '${raw}'`,
+      line: lineNumber,
+    });
+  }
+  return { typeName: base, genericTypes: [parseConditionParamType(inner, lineNumber, depth + 1)] };
 }
 
 function parseConditionBlock(block: string, lineNumber: number): ConditionDef {
@@ -313,7 +359,7 @@ function parseConditionBlock(block: string, lineNumber: number): ConditionDef {
     });
   }
 
-  const parameters: Record<string, ConditionParamType> = {};
+  const parameters = Object.create(null) as Record<string, ConditionParamType>;
   if (paramListStr.length > 0) {
     // Split on top-level commas (outside `<...>`)
     let depth = 0;
@@ -354,18 +400,21 @@ const updateBraceDepth = (line: string, depth: number): { readonly depth: number
   let d = depth;
   let sawOpen = false;
   let quote: "'" | '"' | undefined;
+  let inRawQuote = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
     if (quote !== undefined) {
-      if (ch === "\\") {
+      if (!inRawQuote && ch === "\\") {
         i++;
       } else if (ch === quote) {
         quote = undefined;
+        inRawQuote = false;
       }
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      inRawQuote = isRawStringQuoteAt(line, i);
       continue;
     }
     if (ch === "{") {
@@ -381,7 +430,7 @@ const updateBraceDepth = (line: string, depth: number): { readonly depth: number
 export function parseDsl(source: string): AuthModel {
   const rawLines = source.split(/\r?\n/);
   const types: { name: string; relations: RelationDef[] }[] = [];
-  const conditions: Record<string, ConditionDef> = {};
+  const conditions = Object.create(null) as Record<string, ConditionDef>;
   let currentType: { name: string; relations: RelationDef[] } | undefined;
   let inRelations = false;
 
@@ -674,7 +723,12 @@ const exprToOpenFgaJson = (e: UsersetExpr): OpenFgaUsersetJson => {
 const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-const openFgaJsonToExpr = (raw: unknown): UsersetExpr => {
+const openFgaJsonToExpr = (raw: unknown, depth = 0): UsersetExpr => {
+  if (depth > MAX_DSL_NESTING_DEPTH) {
+    throw new ModelParseError({
+      message: `OpenFGA JSON userset exceeds maximum nesting depth (${MAX_DSL_NESTING_DEPTH})`,
+    });
+  }
   if (!isPlainRecord(raw)) {
     throw new ModelParseError({ message: `Invalid OpenFGA JSON userset: expected object` });
   }
@@ -728,7 +782,7 @@ const openFgaJsonToExpr = (raw: unknown): UsersetExpr => {
         throw new ModelParseError({ message: "OpenFGA JSON 'union.child' must be a non-empty array" });
       }
       return u.union.child
-        .map(openFgaJsonToExpr)
+        .map((child) => openFgaJsonToExpr(child, depth + 1))
         .reduce((lhs, rhs) => ({ kind: "union", lhs, rhs }));
     case "intersection":
       if (
@@ -739,7 +793,7 @@ const openFgaJsonToExpr = (raw: unknown): UsersetExpr => {
         throw new ModelParseError({ message: "OpenFGA JSON 'intersection.child' must be a non-empty array" });
       }
       return u.intersection.child
-        .map(openFgaJsonToExpr)
+        .map((child) => openFgaJsonToExpr(child, depth + 1))
         .reduce((lhs, rhs) => ({ kind: "intersection", lhs, rhs }));
     case "difference":
       if (!isPlainRecord(u.difference) || u.difference.base === undefined || u.difference.subtract === undefined) {
@@ -747,8 +801,8 @@ const openFgaJsonToExpr = (raw: unknown): UsersetExpr => {
       }
       return {
         kind: "exclusion",
-        base: openFgaJsonToExpr(u.difference.base),
-        subtract: openFgaJsonToExpr(u.difference.subtract),
+        base: openFgaJsonToExpr(u.difference.base, depth + 1),
+        subtract: openFgaJsonToExpr(u.difference.subtract, depth + 1),
       };
     default:
       throw new ModelParseError({ message: `Unrecognized OpenFGA JSON userset` });
@@ -761,8 +815,11 @@ const fromFgaParamTypeName = (t: string): string =>
 
 export function toOpenFgaJson(model: AuthModel): OpenFgaAuthorizationModelJson {
   const type_definitions = model.types.map((td) => {
-    const relations: Record<string, OpenFgaUsersetJson> = {};
-    const metaRelations: Record<string, { directly_related_user_types: OpenFgaRelationReferenceJson[] }> = {};
+    const relations = Object.create(null) as Record<string, OpenFgaUsersetJson>;
+    const metaRelations = Object.create(null) as Record<
+      string,
+      { directly_related_user_types: OpenFgaRelationReferenceJson[] }
+    >;
     for (const rd of td.relations) {
       relations[rd.name] = exprToOpenFgaJson(rd.rewrite);
       metaRelations[rd.name] = {
@@ -790,16 +847,19 @@ export function toOpenFgaJson(model: AuthModel): OpenFgaAuthorizationModelJson {
     return { schema_version: "1.1", type_definitions };
   }
 
-  const conditions: Record<
+  const conditions = Object.create(null) as Record<
     string,
     {
       name: string;
       expression: string;
       parameters: Record<string, { type_name: string; generic_types?: { type_name: string }[] }>;
     }
-  > = {};
+  >;
   for (const [k, cond] of Object.entries(model.conditions)) {
-    const params: Record<string, { type_name: string; generic_types?: { type_name: string }[] }> = {};
+    const params = Object.create(null) as Record<
+      string,
+      { type_name: string; generic_types?: { type_name: string }[] }
+    >;
     for (const [pk, pt] of Object.entries(cond.parameters)) {
       params[pk] = {
         type_name: toFgaParamTypeName(pt.typeName),
@@ -852,7 +912,8 @@ export function fromOpenFgaJson(json: OpenFgaAuthorizationModelJson | unknown): 
           message: `Empty relation name on type '${rawTd.type}'`,
         });
       }
-      const metaEntry = rawMetaRels?.[relName];
+      const metaEntry =
+        rawMetaRels && Object.hasOwn(rawMetaRels, relName) ? rawMetaRels[relName] : undefined;
       let rawRefs: unknown[] = [];
       if (metaEntry !== undefined) {
         if (!isPlainRecord(metaEntry)) {
@@ -918,7 +979,12 @@ export function fromOpenFgaJson(json: OpenFgaAuthorizationModelJson | unknown): 
     return { types };
   }
 
-  const parseParamType = (rawPt: unknown, ctxLabel: string): ConditionParamType => {
+  const parseParamType = (rawPt: unknown, ctxLabel: string, depth = 0): ConditionParamType => {
+    if (depth > MAX_DSL_NESTING_DEPTH) {
+      throw new ModelParseError({
+        message: `Parameter type nesting for ${ctxLabel} exceeds maximum depth (${MAX_DSL_NESTING_DEPTH})`,
+      });
+    }
     if (!isPlainRecord(rawPt) || typeof rawPt.type_name !== "string" || !rawPt.type_name) {
       throw new ModelParseError({ message: `Invalid parameter type for ${ctxLabel}` });
     }
@@ -928,13 +994,15 @@ export function fromOpenFgaJson(json: OpenFgaAuthorizationModelJson | unknown): 
       }
       return {
         typeName: fromFgaParamTypeName(rawPt.type_name),
-        genericTypes: rawPt.generic_types.map((g, gi) => parseParamType(g, `${ctxLabel}[${gi}]`)),
+        genericTypes: rawPt.generic_types.map((g, gi) =>
+          parseParamType(g, `${ctxLabel}[${gi}]`, depth + 1),
+        ),
       };
     }
     return { typeName: fromFgaParamTypeName(rawPt.type_name) };
   };
 
-  const conditions: Record<string, ConditionDef> = {};
+  const conditions = Object.create(null) as Record<string, ConditionDef>;
   for (const [k, rawCond] of Object.entries(json.conditions)) {
     if (
       !isPlainRecord(rawCond) ||
@@ -952,7 +1020,7 @@ export function fromOpenFgaJson(json: OpenFgaAuthorizationModelJson | unknown): 
         message: `Invalid parameters for condition '${k}' in OpenFGA JSON`,
       });
     }
-    const parameters: Record<string, ConditionParamType> = {};
+    const parameters = Object.create(null) as Record<string, ConditionParamType>;
     for (const [pk, pt] of Object.entries((rawCond.parameters as Record<string, unknown>) ?? {})) {
       parameters[pk] = parseParamType(pt, `condition '${k}' parameter '${pk}'`);
     }
@@ -1167,7 +1235,7 @@ export function composeModularDsl(sources: readonly string[]): AuthModel {
   const typeMap = new Map<string, { name: string; relations: RelationDef[] }>();
   const orderedTypes: { name: string; relations: RelationDef[] }[] = [];
   const extensions: TypeDef[] = [];
-  const conditions: Record<string, ConditionDef> = {};
+  const conditions = Object.create(null) as Record<string, ConditionDef>;
 
   for (const src of sources) {
     const frag = parseModularFragment(src);
@@ -1183,7 +1251,7 @@ export function composeModularDsl(sources: readonly string[]): AuthModel {
     }
     extensions.push(...frag.extensions);
     for (const [k, cond] of Object.entries(frag.conditions)) {
-      if (k in conditions) {
+      if (Object.hasOwn(conditions, k)) {
         throw new ModelParseError({
           message: `Duplicate condition '${k}' across modular DSL files`,
         });

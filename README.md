@@ -93,7 +93,7 @@ To back the same client with Postgres instead of memory, replace `createWarded(a
 
 ## Integrate with Better Auth
 
-`@warded/better-auth` connects Better Auth's organization plugin to Warded. Organization creation, member additions and removals, role updates, team changes, and organization or team deletions trigger after-hooks that sync tuples in Postgres. For SCIM group sync or atomic domain-and-tuple writes inside one database transaction, call `syncBetterAuthEventInTx` inside your Drizzle transaction.
+`@warded/better-auth` connects Better Auth's organization plugin to Warded. Organization creation, member additions and removals, role updates, team changes, and organization or team deletions trigger after-hooks that sync tuples in Postgres. For SCIM group sync or atomic domain-and-tuple writes inside one database transaction, call `syncBetterAuthEventInTx` inside your Drizzle transaction (pass `readTuplesInTx` for `teamDeleted` and `scimGroupDeleted` so member tuples and `#member` grants are revoked atomically; handle `organizationDeleted` with `syncBetterAuthEvent` or an in-transaction tenant purge).
 
 ### 1. Wire Warded into Better Auth
 
@@ -438,7 +438,7 @@ pnpm lean:verify
 Three boundaries sit outside the Lean proof and are verified by tests in `pnpm test`:
 
 1. Lean-to-TypeScript refinement: [`packages/warded/test/differential.test.ts`](packages/warded/test/differential.test.ts) tests the TypeScript evaluator (`packages/warded/src/eval.ts`) against the compiled Lean binary (`warded-oracle`) on randomized cyclic, exclusion, wildcard, TTU, indexed, and conditional graphs, plus every valid assertion in OpenFGA's official `consolidated_1_1_tests.yaml` (153 suites) and `abac_tests.yaml` (34 suites).
-2. CEL parsing and execution: Lean parameterizes conditions over an abstract `CondEval` oracle; concrete CEL evaluation (`packages/warded/src/cel.ts`, enforcing AST depth, step budgets, null-prototype maps, private value brands, strict RFC 3339 timestamps, and a pure-TypeScript linear-time Thompson NFA matcher on `matches()` supporting standard RE2 literals, anchors `\A`/`\z`/`\b`/`\B`, classes, and `\xHH`/`\uHHHH` escapes while rejecting backreferences, lookarounds, inline flags, and unknown alphanumeric escapes) is tested by the 34 ABAC suites and unit tests.
+2. CEL parsing and execution: Lean parameterizes conditions over an abstract `CondEval` oracle; concrete CEL evaluation (`packages/warded/src/cel.ts`, enforcing persisted tuple-context precedence over request context, AST depth, step and regex work budgets, 16 KiB frozen JSON tuple condition contexts, null-prototype maps, structural map/list equality, strict CEL string escapes and raw strings `r'...'`, finite IEEE-754 numeric arithmetic, private value brands, strict RFC 3339 timestamps, and a linear-time Thompson NFA Warded regex subset over UTF-16 code units where `.` excludes `\n`/`\r`, `\d`/`\w`/`\s`/`\b` are ASCII-only, and POSIX classes, stacked/possessive quantifiers, backreferences, lookarounds, inline flags, and unknown alphanumeric escapes fail closed) is tested by the 34 ABAC suites and unit tests.
 3. Adapters and transport: Postgres migrations, atomic store delete, transactional rollbacks, and `FORCE ROW LEVEL SECURITY` (`@warded/pg`), HTTP/OIDC auth (`@warded/http`), Better Auth session scoping (`@warded/better-auth`), and CLI commands (`@warded/cli`) are verified by runtime integration tests.
 
 Read [`docs/LDD-SPEC.md`](docs/LDD-SPEC.md) for the complete theorem ledger and trust boundaries.

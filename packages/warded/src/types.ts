@@ -282,6 +282,182 @@ export const normalizeUserRef = (input: string | UserRef): UserRef | undefined =
   };
 };
 
+export const MAX_TUPLE_CONDITION_CONTEXT_BYTES = 16_384;
+export const MAX_CONDITION_CONTEXT_DEPTH = 16;
+
+const utf8Encoder = new TextEncoder();
+
+const isPlainObjectRecord = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
+
+type ConditionCloneResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly message: string };
+
+const cloneConditionValueImmutable = (
+  value: unknown,
+  depth: number,
+  ancestors: Set<object>,
+  budget: { approxBytes: number },
+): ConditionCloneResult<unknown> => {
+  if (value === null || typeof value === "boolean") {
+    budget.approxBytes += 5;
+    return { ok: true, value };
+  }
+  if (typeof value === "string") {
+    budget.approxBytes += value.length + 2;
+    if (budget.approxBytes > MAX_TUPLE_CONDITION_CONTEXT_BYTES * 2) {
+      return {
+        ok: false,
+        message: `Tuple condition context exceeds maximum size (${MAX_TUPLE_CONDITION_CONTEXT_BYTES} bytes)`,
+      };
+    }
+    return { ok: true, value };
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return { ok: false, message: "Tuple condition context numbers must be finite" };
+    }
+    budget.approxBytes += 16;
+    return { ok: true, value };
+  }
+  if (value instanceof Date) {
+    if (!Number.isFinite(value.getTime())) {
+      return { ok: false, message: "Tuple condition context contains an invalid Date" };
+    }
+    const iso = value.toISOString();
+    budget.approxBytes += iso.length + 2;
+    return { ok: true, value: iso };
+  }
+  if (Array.isArray(value)) {
+    if (depth >= MAX_CONDITION_CONTEXT_DEPTH) {
+      return {
+        ok: false,
+        message: `Tuple condition context exceeds maximum nesting depth (${MAX_CONDITION_CONTEXT_DEPTH})`,
+      };
+    }
+    if (ancestors.has(value)) {
+      return { ok: false, message: "Tuple condition context cannot contain circular references" };
+    }
+    ancestors.add(value);
+    const copy: unknown[] = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const el = value[i];
+      if (el === undefined) {
+        ancestors.delete(value);
+        return { ok: false, message: "Tuple condition context arrays cannot contain undefined" };
+      }
+      const cloned = cloneConditionValueImmutable(el, depth + 1, ancestors, budget);
+      if (!cloned.ok) {
+        ancestors.delete(value);
+        return cloned;
+      }
+      copy[i] = cloned.value;
+    }
+    ancestors.delete(value);
+    return { ok: true, value: Object.freeze(copy) };
+  }
+  if (isPlainObjectRecord(value)) {
+    if (depth >= MAX_CONDITION_CONTEXT_DEPTH) {
+      return {
+        ok: false,
+        message: `Tuple condition context exceeds maximum nesting depth (${MAX_CONDITION_CONTEXT_DEPTH})`,
+      };
+    }
+    if (ancestors.has(value)) {
+      return { ok: false, message: "Tuple condition context cannot contain circular references" };
+    }
+    ancestors.add(value);
+    const copy = Object.create(null) as Record<string, unknown>;
+    const entries = Object.entries(value);
+    for (let i = 0; i < entries.length; i++) {
+      const [k, v] = entries[i]!;
+      if (v === undefined) continue;
+      budget.approxBytes += k.length + 4;
+      if (budget.approxBytes > MAX_TUPLE_CONDITION_CONTEXT_BYTES * 2) {
+        ancestors.delete(value);
+        return {
+          ok: false,
+          message: `Tuple condition context exceeds maximum size (${MAX_TUPLE_CONDITION_CONTEXT_BYTES} bytes)`,
+        };
+      }
+      const cloned = cloneConditionValueImmutable(v, depth + 1, ancestors, budget);
+      if (!cloned.ok) {
+        ancestors.delete(value);
+        return cloned;
+      }
+      copy[k] = cloned.value;
+    }
+    ancestors.delete(value);
+    return { ok: true, value: Object.freeze(copy) };
+  }
+  return {
+    ok: false,
+    message: `Unsupported value type in tuple condition context (expected JSON value or Date)`,
+  };
+};
+
+/**
+ * Validate, deep-clone into null-prototype frozen records/arrays, and enforce size/depth bounds
+ * on a tuple `condition.context` map.
+ */
+export const validateConditionContext = (
+  raw: unknown,
+): ConditionCloneResult<Readonly<Record<string, unknown>>> => {
+  if (!isPlainObjectRecord(raw)) {
+    return { ok: false, message: "Tuple condition context must be a plain object" };
+  }
+  const cloned = cloneConditionValueImmutable(raw, 0, new Set(), { approxBytes: 0 });
+  if (!cloned.ok) return cloned;
+  const serialized = JSON.stringify(cloned.value);
+  const byteLength = utf8Encoder.encode(serialized).byteLength;
+  if (byteLength > MAX_TUPLE_CONDITION_CONTEXT_BYTES) {
+    return {
+      ok: false,
+      message: `Tuple condition context size (${byteLength} bytes) exceeds maximum (${MAX_TUPLE_CONDITION_CONTEXT_BYTES} bytes)`,
+    };
+  }
+  return { ok: true, value: cloned.value as Readonly<Record<string, unknown>> };
+};
+
+/**
+ * Deep-clone and transitively freeze a `Tuple` (including nested `condition.context`) so neither
+ * callers nor snapshot consumers can mutate stored tuples in place.
+ */
+export const freezeTupleImmutable = (t: Tuple): ConditionCloneResult<Tuple> => {
+  const object: ObjectRef = Object.freeze({ typeName: t.object.typeName, id: t.object.id });
+  const user: UserRef =
+    t.user.kind === "direct"
+      ? Object.freeze({
+          kind: "direct",
+          ref: Object.freeze({ typeName: t.user.ref.typeName, id: t.user.ref.id }),
+        })
+      : t.user.kind === "wildcard"
+        ? Object.freeze({ kind: "wildcard", typeName: t.user.typeName })
+        : Object.freeze({
+            kind: "userset",
+            object: Object.freeze({ typeName: t.user.object.typeName, id: t.user.object.id }),
+            relation: t.user.relation,
+          });
+  if (t.condition === undefined) {
+    return { ok: true, value: Object.freeze({ object, relation: t.relation, user }) };
+  }
+  if (typeof t.condition.name !== "string" || t.condition.name.length === 0) {
+    return { ok: false, message: "Tuple condition name must be a non-empty string" };
+  }
+  if (t.condition.context !== undefined) {
+    const validatedCtx = validateConditionContext(t.condition.context);
+    if (!validatedCtx.ok) return validatedCtx;
+    const condition = Object.freeze({ name: t.condition.name, context: validatedCtx.value });
+    return { ok: true, value: Object.freeze({ object, relation: t.relation, user, condition }) };
+  }
+  const condition = Object.freeze({ name: t.condition.name });
+  return { ok: true, value: Object.freeze({ object, relation: t.relation, user, condition }) };
+};
+
 export const normalizeTuple = (input: TupleInput): Tuple | undefined => {
   const object = normalizeObjectRef(input.object);
   const user = normalizeUserRef(input.user);
@@ -290,7 +466,26 @@ export const normalizeTuple = (input: TupleInput): Tuple | undefined => {
     if (typeof input.condition.name !== "string" || input.condition.name.length === 0) {
       return undefined;
     }
-    return { object, relation: input.relation, user, condition: input.condition };
+    const frozen = freezeTupleImmutable({
+      object,
+      relation: input.relation,
+      user,
+      condition: input.condition,
+    });
+    return frozen.ok ? frozen.value : undefined;
   }
-  return { object, relation: input.relation, user };
+  return Object.freeze({
+    object: Object.freeze(object),
+    relation: input.relation,
+    user:
+      user.kind === "direct"
+        ? Object.freeze({ kind: "direct", ref: Object.freeze(user.ref) })
+        : user.kind === "wildcard"
+          ? Object.freeze({ kind: "wildcard", typeName: user.typeName })
+          : Object.freeze({
+              kind: "userset",
+              object: Object.freeze(user.object),
+              relation: user.relation,
+            }),
+  });
 };

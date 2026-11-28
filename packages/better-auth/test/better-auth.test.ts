@@ -16,6 +16,7 @@ import {
   assertSessionPermission,
   BETTER_AUTH_DEFAULT_MODEL,
   betterAuthEntities,
+  checkSessionPermission,
   createEffectWardedAdapter,
   createEffectWardedSync,
   createOrganizationSyncHooks,
@@ -931,5 +932,207 @@ describe("@warded/better-auth", () => {
       expect((apiErr.cause as Error)?.message).toBe("internal database outage");
       expect(reportedErrors.length).toBe(3);
     }
+  });
+
+  test("fails closed on team/SCIM group deletion without reader, supports transactional cascade, and routes helper errors", async () => {
+    const { user, organization: orgEntity, group, team } = betterAuthEntities;
+    const document = entity("document", {
+      viewer: r.direct(user, team.member, group.member),
+    });
+    const appModel = extendModel(BETTER_AUTH_DEFAULT_MODEL, { document });
+
+    // 1. teamDeleted and scimGroupDeleted fail closed without readTuples (and invoke onSyncError)
+    const syncErrKinds: string[] = [];
+    const noReaderOpts = {
+      writeTuples: async () => ({ consistencyToken: 1 }),
+      onSyncError: async (ev: { readonly kind: string }) => {
+        syncErrKinds.push(ev.kind);
+      },
+    };
+    await expect(
+      syncBetterAuthEvent({ kind: "teamDeleted", organizationId: "org1", teamId: "t1" }, noReaderOpts),
+    ).rejects.toBeInstanceOf(WardedValidationError);
+    await expect(
+      syncBetterAuthEvent(
+        { kind: "scimGroupDeleted", organizationId: "org1", groupId: "g1" },
+        noReaderOpts,
+      ),
+    ).rejects.toBeInstanceOf(WardedValidationError);
+    expect(syncErrKinds).toEqual(["teamDeleted", "scimGroupDeleted"]);
+
+    // 2. syncBetterAuthEventInTx rejects teamDeleted / scimGroupDeleted when readTuplesInTx is omitted
+    for (const ev of [
+      { kind: "teamDeleted" as const, organizationId: "org1", teamId: "t1" },
+      { kind: "scimGroupDeleted" as const, organizationId: "org1", groupId: "g1" },
+    ]) {
+      const exit = await Effect.runPromise(
+        Effect.exit(syncBetterAuthEventInTx(ev, () => Effect.succeed({ version: 1 }))),
+      );
+      expect(exit._tag).toBe("Failure");
+    }
+
+    // 3. syncBetterAuthEventInTx with readTuplesInTx revokes org link, members, and #member grants
+    const svc = await Effect.runPromise(
+      Effect.gen(function* () {
+        return yield* Warded;
+      }).pipe(Effect.provide(WardedMemoryLive)),
+    );
+    await Effect.runPromise(svc.setModel("org1", appModel));
+    await Effect.runPromise(
+      svc.write({
+        tenantId: "org1",
+        writes: [
+          { user: "organization:org1", relation: "organization", object: "group:scim1" },
+          { user: "user:alice", relation: "member", object: "group:scim1" },
+          { user: "group:scim1#member", relation: "viewer", object: "document:secret" },
+        ],
+      }),
+    );
+    expect(
+      (
+        await Effect.runPromise(
+          svc.check({
+            tenantId: "org1",
+            user: "user:alice",
+            relation: "viewer",
+            object: "document:secret",
+          }),
+        )
+      ).allowed,
+    ).toBe(true);
+
+    await Effect.runPromise(
+      syncBetterAuthEventInTx(
+        { kind: "scimGroupDeleted", organizationId: "org1", groupId: "scim1" },
+        (tenantId, batch) =>
+          Effect.map(
+            svc.write({
+              tenantId,
+              writes: batch.writes ?? [],
+              deletes: batch.deletes ?? [],
+            }),
+            (r) => ({ version: r.consistencyToken }),
+          ),
+        { readTuplesInTx: (req) => svc.read(req) },
+      ),
+    );
+    expect(
+      (
+        await Effect.runPromise(
+          svc.check({
+            tenantId: "org1",
+            user: "user:alice",
+            relation: "viewer",
+            object: "document:secret",
+          }),
+        )
+      ).allowed,
+    ).toBe(false);
+    expect((await Effect.runPromise(svc.read({ tenantId: "org1" }))).tuples).toEqual([]);
+
+    // 4. checkSessionPermission and createWardedBetterAuth().listObjects route resolveTenantId throws through onError
+    const helperErrors: unknown[] = [];
+    const session = { user: { id: "u1" }, session: { activeOrganizationId: "org1" } };
+    try {
+      await checkSessionPermission(
+        {
+          writeTuples: async () => ({ consistencyToken: 1 }),
+          check: async () => ({ allowed: true, outcome: "allowed", consistencyToken: 1, cached: false }),
+          resolveTenantId: () => {
+            throw new Error("tenant resolver exploded");
+          },
+          onError: (err) => helperErrors.push(err),
+        },
+        session,
+        { relation: "viewer", object: "document:1" },
+      );
+      expect.unreachable("expected APIError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(APIError);
+      expect((err as APIError).body?.message).toBe("Authorization check failed");
+      expect(((err as APIError).cause as Error)?.message).toBe("tenant resolver exploded");
+    }
+    expect(helperErrors.length).toBe(1);
+
+    const wardedClient = {
+      model: appModel,
+      write: async () => ({ consistencyToken: 1 }),
+      read: async () => ({ tuples: [] }),
+      check: async () => ({ allowed: true, outcome: "allowed" as const, consistencyToken: 1, cached: false }),
+      allowed: async () => ({ allowed: true, outcome: "allowed" as const, consistencyToken: 1, cached: false }),
+      batchCheck: async () => ({ results: {}, consistencyToken: 1 }),
+      listObjects: async () => ({ objects: [], consistencyToken: 1 }),
+      listUsers: async () => ({ users: [], consistencyToken: 1 }),
+      expand: async () => ({ tree: { kind: "leaf" as const, users: [] }, consistencyToken: 1 }),
+      setModel: async () => ({ id: "m1", tenantId: "org1", model: appModel, createdAt: "" }),
+      getModel: async () => undefined,
+      dispose: async () => {},
+    };
+    const bridge = createWardedBetterAuth(wardedClient as never, {
+      resolveTenantId: () => {
+        throw new Error("bridge tenant exploded");
+      },
+      onError: (err) => helperErrors.push(err),
+    });
+    try {
+      await bridge.listObjects(session, document.viewer);
+      expect.unreachable("expected APIError");
+    } catch (err) {
+      expect(err).toBeInstanceOf(APIError);
+      expect((err as APIError).body?.message).toBe("Authorization check failed");
+      expect(((err as APIError).cause as Error)?.message).toBe("bridge tenant exploded");
+    }
+    expect(helperErrors.length).toBe(2);
+
+    // 5. wardedBatchCheck fails fast on missing batchCheck/check BEFORE authorizeTenant/resolveContext
+    let scopeOrContextCalls = 0;
+    const noCbData: Record<string, unknown[]> = {
+      user: [],
+      session: [],
+      account: [],
+      verification: [],
+      organization: [],
+      member: [],
+      invitation: [],
+      team: [],
+      teamMember: [],
+    };
+    const noCbAuth = betterAuth({
+      baseURL: "http://localhost:3000",
+      secret: "warded-nocb-test-secret-0123456789",
+      database: memoryAdapter(noCbData),
+      emailAndPassword: { enabled: true },
+      plugins: [
+        organization(),
+        wardedBetterAuthPlugin({
+          writeTuples: async () => ({ consistencyToken: 1 }),
+          authorizeTenant: async () => {
+            scopeOrContextCalls++;
+            return true;
+          },
+          resolveContext: async () => {
+            scopeOrContextCalls++;
+            return {};
+          },
+        }),
+      ],
+    });
+    const noCbSignUp = await noCbAuth.api.signUpEmail({
+      body: { email: "nocb@test.dev", password: "password123!", name: "NoCb" },
+      returnHeaders: true,
+    });
+    const noCbHeaders = new Headers({
+      cookie: noCbSignUp.headers.get("set-cookie")?.split(";")[0] ?? "",
+    });
+    await expect(
+      noCbAuth.api.wardedBatchCheck({
+        headers: noCbHeaders,
+        body: {
+          tenantId: "other-org",
+          checks: [{ correlationId: "c1", relation: "viewer", object: "document:1" }],
+        },
+      }),
+    ).rejects.toBeInstanceOf(APIError);
+    expect(scopeOrContextCalls).toBe(0);
   });
 });

@@ -91,7 +91,8 @@ const { data: listed } = await authClient.authz.listObjects(document.viewer);
 
 - `POST /warded/check`, `POST /warded/batch-check` (max 100 items), and `POST /warded/list-objects` scope queries strictly to `session.session.activeOrganizationId`. Explicit `tenantId` overrides return `403 Forbidden` unless you supply an `authorizeTenant(session, tenantId)` callback.
 - Client-supplied `contextualTuples` and `context` keys are rejected with `403 Forbidden` by default. Supply server-trusted CEL context with `resolveContext` or opt in to specific non-privileged keys with `allowClientContextKeys`.
-- For SCIM group sync or atomic domain-and-tuple writes, call `syncBetterAuthEventInTx` inside your Drizzle transaction.
+- Organization, team, and SCIM group deletion fail closed when tuple enumeration is unavailable: `afterDeleteOrganization` / `organizationDeleted` requires `readTuples` or `onDeleteOrganizationCleanup` (automatically wired by `createWardedBetterAuth` and `createEffectWardedAdapter`), and `afterDeleteTeam` / `teamDeleted` / `scimGroupDeleted` requires `readTuples` so member tuples and `#member` userset grants cannot outlive deletion.
+- For SCIM group sync or atomic domain-and-tuple writes, call `syncBetterAuthEventInTx` inside your Drizzle transaction. Pass `options.readTuplesInTx` when applying `teamDeleted` or `scimGroupDeleted` so dependent member and `#member` tuples are enumerated and revoked atomically inside the same transaction (omitting `readTuplesInTx`, or passing `organizationDeleted`, fails closed with `WardedValidationError`).
 
 Full documentation: [github.com/lucasacoutinho/warded](https://github.com/lucasacoutinho/warded).
 

@@ -67,8 +67,10 @@ export interface WardedBetterAuthOptions extends RoleMappingOptions {
    */
   readonly writeTuples: (request: WriteRequest) => Promise<{ readonly consistencyToken: number }>;
   /**
-   * Optional tuple reader used by `afterDeleteOrganization` and `afterDeleteTeam`
-   * to revoke all remaining tuples attached to the deleted entity.
+   * Tuple reader required by `afterDeleteOrganization` (unless `onDeleteOrganizationCleanup`
+   * is provided), `afterDeleteTeam`, and `syncBetterAuthEvent` on `organizationDeleted`,
+   * `teamDeleted`, and `scimGroupDeleted` to revoke all remaining member tuples and `#member`
+   * userset grants attached to the deleted entity.
    */
   readonly readTuples?: (
     request: ReadRequest,
@@ -234,6 +236,70 @@ const dedupeTupleInputs = (tuples: readonly TupleInput[]): TupleInput[] => {
   return out;
 };
 
+const readEntityCascadeDeletes = async (
+  readTuples: NonNullable<WardedBetterAuthOptions["readTuples"]>,
+  tenantId: string,
+  entityRef: string,
+  memberRelation: string,
+): Promise<TupleInput[]> => [
+  ...(await readAllMatchingTuples(readTuples, { tenantId, object: entityRef })),
+  ...(await readAllMatchingTuples(readTuples, {
+    tenantId,
+    user: `${entityRef}#${memberRelation}`,
+  })),
+];
+
+const readAllMatchingTuplesEffect = <E, R>(
+  readTuplesInTx: (
+    request: ReadRequest,
+  ) => Effect.Effect<{ readonly tuples: readonly Tuple[]; readonly continuationToken?: string }, E, R>,
+  baseReq: Omit<ReadRequest, "continuationToken" | "pageSize">,
+): Effect.Effect<
+  Array<{ readonly user: string; readonly relation: string; readonly object: string }>,
+  E,
+  R
+> =>
+  Effect.gen(function* () {
+    const out: Array<{ readonly user: string; readonly relation: string; readonly object: string }> = [];
+    let token: string | undefined;
+    do {
+      const page = yield* readTuplesInTx({
+        ...baseReq,
+        pageSize: 200,
+        ...(token !== undefined ? { continuationToken: token } : {}),
+      });
+      for (const t of page.tuples) {
+        out.push({
+          user: formatUserRef(t.user),
+          relation: t.relation,
+          object: formatObjectRef(t.object),
+        });
+      }
+      token = page.continuationToken;
+    } while (token !== undefined);
+    return out;
+  });
+
+const readEntityCascadeDeletesEffect = <E, R>(
+  readTuplesInTx: (
+    request: ReadRequest,
+  ) => Effect.Effect<{ readonly tuples: readonly Tuple[]; readonly continuationToken?: string }, E, R>,
+  tenantId: string,
+  entityRef: string,
+  memberRelation: string,
+): Effect.Effect<TupleInput[], E, R> =>
+  Effect.gen(function* () {
+    const onEntity = yield* readAllMatchingTuplesEffect(readTuplesInTx, {
+      tenantId,
+      object: entityRef,
+    });
+    const viaMembers = yield* readAllMatchingTuplesEffect(readTuplesInTx, {
+      tenantId,
+      user: `${entityRef}#${memberRelation}`,
+    });
+    return [...onEntity, ...viaMembers];
+  });
+
 const cleanupDeletedOrganization = async (
   organizationId: string,
   options: WardedBetterAuthOptions,
@@ -272,44 +338,37 @@ const cleanupDeletedOrganization = async (
     user: orgRef,
   });
   const childDeletes: TupleInput[] = [];
-  const teamPrefix = `${cfg.teamType}:`;
-  const groupPrefix = `${cfg.groupType}:`;
-  const seenTeams = new Set<string>();
-  const seenGroups = new Set<string>();
+  const childKinds = [
+    {
+      orgRelation: cfg.teamOrganizationRelation,
+      prefix: `${cfg.teamType}:`,
+      memberRelation: cfg.teamMemberRelation,
+      seen: new Set<string>(),
+    },
+    {
+      orgRelation: cfg.groupOrganizationRelation,
+      prefix: `${cfg.groupType}:`,
+      memberRelation: cfg.groupMemberRelation,
+      seen: new Set<string>(),
+    },
+  ];
   for (const tuple of fromOrg) {
-    if (
-      tuple.relation === cfg.teamOrganizationRelation &&
-      tuple.object.startsWith(teamPrefix) &&
-      !seenTeams.has(tuple.object)
-    ) {
-      seenTeams.add(tuple.object);
-      childDeletes.push(
-        ...(await readAllMatchingTuples(options.readTuples, {
-          tenantId,
-          object: tuple.object,
-        })),
-        ...(await readAllMatchingTuples(options.readTuples, {
-          tenantId,
-          user: `${tuple.object}#${cfg.teamMemberRelation}`,
-        })),
-      );
-    }
-    if (
-      tuple.relation === cfg.groupOrganizationRelation &&
-      tuple.object.startsWith(groupPrefix) &&
-      !seenGroups.has(tuple.object)
-    ) {
-      seenGroups.add(tuple.object);
-      childDeletes.push(
-        ...(await readAllMatchingTuples(options.readTuples, {
-          tenantId,
-          object: tuple.object,
-        })),
-        ...(await readAllMatchingTuples(options.readTuples, {
-          tenantId,
-          user: `${tuple.object}#${cfg.groupMemberRelation}`,
-        })),
-      );
+    for (const kind of childKinds) {
+      if (
+        tuple.relation === kind.orgRelation &&
+        tuple.object.startsWith(kind.prefix) &&
+        !kind.seen.has(tuple.object)
+      ) {
+        kind.seen.add(tuple.object);
+        childDeletes.push(
+          ...(await readEntityCascadeDeletes(
+            options.readTuples,
+            tenantId,
+            tuple.object,
+            kind.memberRelation,
+          )),
+        );
+      }
     }
   }
   const deletes = dedupeTupleInputs([...onOrg, ...fromOrg, ...childDeletes]);
@@ -329,27 +388,26 @@ export const syncBetterAuthEvent = async (
     }
     const delta = mapBetterAuthEventToDelta(event, options);
     if (event.kind === "teamDeleted" || event.kind === "scimGroupDeleted") {
-      const cfg = resolveMappingConfig(options);
-      const allDeletes: TupleInput[] = [...delta.deletes];
-      if (options.readTuples) {
-        const ref =
-          event.kind === "teamDeleted"
-            ? `${cfg.teamType}:${event.teamId}`
-            : `${cfg.groupType}:${event.groupId}`;
-        const memberRel =
-          event.kind === "teamDeleted" ? cfg.teamMemberRelation : cfg.groupMemberRelation;
-        allDeletes.push(
-          ...(await readAllMatchingTuples(options.readTuples, {
-            tenantId: delta.tenantId,
-            object: ref,
-          })),
-          ...(await readAllMatchingTuples(options.readTuples, {
-            tenantId: delta.tenantId,
-            user: `${ref}#${memberRel}`,
-          })),
-        );
+      if (!options.readTuples) {
+        throw new WardedValidationError({
+          code: 2000,
+          message: `Cannot clean up deleted ${event.kind === "teamDeleted" ? "team" : "SCIM group"} without 'readTuples' to revoke member tuples and userset grants`,
+        });
       }
-      const deletes = dedupeTupleInputs(allDeletes);
+      const cfg = resolveMappingConfig(options);
+      const ref =
+        event.kind === "teamDeleted"
+          ? `${cfg.teamType}:${event.teamId}`
+          : `${cfg.groupType}:${event.groupId}`;
+      const memberRel =
+        event.kind === "teamDeleted" ? cfg.teamMemberRelation : cfg.groupMemberRelation;
+      const cascaded = await readEntityCascadeDeletes(
+        options.readTuples,
+        delta.tenantId,
+        ref,
+        memberRel,
+      );
+      const deletes = dedupeTupleInputs([...delta.deletes, ...cascaded]);
       if (deletes.length === 0) return undefined;
       return options.writeTuples({ tenantId: delta.tenantId, deletes });
     }
@@ -371,9 +429,13 @@ export const syncBetterAuthEvent = async (
  * and execute it inside an Effect transaction callback (e.g. `@warded/pg`'s `mutateTuplesInTx`),
  * so domain table writes and authorization tuple updates commit or roll back atomically.
  *
- * Note: `organizationDeleted` cannot be represented as a static tuple delta because it
- * requires enumerating/purging tenant or child-entity tuples; use `syncBetterAuthEvent`
- * or purge the tenant directly inside your transaction.
+ * Deletion contracts:
+ * - `organizationDeleted` cannot be represented as a static tuple delta because it requires
+ *   purging tenant or child-entity tuples; use `syncBetterAuthEvent` or purge the tenant
+ *   directly inside your transaction.
+ * - `teamDeleted` and `scimGroupDeleted` require `options.readTuplesInTx` so existing member
+ *   tuples and `#member` userset grants are enumerated and revoked atomically inside the
+ *   transaction; omitting `readTuplesInTx` fails closed with `WardedValidationError`.
  */
 export const syncBetterAuthEventInTx = <E, R>(
   event: BetterAuthOrgEvent,
@@ -383,6 +445,9 @@ export const syncBetterAuthEventInTx = <E, R>(
   ) => Effect.Effect<{ readonly version: number }, E, R>,
   options?: RoleMappingOptions & {
     readonly resolveTenantId?: (organizationId: string) => string;
+    readonly readTuplesInTx?: (
+      request: ReadRequest,
+    ) => Effect.Effect<{ readonly tuples: readonly Tuple[]; readonly continuationToken?: string }, E, R>;
   },
 ): Effect.Effect<{ readonly consistencyToken: number } | undefined, E | WardedValidationError, R> =>
   Effect.gen(function* () {
@@ -396,7 +461,32 @@ export const syncBetterAuthEventInTx = <E, R>(
       );
     }
     const delta = mapBetterAuthEventToDelta(event, options);
-    if (delta.writes.length === 0 && delta.deletes.length === 0) {
+    let rawDeletes: readonly TupleInput[] = delta.deletes;
+    if (event.kind === "teamDeleted" || event.kind === "scimGroupDeleted") {
+      if (!options?.readTuplesInTx) {
+        return yield* Effect.fail(
+          new WardedValidationError({
+            code: 2000,
+            message: `${event.kind} requires enumerating member tuples and #member userset grants; pass options.readTuplesInTx to revoke atomically inside the transaction, or use syncBetterAuthEvent with readTuples`,
+          }),
+        );
+      }
+      const cfg = resolveMappingConfig(options);
+      const ref =
+        event.kind === "teamDeleted"
+          ? `${cfg.teamType}:${event.teamId}`
+          : `${cfg.groupType}:${event.groupId}`;
+      const memberRel =
+        event.kind === "teamDeleted" ? cfg.teamMemberRelation : cfg.groupMemberRelation;
+      const cascaded = yield* readEntityCascadeDeletesEffect(
+        options.readTuplesInTx,
+        delta.tenantId,
+        ref,
+        memberRel,
+      );
+      rawDeletes = dedupeTupleInputs([...delta.deletes, ...cascaded]);
+    }
+    if (delta.writes.length === 0 && rawDeletes.length === 0) {
       return undefined;
     }
     const writes: Tuple[] = [];
@@ -410,7 +500,7 @@ export const syncBetterAuthEventInTx = <E, R>(
       writes.push(t);
     }
     const deletes: Tuple[] = [];
-    for (const d of delta.deletes) {
+    for (const d of rawDeletes) {
       const t = normalizeTuple(d);
       if (!t) {
         return yield* Effect.fail(
@@ -727,9 +817,9 @@ export async function checkSessionPermission(
       message: "Warded Better Auth plugin requires 'check' callback for permission checks",
     });
   }
-  const { userId, tenantId } = resolveTrustedServerScope(options, session, params.tenantId);
-  const cfg = resolveMappingConfig(options);
   try {
+    const { userId, tenantId } = resolveTrustedServerScope(options, session, params.tenantId);
+    const cfg = resolveMappingConfig(options);
     return await options.check({
       tenantId,
       user: `${cfg.userType}:${userId}`,
@@ -970,6 +1060,11 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
           body: Schema.toStandardSchemaV1(WardedBatchCheckBodySchema),
         },
         async (ctx) => {
+          if (!options.batchCheck && !options.check) {
+            throw new APIError("INTERNAL_SERVER_ERROR", {
+              message: "Warded Better Auth plugin requires 'batchCheck' or 'check' callback",
+            });
+          }
           const session = ctx.context.session as SessionLike;
           if (ctx.body.checks.length > MAX_BETTER_AUTH_BATCH_CHECK_SIZE) {
             throw new APIError("BAD_REQUEST", {
@@ -1050,12 +1145,7 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
             }
           }
 
-          const checkFn = options.check;
-          if (!checkFn) {
-            throw new APIError("INTERNAL_SERVER_ERROR", {
-              message: "Warded Better Auth plugin requires 'batchCheck' or 'check' callback",
-            });
-          }
+          const checkFn = options.check!;
 
           const results = Object.create(null) as Record<string, boolean>;
           const details = Object.create(null) as Record<string, BatchCheckSingleResult>;
@@ -1273,8 +1363,8 @@ export function createWardedBetterAuth<M extends TypedAuthModel<any, any>>(
       const contextualTuples = isEntityRelationHandle(targetOrParams)
         ? opts?.contextualTuples
         : targetOrParams.contextualTuples;
-      const { userId, tenantId } = resolveTrustedServerScope(adapter, session, explicitTenantId);
       try {
+        const { userId, tenantId } = resolveTrustedServerScope(adapter, session, explicitTenantId);
         return await adapter.listObjects!({
           tenantId,
           user: `${cfg.userType}:${userId}`,
