@@ -88,12 +88,15 @@ export type {
   ConditionBinding,
   ConditionBuilder,
   ConditionHandle,
+  ConditionParamMap,
   ConditionTemplate,
   ContextFor,
+  DirectRestrictionSpec,
   EntityHandle,
   EntityInstance,
   EntityRelationHandle,
   EntityWildcardHandle,
+  NormalizeModelInput,
   ObjectRelationInstance,
   ObjectRelationTarget,
   ReachableConditions,
@@ -109,12 +112,20 @@ export type {
   SchemaUserFilterInput,
   SchemaUserInput,
   SchemaWriteTuple,
+  TtuRefSpec,
   TypedGrantTuple,
   TypedObjectInput,
   TypedRevokeTuple,
   UserRefForFilter,
   WardedSchema,
 } from "./schema.ts";
+
+export type {
+  CelParamProxy,
+  InferParamRecord,
+  InferParamTsType,
+  ParamTypeSpec,
+} from "./cel-builder.ts";
 
 export type {
   AssertionsStoreBackend,

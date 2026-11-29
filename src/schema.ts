@@ -199,10 +199,14 @@ export type ConditionsInputMap = Readonly<Record<string, ConditionEntryInput>>;
 
 export type ConditionParamMap = Readonly<Record<string, Readonly<Record<string, unknown>>>>;
 
+type ExpandParamRecord<P extends Readonly<Record<string, ParamTypeSpec<any, any>>>> = {
+  readonly [K in keyof P]: P[K] extends ParamTypeSpec<infer Ts, any> ? Ts : unknown;
+};
+
 type ExtractConditionInputParams<E> = E extends ConditionTemplate<infer P>
-  ? InferParamRecord<P>
+  ? ExpandParamRecord<P>
   : E extends ConditionBuilder<any, infer P>
-    ? InferParamRecord<P>
+    ? ExpandParamRecord<P>
     : Record<string, unknown>;
 
 type NormalizeConditionsInput<TConds extends ConditionsInputMap> = {
