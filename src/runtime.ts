@@ -1,5 +1,5 @@
-import { CheckCache } from "./cache.ts";
-import { createConditionEvaluator } from "./cel.ts";
+import { CheckCache, encodeReachableContextKey } from "./cache.ts";
+import { alwaysSatisfiedCondEval, createConditionEvaluator } from "./cel.ts";
 import { parseDsl, validateModel } from "./dsl.ts";
 import {
   AbortedError,
@@ -16,10 +16,13 @@ import {
   checkStrictAsync,
   checkStrictWithIndex,
   collectReverseReachableObjects,
+  compileModel,
   DEFAULT_MAX_DEPTH,
   evalCheckWithIndex,
   expandStrict,
   expandWithIndex,
+  getActiveReachableContextKeys,
+  getCompiledRelation,
   getOrBuildTupleIndex,
   listObjectsStrict,
   listObjectsStrictWithIndex,
@@ -27,6 +30,7 @@ import {
   listUsersStrictWithIndex,
   validateListObjectsInputs,
   validateTupleAgainstModel,
+  type ReadonlyTupleIndex,
 } from "./eval.ts";
 import {
   normalizeUserFilterInput,
@@ -322,6 +326,18 @@ const rethrowEvalError = (e: unknown): never => {
 const hasRuntimeContext = (ctx?: Readonly<Record<string, unknown>>): boolean =>
   ctx !== undefined && Object.keys(ctx).length > 0;
 
+const resolveContextCacheKey = (
+  model: AuthModel,
+  objectType: string,
+  relation: string,
+  context?: Readonly<Record<string, unknown>>,
+  index?: ReadonlyTupleIndex,
+): string | undefined => {
+  const keys = getActiveReachableContextKeys(model, index, objectType, relation);
+  if (keys === undefined) return undefined;
+  return encodeReachableContextKey(keys, context);
+};
+
 interface PreparedCheckRequest {
   readonly tenantId: string;
   readonly user: UserRef;
@@ -334,7 +350,7 @@ interface PreparedCheckRequest {
   readonly modelId?: string;
   readonly minConsistencyToken?: number;
   readonly maxDepth: number;
-  readonly canCache: boolean;
+  readonly canCacheBase: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -360,21 +376,21 @@ const prepareCheckRequest = (req: CheckRequest): PreparedCheckRequest => {
   const contextual = parseTupleInputs(req.contextualTuples, 2027, "contextual tuple");
   const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
   const bypassCache = req.consistency === "HIGHER_CONSISTENCY";
-  const canCache = !bypassCache && contextual.length === 0 && !hasRuntimeContext(req.context);
+  const canCacheBase = !bypassCache && contextual.length === 0;
   return {
     tenantId: req.tenantId,
     user,
     object,
     relation: req.relation,
-    userRaw: formatUserRef(user),
-    objectRaw: formatObjectRef(object),
+    userRaw: typeof req.user === "string" ? req.user : formatUserRef(user),
+    objectRaw: typeof req.object === "string" ? req.object : formatObjectRef(object),
     contextual,
     ...(req.context !== undefined ? { context: req.context } : {}),
     ...(req.modelId !== undefined ? { modelId: req.modelId } : {}),
     ...(req.minConsistencyToken !== undefined ? { minConsistencyToken: req.minConsistencyToken } : {}),
     ...(req.signal !== undefined ? { signal: req.signal } : {}),
     maxDepth,
-    canCache,
+    canCacheBase,
   };
 };
 
@@ -475,8 +491,9 @@ export function createEngine(options?: {
     prepared: PreparedCheckRequest,
     modelId: string,
     version: number,
+    contextKey: string | undefined,
   ): CheckResponse | undefined => {
-    if (!prepared.canCache) return undefined;
+    if (!prepared.canCacheBase || contextKey === undefined) return undefined;
     const hit = cache.lookupRaw(
       prepared.tenantId,
       modelId,
@@ -486,6 +503,7 @@ export function createEngine(options?: {
       prepared.maxDepth,
       version,
       prepared.minConsistencyToken ?? 0,
+      contextKey,
     );
     if (!hit) return undefined;
     return {
@@ -501,19 +519,25 @@ export function createEngine(options?: {
     modelId: string,
     version: number,
     res: { readonly allowed: boolean; readonly outcome: CheckOutcome },
+    contextKey: string | undefined,
   ): void => {
-    if (!prepared.canCache) return;
-    cache.putRaw(prepared.userRaw, prepared.objectRaw, {
-      tenantId: prepared.tenantId,
-      modelId,
-      user: prepared.user,
-      object: prepared.object,
-      relation: prepared.relation,
-      maxDepth: prepared.maxDepth,
-      version,
-      outcome: res.outcome,
-      allowed: res.allowed,
-    });
+    if (!prepared.canCacheBase || contextKey === undefined) return;
+    cache.putRaw(
+      prepared.userRaw,
+      prepared.objectRaw,
+      {
+        tenantId: prepared.tenantId,
+        modelId,
+        user: prepared.user,
+        object: prepared.object,
+        relation: prepared.relation,
+        maxDepth: prepared.maxDepth,
+        version,
+        outcome: res.outcome,
+        allowed: res.allowed,
+      },
+      contextKey,
+    );
   };
 
   const finalizeRemoteCheck = async (
@@ -522,6 +546,7 @@ export function createEngine(options?: {
     indexed: { readonly allowed: boolean; readonly outcome: CheckOutcome },
     baseVersion: number,
     readOutsideInitialSnapshot: boolean,
+    contextKey: string | undefined,
   ): Promise<CheckResponse> => {
     let finalRes: { readonly allowed: boolean; readonly outcome: CheckOutcome } = indexed;
     let finalVersion = baseVersion;
@@ -550,7 +575,7 @@ export function createEngine(options?: {
     }
 
     verifyMinConsistency(finalVersion, prepared.minConsistencyToken);
-    storeCachedVerdict(prepared, modelRecord.id, finalVersion, finalRes);
+    storeCachedVerdict(prepared, modelRecord.id, finalVersion, finalRes, contextKey);
     return {
       allowed: finalRes.allowed,
       outcome: finalRes.outcome,
@@ -560,28 +585,131 @@ export function createEngine(options?: {
   };
 
   const check = async (req: CheckRequest): Promise<CheckResponse> => {
-    const prepared = prepareCheckRequest(req);
-
-    // 1. Zero-yield in-memory fast path
+    // 1. Zero-yield in-memory fast path (zero ref parsing on cache hit)
     if (tupleStore.getSnapshotIndexSync && modelStore.getModelSync) {
-      const modelRecord = modelStore.getModelSync(prepared.tenantId, prepared.modelId);
-      if (!modelRecord) throw modelNotFoundError(prepared.tenantId, prepared.modelId);
-      const { index, version } = tupleStore.getSnapshotIndexSync(prepared.tenantId);
-      verifyMinConsistency(version, prepared.minConsistencyToken);
-      const hit = lookupCachedVerdict(prepared, modelRecord.id, version);
-      if (hit) return hit;
+      assertSignal(req.signal);
+      const minToken = req.minConsistencyToken;
+      if (minToken !== undefined && (!Number.isSafeInteger(minToken) || minToken < 0)) {
+        throw new WardedValidationError({
+          code: 2000,
+          message: `Invalid minConsistencyToken '${String(minToken)}'`,
+        });
+      }
+      const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
+      const hasContextual = req.contextualTuples !== undefined && req.contextualTuples.length > 0;
+      const canCacheBase = req.consistency !== "HIGHER_CONSISTENCY" && !hasContextual;
+
+      // Ultra-fast string cache hit path when no runtime context is supplied:
+      // only validated requests are ever stored in CheckCache, so a hit proves validity.
+      if (
+        canCacheBase &&
+        req.context === undefined &&
+        typeof req.user === "string" &&
+        typeof req.object === "string"
+      ) {
+        const modelRecord = modelStore.getModelSync(req.tenantId, req.modelId);
+        if (modelRecord) {
+          const { version } = tupleStore.getSnapshotIndexSync(req.tenantId);
+          verifyMinConsistency(version, minToken);
+          const hit = cache.lookupRaw(
+            req.tenantId,
+            modelRecord.id,
+            req.user,
+            req.object,
+            req.relation,
+            maxDepth,
+            version,
+            minToken ?? 0,
+            "",
+          );
+          if (hit) {
+            return {
+              allowed: hit.allowed,
+              outcome: hit.outcome,
+              consistencyToken: hit.version,
+              cached: true,
+            };
+          }
+        }
+      }
+
+      const user = normalizeUserRef(req.user);
+      const object = normalizeObjectRef(req.object);
+      if (!user || !object || !isValidRefSegment(req.relation)) {
+        throw new WardedValidationError({
+          code: 2000,
+          message: `Invalid check request tuple (${describeRefInput(req.user)}, ${describeRefInput(req.relation)}, ${describeRefInput(req.object)})`,
+        });
+      }
+      const contextual = hasContextual
+        ? parseTupleInputs(req.contextualTuples, 2027, "contextual tuple")
+        : [];
+      const modelRecord = modelStore.getModelSync(req.tenantId, req.modelId);
+      if (!modelRecord) throw modelNotFoundError(req.tenantId, req.modelId);
+      const { index, version } = tupleStore.getSnapshotIndexSync(req.tenantId);
+      verifyMinConsistency(version, minToken);
+
+      const contextKey = canCacheBase
+        ? req.context === undefined
+          ? ""
+          : resolveContextCacheKey(modelRecord.model, object.typeName, req.relation, req.context, index)
+        : undefined;
+      let userRaw: string | undefined;
+      let objectRaw: string | undefined;
+
+      if (contextKey !== undefined) {
+        userRaw = typeof req.user === "string" ? req.user : formatUserRef(user);
+        objectRaw = typeof req.object === "string" ? req.object : formatObjectRef(object);
+        const hit = cache.lookupRaw(
+          req.tenantId,
+          modelRecord.id,
+          userRaw,
+          objectRaw,
+          req.relation,
+          maxDepth,
+          version,
+          minToken ?? 0,
+          contextKey,
+        );
+        if (hit) {
+          return {
+            allowed: hit.allowed,
+            outcome: hit.outcome,
+            consistencyToken: hit.version,
+            cached: true,
+          };
+        }
+      }
+
       try {
         const res = checkStrictWithIndex(
           modelRecord.model,
           index,
-          prepared.user,
-          prepared.object,
-          prepared.relation,
-          prepared.contextual,
-          prepared.maxDepth,
-          prepared.context,
+          user,
+          object,
+          req.relation,
+          contextual,
+          maxDepth,
+          req.context,
         );
-        storeCachedVerdict(prepared, modelRecord.id, version, res);
+        if (contextKey !== undefined) {
+          cache.putRaw(
+            userRaw!,
+            objectRaw!,
+            {
+              tenantId: req.tenantId,
+              modelId: modelRecord.id,
+              user,
+              object,
+              relation: req.relation,
+              maxDepth,
+              version,
+              outcome: res.outcome,
+              allowed: res.allowed,
+            },
+            contextKey,
+          );
+        }
         return {
           allowed: res.allowed,
           outcome: res.outcome,
@@ -593,12 +721,23 @@ export function createEngine(options?: {
       }
     }
 
+    const prepared = prepareCheckRequest(req);
+
     // 2. Async snapshot-index fast path
     if (tupleStore.getSnapshotIndex) {
       const modelRecord = await requireModelRecord(prepared.tenantId, prepared.modelId);
       const { index, version } = await tupleStore.getSnapshotIndex(prepared.tenantId);
       verifyMinConsistency(version, prepared.minConsistencyToken);
-      const hit = lookupCachedVerdict(prepared, modelRecord.id, version);
+      const contextKey = prepared.canCacheBase
+        ? resolveContextCacheKey(
+            modelRecord.model,
+            prepared.object.typeName,
+            prepared.relation,
+            prepared.context,
+            index,
+          )
+        : undefined;
+      const hit = lookupCachedVerdict(prepared, modelRecord.id, version, contextKey);
       if (hit) return hit;
       try {
         const res = checkStrictWithIndex(
@@ -611,7 +750,7 @@ export function createEngine(options?: {
           prepared.maxDepth,
           prepared.context,
         );
-        storeCachedVerdict(prepared, modelRecord.id, version, res);
+        storeCachedVerdict(prepared, modelRecord.id, version, res, contextKey);
         return {
           allowed: res.allowed,
           outcome: res.outcome,
@@ -625,7 +764,7 @@ export function createEngine(options?: {
 
     // 3. Single-roundtrip SQL MVCC bootstrap fast path
     if (fastPath?.readCheckBootstrap) {
-      if (prepared.canCache && cache.hasTenant(prepared.tenantId) && fastPath.readVersionAndLatestModelId) {
+      if (prepared.canCacheBase && cache.hasTenant(prepared.tenantId) && fastPath.readVersionAndLatestModelId) {
         const meta = await fastPath.readVersionAndLatestModelId(
           prepared.tenantId,
           prepared.modelId === undefined,
@@ -633,7 +772,21 @@ export function createEngine(options?: {
         verifyMinConsistency(meta.version, prepared.minConsistencyToken);
         const effectiveModelId = prepared.modelId ?? meta.modelId;
         if (effectiveModelId !== undefined) {
-          const hit = lookupCachedVerdict(prepared, effectiveModelId, meta.version);
+          let preContextKey: string | undefined;
+          if (!hasRuntimeContext(prepared.context)) {
+            preContextKey = "";
+          } else {
+            const cachedModel = getCachedModel(prepared.tenantId, effectiveModelId);
+            if (cachedModel) {
+              preContextKey = resolveContextCacheKey(
+                cachedModel.model,
+                prepared.object.typeName,
+                prepared.relation,
+                prepared.context,
+              );
+            }
+          }
+          const hit = lookupCachedVerdict(prepared, effectiveModelId, meta.version, preContextKey);
           if (hit) return hit;
         }
       }
@@ -648,7 +801,10 @@ export function createEngine(options?: {
       if (!effectiveModelId) throw modelNotFoundError(prepared.tenantId);
       const modelRecord = await resolveModelById(prepared.tenantId, effectiveModelId);
 
-      const hit = lookupCachedVerdict(prepared, modelRecord.id, boot.version);
+      const contextKey = prepared.canCacheBase
+        ? resolveContextCacheKey(modelRecord.model, prepared.object.typeName, prepared.relation, prepared.context)
+        : undefined;
+      const hit = lookupCachedVerdict(prepared, modelRecord.id, boot.version, contextKey);
       if (hit) return hit;
 
       const indexed = await checkStrictAsync(
@@ -664,13 +820,23 @@ export function createEngine(options?: {
         prepared.signal,
       );
 
-      return finalizeRemoteCheck(prepared, modelRecord, indexed, boot.version, indexed.fetchedBuckets > 1);
+      return finalizeRemoteCheck(
+        prepared,
+        modelRecord,
+        indexed,
+        boot.version,
+        indexed.fetchedBuckets > 1,
+        contextKey,
+      );
     }
 
     // 4. Generic remote store fallback
     const modelRecord = await requireModelRecord(prepared.tenantId, prepared.modelId);
     const versionBefore = await tupleStore.getVersion(prepared.tenantId);
-    const hit = lookupCachedVerdict(prepared, modelRecord.id, versionBefore);
+    const contextKey = prepared.canCacheBase
+      ? resolveContextCacheKey(modelRecord.model, prepared.object.typeName, prepared.relation, prepared.context)
+      : undefined;
+    const hit = lookupCachedVerdict(prepared, modelRecord.id, versionBefore, contextKey);
     if (hit) return hit;
 
     const indexed = await checkStrictAsync(
@@ -686,7 +852,14 @@ export function createEngine(options?: {
       prepared.signal,
     );
 
-    return finalizeRemoteCheck(prepared, modelRecord, indexed, versionBefore, indexed.fetchedBuckets > 0);
+    return finalizeRemoteCheck(
+      prepared,
+      modelRecord,
+      indexed,
+      versionBefore,
+      indexed.fetchedBuckets > 0,
+      contextKey,
+    );
   };
 
   const allowed = async (req: CheckRequest): Promise<CheckResponse> => {
@@ -871,19 +1044,35 @@ export function createEngine(options?: {
         seenCorrelationIds.add(item.correlationId);
       }
 
-      const modelRecord = await requireModelRecord(req.tenantId, req.modelId);
-      const snap = tupleStore.getSnapshotIndex
-        ? await tupleStore.getSnapshotIndex(req.tenantId)
-        : await tupleStore.readTuples(req.tenantId).then((s) => ({
-            index: getOrBuildTupleIndex(s.tuples),
-            version: s.version,
-          }));
+      let modelRecord: ModelRecord;
+      let snap: { readonly index: ReturnType<typeof getOrBuildTupleIndex> | Awaited<ReturnType<NonNullable<typeof tupleStore.getSnapshotIndex>>>["index"]; readonly version: number };
+      if (tupleStore.getSnapshotIndexSync && modelStore.getModelSync) {
+        const syncModel = modelStore.getModelSync(req.tenantId, req.modelId);
+        if (!syncModel) throw modelNotFoundError(req.tenantId, req.modelId);
+        modelRecord = syncModel;
+        snap = tupleStore.getSnapshotIndexSync(req.tenantId);
+      } else {
+        modelRecord = await requireModelRecord(req.tenantId, req.modelId);
+        snap = tupleStore.getSnapshotIndex
+          ? await tupleStore.getSnapshotIndex(req.tenantId)
+          : await tupleStore.readTuples(req.tenantId).then((s) => ({
+              index: getOrBuildTupleIndex(s.tuples),
+              version: s.version,
+            }));
+      }
       verifyMinConsistency(snap.version, req.minConsistencyToken);
 
       const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
+      const allowCache = req.consistency !== "HIGHER_CONSISTENCY";
+      const minToken = req.minConsistencyToken ?? 0;
       const results = Object.create(null) as Record<string, BatchCheckSingleResult>;
 
-      for (const item of req.checks) {
+      let lastMemoUserRaw: string | undefined;
+      let lastMemoContext: Readonly<Record<string, unknown>> | undefined;
+      let sharedMemo: Map<string, "allowed" | "denied"> | undefined;
+
+      for (let i = 0; i < req.checks.length; i++) {
+        const item = req.checks[i]!;
         assertSignal(req.signal);
         const user = normalizeUserRef(item.user);
         const object = normalizeObjectRef(item.object);
@@ -898,7 +1087,10 @@ export function createEngine(options?: {
         }
         let contextual: Tuple[];
         try {
-          contextual = parseTupleInputs(item.contextualTuples, 2027, "contextual tuple");
+          contextual =
+            item.contextualTuples && item.contextualTuples.length > 0
+              ? parseTupleInputs(item.contextualTuples, 2027, "contextual tuple")
+              : [];
         } catch (err) {
           if (err instanceof WardedValidationError) {
             results[item.correlationId] = { error: { code: err.code, message: err.message } };
@@ -906,6 +1098,47 @@ export function createEngine(options?: {
           }
           throw err;
         }
+
+        const userRaw = typeof item.user === "string" ? item.user : formatUserRef(user);
+        const objectRaw = typeof item.object === "string" ? item.object : formatObjectRef(object);
+        const contextKey =
+          allowCache && contextual.length === 0
+            ? resolveContextCacheKey(
+                modelRecord.model,
+                object.typeName,
+                item.relation,
+                item.context,
+                snap.index,
+              )
+            : undefined;
+        if (contextKey !== undefined) {
+          const hit = cache.lookupRaw(
+            req.tenantId,
+            modelRecord.id,
+            userRaw,
+            objectRaw,
+            item.relation,
+            maxDepth,
+            snap.version,
+            minToken,
+            contextKey,
+          );
+          if (hit) {
+            results[item.correlationId] = { allowed: hit.allowed, outcome: hit.outcome };
+            continue;
+          }
+        }
+
+        let itemMemo: Map<string, "allowed" | "denied"> | undefined;
+        if (contextual.length === 0) {
+          if (userRaw !== lastMemoUserRaw || item.context !== lastMemoContext) {
+            lastMemoUserRaw = userRaw;
+            lastMemoContext = item.context;
+            sharedMemo = new Map<string, "allowed" | "denied">();
+          }
+          itemMemo = sharedMemo;
+        }
+
         try {
           const res = checkStrictWithIndex(
             modelRecord.model,
@@ -916,7 +1149,26 @@ export function createEngine(options?: {
             contextual,
             maxDepth,
             item.context,
+            itemMemo,
           );
+          if (contextKey !== undefined) {
+            cache.putRaw(
+              userRaw,
+              objectRaw,
+              {
+                tenantId: req.tenantId,
+                modelId: modelRecord.id,
+                user,
+                object,
+                relation: item.relation,
+                maxDepth,
+                version: snap.version,
+                outcome: res.outcome,
+                allowed: res.allowed,
+              },
+              contextKey,
+            );
+          }
           results[item.correlationId] = { allowed: res.allowed, outcome: res.outcome };
         } catch (err) {
           if (err instanceof WardedValidationError || err instanceof ResolutionTooComplexError) {
@@ -973,10 +1225,38 @@ export function createEngine(options?: {
           message: `Invalid user reference ${describeRefInput(req.user)}`,
         });
       }
-      const contextual = parseTupleInputs(req.contextualTuples, 2027, "contextual tuple");
-      const modelRecord = await requireModelRecord(req.tenantId, req.modelId);
-      if (tupleStore.getSnapshotIndex) {
-        const { index, version } = await tupleStore.getSnapshotIndex(req.tenantId);
+      const contextual =
+        req.contextualTuples && req.contextualTuples.length > 0
+          ? parseTupleInputs(req.contextualTuples, 2027, "contextual tuple")
+          : [];
+      const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
+      const canCacheBase = req.consistency !== "HIGHER_CONSISTENCY" && contextual.length === 0;
+      const userRaw = typeof req.user === "string" ? req.user : formatUserRef(user);
+
+      // 1. Zero-yield in-memory fast path
+      if (tupleStore.getSnapshotIndexSync && modelStore.getModelSync) {
+        const modelRecord = modelStore.getModelSync(req.tenantId, req.modelId);
+        if (!modelRecord) throw modelNotFoundError(req.tenantId, req.modelId);
+        const { index, version } = tupleStore.getSnapshotIndexSync(req.tenantId);
+        const contextKey = canCacheBase
+          ? resolveContextCacheKey(modelRecord.model, req.type, req.relation, req.context, index)
+          : undefined;
+        if (contextKey !== undefined) {
+          const cached = cache.lookupListObjects(
+            req.tenantId,
+            modelRecord.id,
+            userRaw,
+            req.type,
+            req.relation,
+            maxDepth,
+            version,
+            0,
+            contextKey,
+          );
+          if (cached !== undefined) {
+            return { objects: cached.slice(), consistencyToken: version };
+          }
+        }
         try {
           const objects = listObjectsStrictWithIndex(
             modelRecord.model,
@@ -985,15 +1265,98 @@ export function createEngine(options?: {
             req.type,
             req.relation,
             contextual,
-            req.maxDepth ?? DEFAULT_MAX_DEPTH,
+            maxDepth,
             req.context,
           );
+          if (contextKey !== undefined) {
+            cache.putListObjects(
+              req.tenantId,
+              modelRecord.id,
+              userRaw,
+              req.type,
+              req.relation,
+              maxDepth,
+              version,
+              objects,
+              contextKey,
+            );
+            return { objects: objects.slice(), consistencyToken: version };
+          }
+          return { objects, consistencyToken: version };
+        } catch (e) {
+          throw rethrowEvalError(e);
+        }
+      }
+
+      const modelRecord = await requireModelRecord(req.tenantId, req.modelId);
+      const contextKey = canCacheBase
+        ? resolveContextCacheKey(modelRecord.model, req.type, req.relation, req.context)
+        : undefined;
+      if (tupleStore.getSnapshotIndex) {
+        const { index, version } = await tupleStore.getSnapshotIndex(req.tenantId);
+        if (contextKey !== undefined) {
+          const cached = cache.lookupListObjects(
+            req.tenantId,
+            modelRecord.id,
+            userRaw,
+            req.type,
+            req.relation,
+            maxDepth,
+            version,
+            0,
+            contextKey,
+          );
+          if (cached !== undefined) {
+            return { objects: cached.slice(), consistencyToken: version };
+          }
+        }
+        try {
+          const objects = listObjectsStrictWithIndex(
+            modelRecord.model,
+            index,
+            user,
+            req.type,
+            req.relation,
+            contextual,
+            maxDepth,
+            req.context,
+          );
+          if (contextKey !== undefined) {
+            cache.putListObjects(
+              req.tenantId,
+              modelRecord.id,
+              userRaw,
+              req.type,
+              req.relation,
+              maxDepth,
+              version,
+              objects,
+              contextKey,
+            );
+            return { objects: objects.slice(), consistencyToken: version };
+          }
           return { objects, consistencyToken: version };
         } catch (e) {
           throw rethrowEvalError(e);
         }
       }
       const snapshot = await tupleStore.readTuples(req.tenantId);
+      if (contextKey !== undefined) {
+        const cached = cache.lookupListObjects(
+          req.tenantId,
+          modelRecord.id,
+          userRaw,
+          req.type,
+          req.relation,
+          maxDepth,
+          snapshot.version,
+          0,
+          contextKey,
+        );
+        if (cached !== undefined) {
+          return { objects: cached.slice(), consistencyToken: snapshot.version };
+        }
+      }
       try {
         const objects = listObjectsStrict(
           modelRecord.model,
@@ -1002,9 +1365,23 @@ export function createEngine(options?: {
           req.type,
           req.relation,
           contextual,
-          req.maxDepth ?? DEFAULT_MAX_DEPTH,
+          maxDepth,
           req.context,
         );
+        if (contextKey !== undefined) {
+          cache.putListObjects(
+            req.tenantId,
+            modelRecord.id,
+            userRaw,
+            req.type,
+            req.relation,
+            maxDepth,
+            snapshot.version,
+            objects,
+            contextKey,
+          );
+          return { objects: objects.slice(), consistencyToken: snapshot.version };
+        }
         return { objects, consistencyToken: snapshot.version };
       } catch (e) {
         throw rethrowEvalError(e);
@@ -1030,10 +1407,21 @@ export function createEngine(options?: {
           } catch (e) {
             throw rethrowEvalError(e);
           }
-          const snapshot = await tupleStore.readTuples(req.tenantId);
-          const snapIndex = getOrBuildTupleIndex(snapshot.tuples);
+          const snapIndex = tupleStore.getSnapshotIndexSync
+            ? tupleStore.getSnapshotIndexSync(req.tenantId).index
+            : tupleStore.getSnapshotIndex
+              ? (await tupleStore.getSnapshotIndex(req.tenantId)).index
+              : getOrBuildTupleIndex((await tupleStore.readTuples(req.tenantId)).tuples);
           const ctxIndex = contextual.length > 0 ? getOrBuildTupleIndex(contextual) : undefined;
-          const { evalCond, getLastError } = createConditionEvaluator(modelRecord.model, req.context);
+          const cm = compileModel(modelRecord.model);
+          const targetRel = getCompiledRelation(cm, req.type, req.relation)!;
+          let evalCond = alwaysSatisfiedCondEval;
+          let getLastError: () => string | undefined = () => undefined;
+          if (targetRel.hasConditions) {
+            const ce = createConditionEvaluator(modelRecord.model, req.context);
+            evalCond = ce.evalCond;
+            getLastError = ce.getLastError;
+          }
           const candidates = collectReverseReachableObjects(
             modelRecord.model,
             snapIndex,
@@ -1042,6 +1430,7 @@ export function createEngine(options?: {
             req.type,
             req.relation,
           );
+          const sharedMemo = new Map<string, "allowed" | "denied">();
 
           for (let i = 0; i < candidates.length; i++) {
             assertSignal(req.signal);
@@ -1057,6 +1446,8 @@ export function createEngine(options?: {
                 user,
                 obj,
                 req.relation,
+                undefined,
+                sharedMemo,
               );
             } catch (e) {
               throw rethrowEvalError(e);
@@ -1508,7 +1899,7 @@ function createTypedClient<S extends WardedSchema<any, any>>(
     };
 
     const write: TenantClient<S>["write"] = async (req) => {
-      if (req.modelId === undefined) await ensureSynced(tenantId);
+      if (req.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
       return engine.write({
         tenantId,
         ...(req.writes !== undefined ? { writes: req.writes as readonly TupleInput[] } : {}),
@@ -1521,7 +1912,7 @@ function createTypedClient<S extends WardedSchema<any, any>>(
     };
 
     const check: TenantClient<S>["check"] = async (user, target, opts) => {
-      if (opts?.modelId === undefined) await ensureSynced(tenantId);
+      if (opts?.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
       return engine.check({
         tenantId,
         user: user as string | UserRef,
@@ -1542,7 +1933,7 @@ function createTypedClient<S extends WardedSchema<any, any>>(
     };
 
     const assertFn: TenantClient<S>["assert"] = async (user, target, opts) => {
-      if (opts?.modelId === undefined) await ensureSynced(tenantId);
+      if (opts?.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
       return engine.allowed({
         tenantId,
         user: user as string | UserRef,
@@ -1598,26 +1989,29 @@ function createTypedClient<S extends WardedSchema<any, any>>(
       check,
       assert: assertFn,
       async batchCan(user, targets, opts) {
-        if (opts?.modelId === undefined) await ensureSynced(tenantId);
+        if (opts?.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
         const entries = Object.entries(targets as Record<string, any>);
-        const checks: BatchCheckItem[] = entries.map(([key, entry]) => {
+        const sharedContext = opts?.context;
+        const sharedTuples = opts?.contextualTuples as readonly TupleInput[] | undefined;
+        const checks: BatchCheckItem[] = new Array(entries.length);
+        for (let i = 0; i < entries.length; i++) {
+          const [key, entry] = entries[i]!;
           const isWrapped =
             entry && typeof entry === "object" && "target" in entry && entry.target !== undefined;
           const target: ObjectRelationTarget<string, string> = isWrapped ? entry.target : entry;
-          const mergedContext =
-            opts?.context !== undefined || (isWrapped && entry.context !== undefined)
-              ? { ...(opts?.context ?? {}), ...(isWrapped ? entry.context : {}) }
-              : undefined;
-          const mergedTuples =
-            opts?.contextualTuples !== undefined || (isWrapped && entry.contextualTuples !== undefined)
-              ? [
-                  ...((opts?.contextualTuples as readonly TupleInput[] | undefined) ?? []),
-                  ...((isWrapped
-                    ? (entry.contextualTuples as readonly TupleInput[] | undefined)
-                    : undefined) ?? []),
-                ]
-              : undefined;
-          return {
+          const hasEntryContext = isWrapped && entry.context !== undefined;
+          const mergedContext = hasEntryContext
+            ? sharedContext !== undefined
+              ? { ...sharedContext, ...entry.context }
+              : entry.context
+            : sharedContext;
+          const hasEntryTuples = isWrapped && entry.contextualTuples !== undefined;
+          const mergedTuples = hasEntryTuples
+            ? sharedTuples !== undefined
+              ? [...sharedTuples, ...(entry.contextualTuples as readonly TupleInput[])]
+              : (entry.contextualTuples as readonly TupleInput[])
+            : sharedTuples;
+          checks[i] = {
             correlationId: key,
             user: user as string | UserRef,
             object: target.object,
@@ -1627,7 +2021,7 @@ function createTypedClient<S extends WardedSchema<any, any>>(
               ? { contextualTuples: mergedTuples }
               : {}),
           };
-        });
+        }
 
         const res = await engine.batchCheck({
           tenantId,
@@ -1642,7 +2036,8 @@ function createTypedClient<S extends WardedSchema<any, any>>(
         });
 
         const out = Object.create(null) as Record<string, boolean>;
-        for (const [key] of entries) {
+        for (let i = 0; i < entries.length; i++) {
+          const key = entries[i]![0];
           const item = res.results[key];
           if (!item || "error" in item) {
             const err = item && "error" in item ? item.error : { code: 2000, message: `Missing result for '${key}'` };
@@ -1663,7 +2058,7 @@ function createTypedClient<S extends WardedSchema<any, any>>(
       },
 
       async batchCheck(checks, opts) {
-        if (opts?.modelId === undefined) await ensureSynced(tenantId);
+        if (opts?.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
         return engine.batchCheck({
           tenantId,
           checks: checks.map((item) => {
@@ -1692,7 +2087,7 @@ function createTypedClient<S extends WardedSchema<any, any>>(
       },
 
       async expand(target, opts) {
-        if (opts?.modelId === undefined) await ensureSynced(tenantId);
+        if (opts?.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
         return engine.expand({
           tenantId,
           object: target.object,
@@ -1707,7 +2102,7 @@ function createTypedClient<S extends WardedSchema<any, any>>(
       },
 
       async listObjects(user, target, opts) {
-        if (opts?.modelId === undefined) await ensureSynced(tenantId);
+        if (opts?.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
         const typeName = "typeName" in target ? target.typeName : target.type;
         const res = await engine.listObjects({
           tenantId,
@@ -1723,8 +2118,11 @@ function createTypedClient<S extends WardedSchema<any, any>>(
           ...(opts?.maxDepth !== undefined ? { maxDepth: opts.maxDepth } : {}),
           ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
         });
+        const len = res.objects.length;
+        const ids: string[] = new Array(len);
+        for (let i = 0; i < len; i++) ids[i] = res.objects[i]!.id;
         return {
-          ids: res.objects.map((o) => o.id),
+          ids,
           objects: res.objects as readonly ObjectRef<any>[],
           consistencyToken: res.consistencyToken,
         };
@@ -1733,7 +2131,7 @@ function createTypedClient<S extends WardedSchema<any, any>>(
       streamObjects(user, target, opts) {
         return {
           async *[Symbol.asyncIterator]() {
-            if (opts?.modelId === undefined) await ensureSynced(tenantId);
+            if (opts?.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
             const typeName = "typeName" in target ? target.typeName : target.type;
             const iterable = engine.streamListObjects({
               tenantId,
@@ -1757,7 +2155,7 @@ function createTypedClient<S extends WardedSchema<any, any>>(
       },
 
       async listUsers(target, filters, opts) {
-        if (opts?.modelId === undefined) await ensureSynced(tenantId);
+        if (opts?.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
         const res = await engine.listUsers({
           tenantId,
           object: target.object,
@@ -1788,7 +2186,7 @@ function createTypedClient<S extends WardedSchema<any, any>>(
 
       assertions: {
         async write(assertions, opts) {
-          if (opts?.modelId === undefined) await ensureSynced(tenantId);
+          if (opts?.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
           return engine.writeAssertions({
             tenantId,
             assertions,
@@ -1796,14 +2194,14 @@ function createTypedClient<S extends WardedSchema<any, any>>(
           });
         },
         async read(opts) {
-          if (opts?.modelId === undefined) await ensureSynced(tenantId);
+          if (opts?.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
           return engine.readAssertions({
             tenantId,
             ...(opts?.modelId !== undefined ? { modelId: opts.modelId } : {}),
           });
         },
         async run(opts) {
-          if (opts?.modelId === undefined) await ensureSynced(tenantId);
+          if (opts?.modelId === undefined && !syncedTenants.has(tenantId)) await ensureSynced(tenantId);
           return engine.runAssertions({
             tenantId,
             ...(opts?.modelId !== undefined ? { modelId: opts.modelId } : {}),

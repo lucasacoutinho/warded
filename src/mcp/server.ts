@@ -60,7 +60,7 @@ export interface JsonRpcErrorResponse {
 export type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
 
 export interface WardedMcpServerOptions {
-  /** Server version advertised in `initialize`. Defaults to `"0.2.1"`. */
+  /** Server version advertised in `initialize`. Defaults to `"0.3.0"`. */
   readonly version?: string;
   /** Optional preloaded authorization model (DSL string or parsed `AuthModel`) for offline sandbox queries. */
   readonly model?: string | AuthModel;
@@ -181,7 +181,7 @@ const resolveEngine = (target: WardedEngine | WardedClient<any> | undefined): Wa
  * validation/testing and online Warded/OpenFGA store inspection.
  */
 export function createMcpServer(options?: WardedMcpServerOptions): WardedMcpServer {
-  const version = options?.version ?? "0.2.1";
+  const version = options?.version ?? "0.3.0";
   const allowWrite = options?.allowWrite ?? false;
   const engine = resolveEngine(options?.engine);
   const httpClient = options?.apiUrl

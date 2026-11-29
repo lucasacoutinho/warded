@@ -281,7 +281,7 @@ export function makeMemoryTupleStore(): TupleStoreBackend {
   };
 
   const makeTupleKey = (t: Tuple): string =>
-    JSON.stringify([t.object.typeName, t.object.id, t.relation, formatUserRef(t.user)]);
+    `${t.object.typeName}\0${t.object.id}\0${t.relation}\0${formatUserRef(t.user)}`;
 
   return {
     async readTuples(tenantId) {

@@ -10,6 +10,7 @@ import {
   type CheckNode,
   type CheckOutcome,
   type CondEval,
+  type ConditionDef,
   type CondOutcome,
   type DirectRestriction,
   type ExpandTree,
@@ -72,7 +73,19 @@ export interface CompiledRelation {
   readonly def: RelationDef;
   readonly allowedKeys: ReadonlySet<string>;
   readonly allowedShapes: ReadonlySet<string>;
+  readonly hasUnconditionalDirectShortcut: boolean;
+  isReverseSink: boolean;
+  hasUsersetConsumers: boolean;
+  hasTtuConsumers: boolean;
   hasNonMonotone: boolean;
+  hasConditions: boolean;
+  hasDynamicConditions: boolean;
+  reachableConditionNames: readonly string[];
+  reachableContextKeys: readonly string[];
+  isAcyclicSubgraph: boolean;
+  maxAcyclicDepth: number;
+  /** @internal */
+  positiveDeps: CompiledRelation[];
 }
 
 export interface TtuReverseEdge {
@@ -81,11 +94,19 @@ export interface TtuReverseEdge {
   readonly ownerRel: string;
 }
 
+interface ReverseTargetPlan {
+  readonly cone: ReadonlySet<CompiledRelation>;
+  readonly computedOnlyToTarget: ReadonlySet<CompiledRelation>;
+  readonly ttuTargetEdgesByRel: ReadonlyMap<string, readonly { readonly ownerType: string; readonly tupleset: string; readonly ownerRel: string; readonly ownerCompiled: CompiledRelation }[]>;
+}
+
 export interface CompiledModel {
   readonly types: ReadonlyMap<string, TypeDef>;
   readonly relations: ReadonlyMap<string, ReadonlyMap<string, CompiledRelation>>;
   readonly computedReverse: ReadonlyMap<string, readonly string[]>;
   readonly ttuReverse: ReadonlyMap<string, readonly TtuReverseEdge[]>;
+  /** @internal */
+  readonly reverseTargetPlans: Map<string, ReverseTargetPlan>;
 }
 
 const restrictionKey = (r: DirectRestriction): string => {
@@ -124,6 +145,7 @@ export function compileModel(m: AuthModel): CompiledModel {
   const relations = new Map<string, Map<string, CompiledRelation>>();
   const computedReverse = new Map<string, string[]>();
   const ttuReverse = new Map<string, TtuReverseEdge[]>();
+  const usersetReferencedTargets = new Set<string>();
 
   const collectExprReverse = (ownerType: string, ownerRel: string, e: UsersetExpr): void => {
     switch (e.kind) {
@@ -174,6 +196,23 @@ export function compileModel(m: AuthModel): CompiledModel {
     }
   };
 
+  const exprHasUnconditionalDirectShortcut = (e: UsersetExpr): boolean => {
+    switch (e.kind) {
+      case "this":
+        return true;
+      case "union":
+        return (
+          exprHasUnconditionalDirectShortcut(e.lhs) ||
+          exprHasUnconditionalDirectShortcut(e.rhs)
+        );
+      case "computed":
+      case "ttu":
+      case "intersection":
+      case "exclusion":
+        return false;
+    }
+  };
+
   for (const td of m.types) {
     types.set(td.name, td);
     const relMap = new Map<string, CompiledRelation>();
@@ -183,82 +222,269 @@ export function compileModel(m: AuthModel): CompiledModel {
       for (const r of rd.directRestrictions) {
         allowedKeys.add(restrictionKey(r));
         allowedShapes.add(restrictionShapeKey(r));
+        if (r.kind === "userset") {
+          usersetReferencedTargets.add(`${r.typeName}#${r.relation}`);
+        }
       }
       relMap.set(rd.name, {
         def: rd,
         allowedKeys,
         allowedShapes,
+        hasUnconditionalDirectShortcut: exprHasUnconditionalDirectShortcut(rd.rewrite),
+        isReverseSink: true,
+        hasUsersetConsumers: false,
+        hasTtuConsumers: false,
         hasNonMonotone: exprHasNonMonotone(rd.rewrite),
+        hasConditions: false,
+        hasDynamicConditions: false,
+        reachableConditionNames: [],
+        reachableContextKeys: [],
+        isAcyclicSubgraph: false,
+        maxAcyclicDepth: Number.POSITIVE_INFINITY,
+        positiveDeps: [],
       });
       collectExprReverse(td.name, rd.name, rd.rewrite);
     }
     relations.set(td.name, relMap);
   }
 
+  interface RelGraphNode {
+    readonly rel: CompiledRelation;
+    readonly deps: CompiledRelation[];
+    readonly parents: number[];
+    readonly condNames: Set<string>;
+    readonly condKeys: Set<string>;
+    hasMissingEdge: boolean;
+  }
+
+  const recordConditionName = (node: RelGraphNode, condName: string): void => {
+    node.rel.hasConditions = true;
+    node.condNames.add(condName);
+    if (condName === "$expression") {
+      node.rel.hasDynamicConditions = true;
+      return;
+    }
+    const condDef =
+      m.conditions && Object.hasOwn(m.conditions, condName) ? m.conditions[condName] : undefined;
+    if (condDef) {
+      for (const key of Object.keys(condDef.parameters)) {
+        node.condKeys.add(key);
+      }
+    }
+  };
+
   const collectExprDeps = (
     ownerType: string,
     e: UsersetExpr,
-    rel: CompiledRelation,
-    deps: CompiledRelation[],
+    node: RelGraphNode,
+    inPositiveBranch: boolean,
   ): void => {
     switch (e.kind) {
       case "this":
-        for (const r of rel.def.directRestrictions) {
+        for (const r of node.rel.def.directRestrictions) {
+          if (r.conditionName !== undefined) {
+            recordConditionName(node, r.conditionName);
+          }
           if (r.kind === "userset") {
             const target = relations.get(r.typeName)?.get(r.relation);
-            if (target) deps.push(target);
+            if (target) {
+              if (!node.deps.includes(target)) node.deps.push(target);
+              if (inPositiveBranch && !node.rel.positiveDeps.includes(target)) {
+                node.rel.positiveDeps.push(target);
+              }
+            } else {
+              node.hasMissingEdge = true;
+            }
           }
         }
         return;
       case "computed": {
         const target = relations.get(ownerType)?.get(e.relation);
-        if (target) deps.push(target);
+        if (target) {
+          if (!node.deps.includes(target)) node.deps.push(target);
+          if (inPositiveBranch && !node.rel.positiveDeps.includes(target)) {
+            node.rel.positiveDeps.push(target);
+          }
+        } else {
+          node.hasMissingEdge = true;
+        }
         return;
       }
       case "ttu": {
-        for (const relMap of relations.values()) {
-          const target = relMap.get(e.computedUserset);
-          if (target) deps.push(target);
+        const tsRel = relations.get(ownerType)?.get(e.tupleset);
+        if (!tsRel) return;
+        for (const r of tsRel.def.directRestrictions) {
+          if (r.kind !== "direct") continue;
+          if (r.conditionName !== undefined) {
+            recordConditionName(node, r.conditionName);
+          }
+          const target = relations.get(r.typeName)?.get(e.computedUserset);
+          if (target) {
+            if (!node.deps.includes(target)) node.deps.push(target);
+            if (inPositiveBranch && !node.rel.positiveDeps.includes(target)) {
+              node.rel.positiveDeps.push(target);
+            }
+          }
         }
         return;
       }
       case "union":
       case "intersection":
-        collectExprDeps(ownerType, e.lhs, rel, deps);
-        collectExprDeps(ownerType, e.rhs, rel, deps);
+        collectExprDeps(ownerType, e.lhs, node, inPositiveBranch);
+        collectExprDeps(ownerType, e.rhs, node, inPositiveBranch);
         return;
       case "exclusion":
-        collectExprDeps(ownerType, e.base, rel, deps);
-        collectExprDeps(ownerType, e.subtract, rel, deps);
+        collectExprDeps(ownerType, e.base, node, inPositiveBranch);
+        collectExprDeps(ownerType, e.subtract, node, false);
         return;
     }
   };
 
-  const allRels: { rel: CompiledRelation; deps: CompiledRelation[] }[] = [];
+  const allNodes: RelGraphNode[] = [];
+  const relToNodeIdx = new Map<CompiledRelation, number>();
   for (const [typeName, relMap] of relations) {
-    for (const rel of relMap.values()) {
-      const deps: CompiledRelation[] = [];
-      collectExprDeps(typeName, rel.def.rewrite, rel, deps);
-      allRels.push({ rel, deps });
+    for (const [relName, rel] of relMap) {
+      const fullKey = `${typeName}#${relName}`;
+      const hasUserset = usersetReferencedTargets.has(fullKey);
+      let hasTtu = false;
+      const ttuEdges = ttuReverse.get(relName);
+      if (ttuEdges) {
+        for (let i = 0; i < ttuEdges.length; i++) {
+          const edge = ttuEdges[i]!;
+          const tsRel = relations.get(edge.ownerType)?.get(edge.tupleset);
+          if (tsRel && tsRel.allowedShapes.has(`d:${typeName}`)) {
+            hasTtu = true;
+            break;
+          }
+        }
+      }
+      rel.hasUsersetConsumers = hasUserset;
+      rel.hasTtuConsumers = hasTtu;
+      rel.isReverseSink = !computedReverse.has(fullKey) && !hasUserset && !hasTtu;
+
+      const node: RelGraphNode = {
+        rel,
+        deps: [],
+        parents: [],
+        condNames: new Set<string>(),
+        condKeys: new Set<string>(),
+        hasMissingEdge: false,
+      };
+      relToNodeIdx.set(rel, allNodes.length);
+      allNodes.push(node);
+      collectExprDeps(typeName, rel.def.rewrite, node, true);
     }
   }
+
+  // Build reverse adjacency for Kahn's acyclicity & exact max-depth pass.
+  const outDeg = new Int32Array(allNodes.length);
+  for (let i = 0; i < allNodes.length; i++) {
+    const node = allNodes[i]!;
+    outDeg[i] = node.deps.length;
+    for (let j = 0; j < node.deps.length; j++) {
+      const depIdx = relToNodeIdx.get(node.deps[j]!)!;
+      allNodes[depIdx]!.parents.push(i);
+    }
+  }
+
+  // Fixpoint propagation for hasNonMonotone, hasConditions, hasDynamicConditions, condNames, condKeys.
   let changed = true;
   while (changed) {
     changed = false;
-    for (let i = 0; i < allRels.length; i++) {
-      const entry = allRels[i]!;
-      if (entry.rel.hasNonMonotone) continue;
-      for (let j = 0; j < entry.deps.length; j++) {
-        if (entry.deps[j]!.hasNonMonotone) {
-          entry.rel.hasNonMonotone = true;
+    for (let i = 0; i < allNodes.length; i++) {
+      const node = allNodes[i]!;
+      const rel = node.rel;
+      for (let j = 0; j < node.deps.length; j++) {
+        const depNode = allNodes[relToNodeIdx.get(node.deps[j]!)!]!;
+        const depRel = depNode.rel;
+        if (!rel.hasNonMonotone && depRel.hasNonMonotone) {
+          rel.hasNonMonotone = true;
           changed = true;
-          break;
+        }
+        if (!rel.hasConditions && depRel.hasConditions) {
+          rel.hasConditions = true;
+          changed = true;
+        }
+        if (!rel.hasDynamicConditions && depRel.hasDynamicConditions) {
+          rel.hasDynamicConditions = true;
+          changed = true;
+        }
+        if (depNode.condNames.size > 0) {
+          for (const cn of depNode.condNames) {
+            if (!node.condNames.has(cn)) {
+              node.condNames.add(cn);
+              changed = true;
+            }
+          }
+        }
+        if (!rel.hasDynamicConditions && depNode.condKeys.size > 0) {
+          for (const k of depNode.condKeys) {
+            if (!node.condKeys.has(k)) {
+              node.condKeys.add(k);
+              changed = true;
+            }
+          }
         }
       }
     }
   }
 
-  const compiled: CompiledModel = { types, relations, computedReverse, ttuReverse };
+  for (let i = 0; i < allNodes.length; i++) {
+    const node = allNodes[i]!;
+    if (node.condNames.size > 0) {
+      node.rel.reachableConditionNames = Array.from(node.condNames).sort();
+    }
+    if (!node.rel.hasDynamicConditions && node.condKeys.size > 0) {
+      node.rel.reachableContextKeys = Array.from(node.condKeys).sort();
+    }
+  }
+
+  // Reverse Kahn's algorithm: nodes whose outDeg reaches 0 have zero cycles in their subgraph
+  // and exact finite maxAcyclicDepth.
+  const kahnQueue: number[] = [];
+  for (let i = 0; i < allNodes.length; i++) {
+    if (outDeg[i] === 0) {
+      const node = allNodes[i]!;
+      node.rel.isAcyclicSubgraph = true;
+      node.rel.maxAcyclicDepth = node.hasMissingEdge ? 1 : 0;
+      kahnQueue.push(i);
+    }
+  }
+  let qHead = 0;
+  while (qHead < kahnQueue.length) {
+    const idx = kahnQueue[qHead++]!;
+    const node = allNodes[idx]!;
+    const childDepth = node.rel.maxAcyclicDepth + 1;
+    const parents = node.parents;
+    for (let i = 0; i < parents.length; i++) {
+      const pIdx = parents[i]!;
+      const pNode = allNodes[pIdx]!;
+      if (pNode.rel.maxAcyclicDepth === Number.POSITIVE_INFINITY) {
+        pNode.rel.maxAcyclicDepth = pNode.hasMissingEdge ? Math.max(1, childDepth) : childDepth;
+      } else if (childDepth > pNode.rel.maxAcyclicDepth) {
+        pNode.rel.maxAcyclicDepth = childDepth;
+      }
+      outDeg[pIdx] = outDeg[pIdx]! - 1;
+      if (outDeg[pIdx] === 0) {
+        pNode.rel.isAcyclicSubgraph = true;
+        kahnQueue.push(pIdx);
+      }
+    }
+  }
+  for (let i = 0; i < allNodes.length; i++) {
+    const rel = allNodes[i]!.rel;
+    if (!rel.isAcyclicSubgraph) {
+      rel.maxAcyclicDepth = Number.POSITIVE_INFINITY;
+    }
+  }
+
+  const compiled: CompiledModel = {
+    types,
+    relations,
+    computedReverse,
+    ttuReverse,
+    reverseTargetPlans: new Map(),
+  };
   compiledModelCache.set(m, compiled);
   return compiled;
 }
@@ -352,26 +578,23 @@ export const isValidTtuTarget = (
 /*  Bucketed TupleIndex (O(1) direct, wildcard, userset, TTU & reverse index) */
 /* -------------------------------------------------------------------------- */
 
+const BUCKET_INDEX_THRESHOLD = 4;
+
 interface ObjectRelationBucket {
   readonly all: Tuple[];
-  readonly byExactUser: Map<string, Tuple[]>;
-  readonly wildcardsByType: Map<string, Tuple[]>;
-  readonly usersets: Tuple[];
-  readonly directObjects: Tuple[];
+  byExactUser: Map<string, Tuple | Tuple[]> | undefined;
+  wildcardsByType: Map<string, Tuple | Tuple[]> | undefined;
+  usersets: Tuple[] | undefined;
+  directObjects: Tuple[] | undefined;
 }
 
 const createBucket = (): ObjectRelationBucket => ({
   all: [],
-  byExactUser: new Map(),
-  wildcardsByType: new Map(),
-  usersets: [],
-  directObjects: [],
+  byExactUser: undefined,
+  wildcardsByType: undefined,
+  usersets: undefined,
+  directObjects: undefined,
 });
-
-const removeFromList = (arr: Tuple[], target: Tuple): void => {
-  const idx = arr.indexOf(target);
-  if (idx !== -1) arr.splice(idx, 1);
-};
 
 const removeUnordered = (arr: Tuple[], target: Tuple): void => {
   const idx = arr.indexOf(target);
@@ -381,8 +604,94 @@ const removeUnordered = (arr: Tuple[], target: Tuple): void => {
   arr.pop();
 };
 
+const addToMapList = (map: Map<string, Tuple | Tuple[]>, key: string, t: Tuple): void => {
+  const existing = map.get(key);
+  if (existing === undefined) {
+    map.set(key, t);
+  } else if (Array.isArray(existing)) {
+    existing.push(t);
+  } else {
+    map.set(key, [existing, t]);
+  }
+};
+
+const removeFromMapList = (map: Map<string, Tuple | Tuple[]>, key: string, t: Tuple): void => {
+  const existing = map.get(key);
+  if (existing === undefined) return;
+  if (!Array.isArray(existing)) {
+    if (existing === t) map.delete(key);
+    return;
+  }
+  removeUnordered(existing, t);
+  if (existing.length === 0) map.delete(key);
+  else if (existing.length === 1) map.set(key, existing[0]!);
+};
+
+const addTupleToBucket = (bucket: ObjectRelationBucket, t: Tuple, uKey?: string): void => {
+  bucket.all.push(t);
+  if (bucket.byExactUser === undefined) {
+    if (bucket.all.length <= BUCKET_INDEX_THRESHOLD) return;
+    const byExactUser = new Map<string, Tuple | Tuple[]>();
+    const wildcardsByType = new Map<string, Tuple | Tuple[]>();
+    const usersets: Tuple[] = [];
+    const directObjects: Tuple[] = [];
+    const all = bucket.all;
+    for (let i = 0; i < all.length; i++) {
+      const item = all[i]!;
+      addToMapList(byExactUser, formatUserRef(item.user), item);
+      if (item.user.kind === "wildcard") {
+        addToMapList(wildcardsByType, item.user.typeName, item);
+      } else if (item.user.kind === "userset") {
+        usersets.push(item);
+      } else {
+        directObjects.push(item);
+      }
+    }
+    bucket.byExactUser = byExactUser;
+    bucket.wildcardsByType = wildcardsByType;
+    bucket.usersets = usersets;
+    bucket.directObjects = directObjects;
+    return;
+  }
+  addToMapList(bucket.byExactUser, uKey ?? formatUserRef(t.user), t);
+  if (t.user.kind === "wildcard") {
+    addToMapList(bucket.wildcardsByType!, t.user.typeName, t);
+  } else if (t.user.kind === "userset") {
+    bucket.usersets!.push(t);
+  } else {
+    bucket.directObjects!.push(t);
+  }
+};
+
+const removeTupleFromBucket = (bucket: ObjectRelationBucket, t: Tuple, uKey: string): void => {
+  if (bucket.all.length === 1) {
+    if (bucket.all[0] === t) bucket.all.length = 0;
+  } else {
+    removeUnordered(bucket.all, t);
+  }
+  if (bucket.byExactUser === undefined) return;
+  removeFromMapList(bucket.byExactUser, uKey, t);
+  if (t.user.kind === "wildcard") {
+    removeFromMapList(bucket.wildcardsByType!, t.user.typeName, t);
+  } else if (t.user.kind === "userset") {
+    removeUnordered(bucket.usersets!, t);
+  } else {
+    removeUnordered(bucket.directObjects!, t);
+  }
+};
+
+const bucketHasUsersets = (bucket: ObjectRelationBucket | undefined): boolean => {
+  if (!bucket) return false;
+  if (bucket.usersets !== undefined) return bucket.usersets.length > 0;
+  const all = bucket.all;
+  for (let i = 0; i < all.length; i++) {
+    if (all[i]!.user.kind === "userset") return true;
+  }
+  return false;
+};
+
 const INTERNAL_INDEX_MAP = new WeakMap<ReadonlyTupleIndex, TupleIndex>();
-const TUPLE_INDEX_BUCKETS = new WeakMap<TupleIndex, Map<string, ObjectRelationBucket>>();
+const READONLY_INDEX_BUCKETS = new WeakMap<ReadonlyTupleIndex, Map<string, ObjectRelationBucket>>();
 
 export interface ReadonlyTupleIndex {
   readonly size: number;
@@ -413,37 +722,40 @@ const lookupInternalBucket = (
   o: ObjectRef,
   r: string,
 ): ObjectRelationBucket | undefined => {
-  const internal = resolveInternalIndex(index);
-  if (internal) {
-    return TUPLE_INDEX_BUCKETS.get(internal)?.get(`${o.typeName}:${o.id}#${r}`);
+  const buckets = READONLY_INDEX_BUCKETS.get(index);
+  if (buckets) {
+    return buckets.get(`${o.typeName}:${o.id}#${r}`);
   }
   const tuples = index.getTuples(o, r);
   if (tuples.length === 0) return undefined;
   const bucket = createBucket();
   for (let i = 0; i < tuples.length; i++) {
-    const t = tuples[i]!;
-    bucket.all.push(t);
-    const uKey = formatUserRef(t.user);
-    let exact = bucket.byExactUser.get(uKey);
-    if (!exact) {
-      exact = [];
-      bucket.byExactUser.set(uKey, exact);
-    }
-    exact.push(t);
-    if (t.user.kind === "wildcard") {
-      let wc = bucket.wildcardsByType.get(t.user.typeName);
-      if (!wc) {
-        wc = [];
-        bucket.wildcardsByType.set(t.user.typeName, wc);
-      }
-      wc.push(t);
-    } else if (t.user.kind === "userset") {
-      bucket.usersets.push(t);
-    } else {
-      bucket.directObjects.push(t);
-    }
+    addTupleToBucket(bucket, tuples[i]!);
   }
   return bucket;
+};
+
+const buildForwardTupleIndex = (ts: readonly Tuple[]): ReadonlyTupleIndex => {
+  const buckets = new Map<string, ObjectRelationBucket>();
+  for (let i = 0; i < ts.length; i++) {
+    const t = ts[i]!;
+    const key = `${t.object.typeName}:${t.object.id}#${t.relation}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = createBucket();
+      buckets.set(key, bucket);
+    }
+    addTupleToBucket(bucket, t);
+  }
+  const idx: ReadonlyTupleIndex = {
+    size: ts.length,
+    getTuples: (o, r) => buckets.get(`${o.typeName}:${o.id}#${r}`)?.all ?? EMPTY_TUPLES,
+    getByUserKey: () => EMPTY_TUPLES,
+    hasObject: () => false,
+    getObjectsOfType: () => [],
+  };
+  READONLY_INDEX_BUCKETS.set(idx, buckets);
+  return idx;
 };
 
 export const asReadonlyTupleIndex = (index: TupleIndex): ReadonlyTupleIndex => {
@@ -457,21 +769,34 @@ export const asReadonlyTupleIndex = (index: TupleIndex): ReadonlyTupleIndex => {
     getObjectsOfType: (typeName) => index.getObjectsOfType(typeName).map(cloneObjectRefImmutable),
   });
   INTERNAL_INDEX_MAP.set(facade, index);
+  const buckets = READONLY_INDEX_BUCKETS.get(index);
+  if (buckets) READONLY_INDEX_BUCKETS.set(facade, buckets);
   return facade;
 };
 
 export class TupleIndex implements ReadonlyTupleIndex {
   private readonly buckets = new Map<string, ObjectRelationBucket>();
-  private readonly byUser = new Map<string, Tuple[]>();
+  private readonly byUser = new Map<string, Tuple | Tuple[]>();
   private readonly objectsByType = new Map<string, Map<string, { ref: ObjectRef; count: number }>>();
+  private readonly conditionCounts = new Map<string, number>();
   private _size = 0;
 
   constructor() {
-    TUPLE_INDEX_BUCKETS.set(this, this.buckets);
+    READONLY_INDEX_BUCKETS.set(this, this.buckets);
   }
 
   get size(): number {
     return this._size;
+  }
+
+  /** @internal */
+  get activeConditionTypeCount(): number {
+    return this.conditionCounts.size;
+  }
+
+  /** @internal */
+  hasCondition(name: string): boolean {
+    return this.conditionCounts.has(name);
   }
 
   private addObjectRef(ref: ObjectRef): void {
@@ -499,78 +824,48 @@ export class TupleIndex implements ReadonlyTupleIndex {
 
   add(t: Tuple): void {
     this._size++;
+    if (t.condition !== undefined) {
+      const cName = t.condition.name;
+      this.conditionCounts.set(cName, (this.conditionCounts.get(cName) ?? 0) + 1);
+    }
     const key = `${t.object.typeName}:${t.object.id}#${t.relation}`;
     let bucket = this.buckets.get(key);
     if (!bucket) {
       bucket = createBucket();
       this.buckets.set(key, bucket);
     }
-    bucket.all.push(t);
-
     const uKey = formatUserRef(t.user);
-    let exactList = bucket.byExactUser.get(uKey);
-    if (!exactList) {
-      exactList = [];
-      bucket.byExactUser.set(uKey, exactList);
-    }
-    exactList.push(t);
+    addTupleToBucket(bucket, t, uKey);
 
-    if (t.user.kind === "wildcard") {
-      let wcList = bucket.wildcardsByType.get(t.user.typeName);
-      if (!wcList) {
-        wcList = [];
-        bucket.wildcardsByType.set(t.user.typeName, wcList);
-      }
-      wcList.push(t);
-    } else if (t.user.kind === "userset") {
-      bucket.usersets.push(t);
+    if (t.user.kind === "userset") {
       this.addObjectRef(t.user.object);
-    } else {
-      bucket.directObjects.push(t);
+    } else if (t.user.kind === "direct") {
       this.addObjectRef(t.user.ref);
     }
     this.addObjectRef(t.object);
 
-    let revList = this.byUser.get(uKey);
-    if (!revList) {
-      revList = [];
-      this.byUser.set(uKey, revList);
-    }
-    revList.push(t);
+    addToMapList(this.byUser, uKey, t);
   }
 
   remove(t: Tuple): void {
     this._size--;
+    if (t.condition !== undefined) {
+      const cName = t.condition.name;
+      const prev = this.conditionCounts.get(cName);
+      if (prev !== undefined) {
+        if (prev <= 1) this.conditionCounts.delete(cName);
+        else this.conditionCounts.set(cName, prev - 1);
+      }
+    }
     const key = `${t.object.typeName}:${t.object.id}#${t.relation}`;
+    const uKey = formatUserRef(t.user);
     const bucket = this.buckets.get(key);
     if (bucket) {
-      removeFromList(bucket.all, t);
-      const uKey = formatUserRef(t.user);
-      const exactList = bucket.byExactUser.get(uKey);
-      if (exactList) {
-        removeUnordered(exactList, t);
-        if (exactList.length === 0) bucket.byExactUser.delete(uKey);
-      }
-      if (t.user.kind === "wildcard") {
-        const wcList = bucket.wildcardsByType.get(t.user.typeName);
-        if (wcList) {
-          removeUnordered(wcList, t);
-          if (wcList.length === 0) bucket.wildcardsByType.delete(t.user.typeName);
-        }
-      } else if (t.user.kind === "userset") {
-        removeUnordered(bucket.usersets, t);
-      } else {
-        removeUnordered(bucket.directObjects, t);
-      }
+      removeTupleFromBucket(bucket, t, uKey);
       if (bucket.all.length === 0) this.buckets.delete(key);
     }
 
-    const uKey = formatUserRef(t.user);
-    const revList = this.byUser.get(uKey);
-    if (revList) {
-      removeUnordered(revList, t);
-      if (revList.length === 0) this.byUser.delete(uKey);
-    }
+    removeFromMapList(this.byUser, uKey, t);
 
     this.removeObjectRef(t.object);
     if (t.user.kind === "direct") this.removeObjectRef(t.user.ref);
@@ -581,8 +876,15 @@ export class TupleIndex implements ReadonlyTupleIndex {
     return this.buckets.get(`${o.typeName}:${o.id}#${r}`)?.all ?? EMPTY_TUPLES;
   }
 
+  /** @internal */
+  getByUserKeyEntry(uKey: string): Tuple | Tuple[] | undefined {
+    return this.byUser.get(uKey);
+  }
+
   getByUserKey(uKey: string): readonly Tuple[] {
-    return this.byUser.get(uKey) ?? EMPTY_TUPLES;
+    const entry = this.byUser.get(uKey);
+    if (entry === undefined) return EMPTY_TUPLES;
+    return Array.isArray(entry) ? entry : [entry];
   }
 
   hasObject(ref: ObjectRef): boolean {
@@ -601,9 +903,81 @@ export class TupleIndex implements ReadonlyTupleIndex {
     this.buckets.clear();
     this.byUser.clear();
     this.objectsByType.clear();
+    this.conditionCounts.clear();
     this._size = 0;
   }
 }
+
+const EMPTY_STRING_LIST: readonly string[] = [];
+const conditionParamKeysCache = new WeakMap<ConditionDef, readonly string[]>();
+
+const getConditionParamKeys = (condDef: ConditionDef): readonly string[] => {
+  let keys = conditionParamKeysCache.get(condDef);
+  if (!keys) {
+    const raw = Object.keys(condDef.parameters);
+    keys = raw.length === 0 ? EMPTY_STRING_LIST : raw.sort();
+    conditionParamKeysCache.set(condDef, keys);
+  }
+  return keys;
+};
+
+/**
+ * Resolve the exact set of runtime context keys that can actually be read when
+ * evaluating `(objectType, relation)` against `index` (with no contextual tuples).
+ * Returns `undefined` when an inline `$expression` condition is active (dynamic keys)
+ * or when `(objectType, relation)` is not defined in `model`.
+ */
+export const getActiveReachableContextKeys = (
+  model: AuthModel,
+  index: ReadonlyTupleIndex | undefined,
+  objectType: string,
+  relation: string,
+): readonly string[] | undefined => {
+  const cm = compileModel(model);
+  const rel = getCompiledRelation(cm, objectType, relation);
+  if (!rel) return undefined;
+  if (!rel.hasConditions) return EMPTY_STRING_LIST;
+
+  const internal = index ? resolveInternalIndex(index) : undefined;
+  if (!internal) {
+    return rel.hasDynamicConditions ? undefined : rel.reachableContextKeys;
+  }
+  if (internal.activeConditionTypeCount === 0) return EMPTY_STRING_LIST;
+
+  const condNames = rel.reachableConditionNames;
+  let activeCount = 0;
+  let singleActiveName: string | undefined;
+  for (let i = 0; i < condNames.length; i++) {
+    const cn = condNames[i]!;
+    if (!internal.hasCondition(cn)) continue;
+    if (cn === "$expression") return undefined;
+    activeCount++;
+    singleActiveName = cn;
+  }
+  if (activeCount === 0) return EMPTY_STRING_LIST;
+  if (activeCount === condNames.length && !rel.hasDynamicConditions) {
+    return rel.reachableContextKeys;
+  }
+  if (activeCount === 1) {
+    const condDef =
+      model.conditions && Object.hasOwn(model.conditions, singleActiveName!)
+        ? model.conditions[singleActiveName!]
+        : undefined;
+    return condDef ? getConditionParamKeys(condDef) : EMPTY_STRING_LIST;
+  }
+  const keySet = new Set<string>();
+  for (let i = 0; i < condNames.length; i++) {
+    const cn = condNames[i]!;
+    if (!internal.hasCondition(cn)) continue;
+    const condDef =
+      model.conditions && Object.hasOwn(model.conditions, cn) ? model.conditions[cn] : undefined;
+    if (condDef) {
+      const ks = getConditionParamKeys(condDef);
+      for (let j = 0; j < ks.length; j++) keySet.add(ks[j]!);
+    }
+  }
+  return keySet.size === 0 ? EMPTY_STRING_LIST : Array.from(keySet).sort();
+};
 
 export const EMPTY_TUPLES: readonly Tuple[] = [];
 
@@ -743,34 +1117,62 @@ const evalDirectFromBucket = (
   rel: CompiledRelation,
   ce: CondEval,
   u: UserRef,
-  uKey: string,
+  getUKey: () => string,
   bucket: ObjectRelationBucket | undefined,
 ): CheckOutcome => {
   if (!bucket) return "denied";
   let acc: CheckOutcome = "denied";
 
-  const exact = bucket.byExactUser.get(uKey);
-  if (exact) {
-    for (let i = 0; i < exact.length; i++) {
-      const t = exact[i]!;
-      if (allowsCompiledDirectUser(rel, t.user, t.condition?.name)) {
+  if (bucket.byExactUser === undefined) {
+    const all = bucket.all;
+    for (let i = 0; i < all.length; i++) {
+      const t = all[i]!;
+      if (
+        userMatchesDirectOrWildcard(u, t.user) &&
+        allowsCompiledDirectUser(rel, t.user, t.condition?.name)
+      ) {
         const cur = outcomeFromCond(evalTupleCond(ce, t));
         acc = outcomeOr(acc, cur);
         if (acc === "allowed") return "allowed";
       }
     }
+    return acc;
   }
 
-  if (u.kind === "direct") {
-    const wildcards = bucket.wildcardsByType.get(u.ref.typeName);
-    if (wildcards) {
-      for (let i = 0; i < wildcards.length; i++) {
-        const t = wildcards[i]!;
+  const exact = bucket.byExactUser.get(getUKey());
+  if (exact !== undefined) {
+    if (Array.isArray(exact)) {
+      for (let i = 0; i < exact.length; i++) {
+        const t = exact[i]!;
         if (allowsCompiledDirectUser(rel, t.user, t.condition?.name)) {
           const cur = outcomeFromCond(evalTupleCond(ce, t));
           acc = outcomeOr(acc, cur);
           if (acc === "allowed") return "allowed";
         }
+      }
+    } else if (allowsCompiledDirectUser(rel, exact.user, exact.condition?.name)) {
+      const cur = outcomeFromCond(evalTupleCond(ce, exact));
+      acc = outcomeOr(acc, cur);
+      if (acc === "allowed") return "allowed";
+    }
+  }
+
+  if (u.kind === "direct" && bucket.wildcardsByType !== undefined) {
+    const wildcards = bucket.wildcardsByType.get(u.ref.typeName);
+    if (wildcards !== undefined) {
+      if (Array.isArray(wildcards)) {
+        for (let i = 0; i < wildcards.length; i++) {
+          const t = wildcards[i]!;
+          if (allowsCompiledDirectUser(rel, t.user, t.condition?.name)) {
+            const cur = outcomeFromCond(evalTupleCond(ce, t));
+            acc = outcomeOr(acc, cur);
+            if (acc === "allowed") return "allowed";
+          }
+        }
+      } else if (allowsCompiledDirectUser(rel, wildcards.user, wildcards.condition?.name)) {
+        const cur = outcomeFromCond(evalTupleCond(ce, wildcards));
+        acc = outcomeOr(acc, cur);
+        if (acc === "allowed") return "allowed";
       }
     }
   }
@@ -784,9 +1186,10 @@ const evalUsersetsFromBucket = (
   step: (oNext: ObjectRef, rNext: string) => CheckOutcome,
   bucket: ObjectRelationBucket | undefined,
 ): CheckOutcome => {
-  if (!bucket || bucket.usersets.length === 0) return "denied";
+  if (!bucket) return "denied";
+  const list = bucket.usersets ?? bucket.all;
+  if (list.length === 0) return "denied";
   let acc: CheckOutcome = "denied";
-  const list = bucket.usersets;
   for (let i = 0; i < list.length; i++) {
     const t = list[i]!;
     if (t.user.kind === "userset" && allowsCompiledDirectUser(rel, t.user, t.condition?.name)) {
@@ -809,9 +1212,10 @@ const evalTtuFromBucket = (
   step: (oNext: ObjectRef, rNext: string) => CheckOutcome,
   bucket: ObjectRelationBucket | undefined,
 ): CheckOutcome => {
-  if (!bucket || bucket.directObjects.length === 0) return "denied";
+  if (!bucket) return "denied";
+  const list = bucket.directObjects ?? bucket.all;
+  if (list.length === 0) return "denied";
   let acc: CheckOutcome = "denied";
-  const list = bucket.directObjects;
   for (let i = 0; i < list.length; i++) {
     const t = list[i]!;
     if (
@@ -836,82 +1240,76 @@ const evalExprFast = (
   ctxIndex: ReadonlyTupleIndex | undefined,
   ce: CondEval,
   u: UserRef,
-  uKey: string,
+  getUKey: () => string,
   o: ObjectRef,
   r: string,
   rel: CompiledRelation,
-  step: (oNext: ObjectRef, rNext: string) => CheckOutcome,
+  remFuel: number,
+  walk: (nextFuel: number, oNext: ObjectRef, rNext: string) => CheckOutcome,
   e: UsersetExpr,
 ): CheckOutcome => {
   switch (e.kind) {
     case "this": {
       const b1 = lookupInternalBucket(index, o, r);
       const b2 = ctxIndex ? lookupInternalBucket(ctxIndex, o, r) : undefined;
-      let acc = evalDirectFromBucket(rel, ce, u, uKey, b1);
+      let acc = evalDirectFromBucket(rel, ce, u, getUKey, b1);
       if (acc === "allowed") return "allowed";
       if (b2) {
-        acc = outcomeOr(acc, evalDirectFromBucket(rel, ce, u, uKey, b2));
+        acc = outcomeOr(acc, evalDirectFromBucket(rel, ce, u, getUKey, b2));
         if (acc === "allowed") return "allowed";
       }
-      acc = outcomeOr(acc, evalUsersetsFromBucket(rel, ce, step, b1));
-      if (acc === "allowed") return "allowed";
-      if (b2) {
-        acc = outcomeOr(acc, evalUsersetsFromBucket(rel, ce, step, b2));
+      if (bucketHasUsersets(b1) || bucketHasUsersets(b2)) {
+        const nextFuel = remFuel - 1;
+        const step = (oNext: ObjectRef, rNext: string) => walk(nextFuel, oNext, rNext);
+        acc = outcomeOr(acc, evalUsersetsFromBucket(rel, ce, step, b1));
+        if (acc === "allowed") return "allowed";
+        if (b2) {
+          acc = outcomeOr(acc, evalUsersetsFromBucket(rel, ce, step, b2));
+        }
       }
       return acc;
     }
     case "computed":
-      return step(o, e.relation);
+      return walk(remFuel - 1, o, e.relation);
     case "ttu": {
       const tsRel = getCompiledRelation(cm, o.typeName, e.tupleset);
       if (!tsRel) return "denied";
-      let acc = evalTtuFromBucket(
-        cm,
-        tsRel,
-        ce,
-        e.computedUserset,
-        step,
-        lookupInternalBucket(index, o, e.tupleset),
-      );
+      const b1 = lookupInternalBucket(index, o, e.tupleset);
+      const b2 = ctxIndex ? lookupInternalBucket(ctxIndex, o, e.tupleset) : undefined;
+      if (!b1 && !b2) return "denied";
+      const nextFuel = remFuel - 1;
+      const step = (oNext: ObjectRef, rNext: string) => walk(nextFuel, oNext, rNext);
+      let acc = evalTtuFromBucket(cm, tsRel, ce, e.computedUserset, step, b1);
       if (acc === "allowed") return "allowed";
-      if (ctxIndex) {
-        acc = outcomeOr(
-          acc,
-          evalTtuFromBucket(
-            cm,
-            tsRel,
-            ce,
-            e.computedUserset,
-            step,
-            lookupInternalBucket(ctxIndex, o, e.tupleset),
-          ),
-        );
+      if (b2) {
+        acc = outcomeOr(acc, evalTtuFromBucket(cm, tsRel, ce, e.computedUserset, step, b2));
       }
       return acc;
     }
     case "union": {
-      const lhs = evalExprFast(cm, index, ctxIndex, ce, u, uKey, o, r, rel, step, e.lhs);
+      const lhs = evalExprFast(cm, index, ctxIndex, ce, u, getUKey, o, r, rel, remFuel, walk, e.lhs);
       if (lhs === "allowed") return "allowed";
-      const rhs = evalExprFast(cm, index, ctxIndex, ce, u, uKey, o, r, rel, step, e.rhs);
+      const rhs = evalExprFast(cm, index, ctxIndex, ce, u, getUKey, o, r, rel, remFuel, walk, e.rhs);
       return outcomeOr(lhs, rhs);
     }
     case "intersection": {
-      const lhs = evalExprFast(cm, index, ctxIndex, ce, u, uKey, o, r, rel, step, e.lhs);
+      const lhs = evalExprFast(cm, index, ctxIndex, ce, u, getUKey, o, r, rel, remFuel, walk, e.lhs);
       if (lhs === "denied") return "denied";
-      const rhs = evalExprFast(cm, index, ctxIndex, ce, u, uKey, o, r, rel, step, e.rhs);
+      const rhs = evalExprFast(cm, index, ctxIndex, ce, u, getUKey, o, r, rel, remFuel, walk, e.rhs);
       return outcomeAnd(lhs, rhs);
     }
     case "exclusion": {
-      const base = evalExprFast(cm, index, ctxIndex, ce, u, uKey, o, r, rel, step, e.base);
+      const base = evalExprFast(cm, index, ctxIndex, ce, u, getUKey, o, r, rel, remFuel, walk, e.base);
       if (base === "denied") return "denied";
-      const sub = evalExprFast(cm, index, ctxIndex, ce, u, uKey, o, r, rel, step, e.subtract);
+      const sub = evalExprFast(cm, index, ctxIndex, ce, u, getUKey, o, r, rel, remFuel, walk, e.subtract);
       return outcomeExclude(base, sub);
     }
   }
 };
 
-export const evalCheckWithIndex = (
-  m: AuthModel,
+const evalCheckCompiled = (
+  cm: CompiledModel,
+  rootRel: CompiledRelation | undefined,
   index: ReadonlyTupleIndex,
   ctxIndex: ReadonlyTupleIndex | undefined,
   ce: CondEval,
@@ -920,11 +1318,43 @@ export const evalCheckWithIndex = (
   o: ObjectRef,
   r: string,
   initialVisited?: readonly CheckNode[],
+  sharedMemo?: Map<string, "allowed" | "denied">,
 ): CheckOutcome => {
-  const cm = compileModel(m);
-  const uKey = formatUserRef(u);
-
   const hasInitialVisited = initialVisited !== undefined && initialVisited.length > 0;
+  let uKeyCache: string | undefined;
+  const getUKey = (): string => (uKeyCache ??= formatUserRef(u));
+
+  if (!hasInitialVisited) {
+    if (fuel <= 0) return "depthExceeded";
+    if (!rootRel) return "denied";
+    if (u.kind === "userset" && u.relation === r && objectRefEq(u.object, o)) {
+      return "allowed";
+    }
+
+    const rootAcyclic = rootRel.isAcyclicSubgraph && fuel > rootRel.maxAcyclicDepth;
+    let rootKey: string | undefined;
+    if (sharedMemo && rootAcyclic) {
+      rootKey = `${o.typeName}:${o.id}#${r}`;
+      const cached = sharedMemo.get(rootKey);
+      if (cached !== undefined) return cached;
+    }
+
+    if (rootRel.def.rewrite.kind === "this") {
+      const b1 = lookupInternalBucket(index, o, r);
+      const b2 = ctxIndex ? lookupInternalBucket(ctxIndex, o, r) : undefined;
+      let acc = evalDirectFromBucket(rootRel, ce, u, getUKey, b1);
+      if (acc !== "allowed" && b2) {
+        acc = outcomeOr(acc, evalDirectFromBucket(rootRel, ce, u, getUKey, b2));
+      }
+      if (acc === "allowed" || (!bucketHasUsersets(b1) && !bucketHasUsersets(b2))) {
+        if (sharedMemo && rootKey !== undefined && (acc === "allowed" || acc === "denied")) {
+          sharedMemo.set(rootKey, acc);
+        }
+        return acc;
+      }
+    }
+  }
+
   let visited: Set<string> | undefined;
   let memo: Map<string, "allowed" | "denied"> | undefined;
 
@@ -938,20 +1368,56 @@ export const evalCheckWithIndex = (
   }
 
   const walk = (remFuel: number, curO: ObjectRef, curR: string): CheckOutcome => {
-    const nodeKey = `${curO.typeName}:${curO.id}#${curR}`;
-    if (visited!.has(nodeKey)) return "cycle";
-    if (remFuel <= 0) return "depthExceeded";
     const rel = getCompiledRelation(cm, curO.typeName, curR);
+    if (!hasInitialVisited && rel !== undefined && rel.isAcyclicSubgraph && remFuel > rel.maxAcyclicDepth) {
+      if (u.kind === "userset" && u.relation === curR && objectRefEq(u.object, curO)) {
+        return "allowed";
+      }
+      const nodeKey = `${curO.typeName}:${curO.id}#${curR}`;
+      const memoMap = sharedMemo ?? (memo ??= new Map<string, "allowed" | "denied">());
+      const cached = memoMap.get(nodeKey);
+      if (cached !== undefined) return cached;
+      const result = evalExprFast(
+        cm,
+        index,
+        ctxIndex,
+        ce,
+        u,
+        getUKey,
+        curO,
+        curR,
+        rel,
+        remFuel,
+        walk,
+        rel.def.rewrite,
+      );
+      if (result === "allowed" || result === "denied") {
+        memoMap.set(nodeKey, result);
+      }
+      return result;
+    }
+
+    if (visited === undefined) {
+      visited = new Set<string>();
+      visited.add(`${o.typeName}:${o.id}#${r}`);
+      memo ??= new Map<string, "allowed" | "denied">();
+    } else if (memo === undefined) {
+      memo = new Map<string, "allowed" | "denied">();
+    }
+
+    const nodeKey = `${curO.typeName}:${curO.id}#${curR}`;
+    if (visited.has(nodeKey)) return "cycle";
+    if (remFuel <= 0) return "depthExceeded";
     if (!rel) return "denied";
     if (u.kind === "userset" && u.relation === curR && objectRefEq(u.object, curO)) {
       return "allowed";
     }
 
-    const memoKey = `${nodeKey}@${remFuel}`;
-    const cached = memo!.get(memoKey);
+    const memoKey = `${nodeKey}\0${remFuel}`;
+    const cached = memo.get(memoKey);
     if (cached !== undefined) return cached;
 
-    visited!.add(nodeKey);
+    visited.add(nodeKey);
     let result: CheckOutcome;
     try {
       result = evalExprFast(
@@ -960,19 +1426,20 @@ export const evalCheckWithIndex = (
         ctxIndex,
         ce,
         u,
-        uKey,
+        getUKey,
         curO,
         curR,
         rel,
-        (oNext, rNext) => walk(remFuel - 1, oNext, rNext),
+        remFuel,
+        walk,
         rel.def.rewrite,
       );
     } finally {
-      visited!.delete(nodeKey);
+      visited.delete(nodeKey);
     }
 
     if (result === "allowed" || result === "denied") {
-      memo!.set(memoKey, result);
+      memo.set(memoKey, result);
     }
     return result;
   };
@@ -981,49 +1448,65 @@ export const evalCheckWithIndex = (
     return walk(fuel, o, r);
   }
 
-  if (fuel <= 0) return "depthExceeded";
-  const rootRel = getCompiledRelation(cm, o.typeName, r);
-  if (!rootRel) return "denied";
-  if (u.kind === "userset" && u.relation === r && objectRefEq(u.object, o)) {
-    return "allowed";
-  }
+  const rootAcyclic = rootRel!.isAcyclicSubgraph && fuel > rootRel!.maxAcyclicDepth;
+  const rootKey = sharedMemo && rootAcyclic ? `${o.typeName}:${o.id}#${r}` : undefined;
 
-  if (rootRel.def.rewrite.kind === "this") {
+  if (rootRel!.def.rewrite.kind === "this") {
     const b1 = lookupInternalBucket(index, o, r);
     const b2 = ctxIndex ? lookupInternalBucket(ctxIndex, o, r) : undefined;
-    let acc = evalDirectFromBucket(rootRel, ce, u, uKey, b1);
-    if (acc === "allowed") return "allowed";
-    if (b2) {
-      acc = outcomeOr(acc, evalDirectFromBucket(rootRel, ce, u, uKey, b2));
-      if (acc === "allowed") return "allowed";
+    let acc = evalDirectFromBucket(rootRel!, ce, u, getUKey, b1);
+    if (acc !== "allowed" && b2) {
+      acc = outcomeOr(acc, evalDirectFromBucket(rootRel!, ce, u, getUKey, b2));
     }
-    if ((!b1 || b1.usersets.length === 0) && (!b2 || b2.usersets.length === 0)) {
-      return acc;
+    if (acc !== "allowed") {
+      const nextFuel = fuel - 1;
+      const step = (oNext: ObjectRef, rNext: string) => walk(nextFuel, oNext, rNext);
+      acc = outcomeOr(acc, evalUsersetsFromBucket(rootRel!, ce, step, b1));
+      if (acc !== "allowed" && b2) {
+        acc = outcomeOr(acc, evalUsersetsFromBucket(rootRel!, ce, step, b2));
+      }
     }
+    if (sharedMemo && rootKey !== undefined && (acc === "allowed" || acc === "denied")) {
+      sharedMemo.set(rootKey, acc);
+    }
+    return acc;
   }
 
-  const rootStep = (oNext: ObjectRef, rNext: string): CheckOutcome => {
-    if (visited === undefined) {
-      visited = new Set<string>();
-      visited.add(`${o.typeName}:${o.id}#${r}`);
-      memo = new Map<string, "allowed" | "denied">();
-    }
-    return walk(fuel - 1, oNext, rNext);
-  };
-
-  return evalExprFast(
+  const result = evalExprFast(
     cm,
     index,
     ctxIndex,
     ce,
     u,
-    uKey,
+    getUKey,
     o,
     r,
-    rootRel,
-    rootStep,
-    rootRel.def.rewrite,
+    rootRel!,
+    fuel,
+    walk,
+    rootRel!.def.rewrite,
   );
+  if (sharedMemo && rootKey !== undefined && (result === "allowed" || result === "denied")) {
+    sharedMemo.set(rootKey, result);
+  }
+  return result;
+};
+
+export const evalCheckWithIndex = (
+  m: AuthModel,
+  index: ReadonlyTupleIndex,
+  ctxIndex: ReadonlyTupleIndex | undefined,
+  ce: CondEval,
+  fuel: number,
+  u: UserRef,
+  o: ObjectRef,
+  r: string,
+  initialVisited?: readonly CheckNode[],
+  sharedMemo?: Map<string, "allowed" | "denied">,
+): CheckOutcome => {
+  const cm = compileModel(m);
+  const rootRel = getCompiledRelation(cm, o.typeName, r);
+  return evalCheckCompiled(cm, rootRel, index, ctxIndex, ce, fuel, u, o, r, initialVisited, sharedMemo);
 };
 
 export const evalExprWith = (
@@ -1376,6 +1859,95 @@ export const candidateUsersOfType = (ts: readonly Tuple[], targetType: string): 
   return out;
 };
 
+const getReverseTargetPlan = (
+  cm: CompiledModel,
+  targetType: string,
+  targetRel: string,
+): ReverseTargetPlan | undefined => {
+  const planKey = `${targetType}#${targetRel}`;
+  const cached = cm.reverseTargetPlans.get(planKey);
+  if (cached) return cached;
+
+  const targetCompiled = getCompiledRelation(cm, targetType, targetRel);
+  if (!targetCompiled) return undefined;
+
+  const cone = new Set<CompiledRelation>([targetCompiled]);
+  const bfs: CompiledRelation[] = [targetCompiled];
+  for (let i = 0; i < bfs.length; i++) {
+    const cur = bfs[i]!;
+    const deps = cur.positiveDeps;
+    for (let j = 0; j < deps.length; j++) {
+      const dep = deps[j]!;
+      if (!cone.has(dep)) {
+        cone.add(dep);
+        bfs.push(dep);
+      }
+    }
+  }
+
+  const computedOnlyToTarget = new Set<CompiledRelation>();
+  const targetTypeRels = cm.relations.get(targetType);
+  if (targetTypeRels) {
+    for (const [relName, rel] of targetTypeRels) {
+      if (!cone.has(rel)) continue;
+      const seen = new Set<string>([relName]);
+      const stack: string[] = [relName];
+      let reachesTarget = false;
+      let hasExternalEdge = false;
+      while (stack.length > 0) {
+        const curName = stack.pop()!;
+        const curRel = targetTypeRels.get(curName);
+        if (!curRel || !cone.has(curRel)) continue;
+        if (curName === targetRel) reachesTarget = true;
+        if (curRel.hasUsersetConsumers || curRel.hasTtuConsumers) {
+          hasExternalEdge = true;
+          break;
+        }
+        const compParents = cm.computedReverse.get(`${targetType}#${curName}`);
+        if (compParents) {
+          for (let i = 0; i < compParents.length; i++) {
+            const pName = compParents[i]!;
+            if (!seen.has(pName)) {
+              seen.add(pName);
+              stack.push(pName);
+            }
+          }
+        }
+      }
+      if (reachesTarget && !hasExternalEdge) {
+        computedOnlyToTarget.add(rel);
+      }
+    }
+  }
+
+  const ttuTargetEdgesByRel = new Map<
+    string,
+    { readonly ownerType: string; readonly tupleset: string; readonly ownerRel: string; readonly ownerCompiled: CompiledRelation }[]
+  >();
+  for (const [relName, edges] of cm.ttuReverse) {
+    let filtered:
+      | { readonly ownerType: string; readonly tupleset: string; readonly ownerRel: string; readonly ownerCompiled: CompiledRelation }[]
+      | undefined;
+    for (let i = 0; i < edges.length; i++) {
+      const edge = edges[i]!;
+      const ownerCompiled = getCompiledRelation(cm, edge.ownerType, edge.ownerRel);
+      if (ownerCompiled && cone.has(ownerCompiled)) {
+        (filtered ??= []).push({
+          ownerType: edge.ownerType,
+          tupleset: edge.tupleset,
+          ownerRel: edge.ownerRel,
+          ownerCompiled,
+        });
+      }
+    }
+    if (filtered) ttuTargetEdgesByRel.set(relName, filtered);
+  }
+
+  const plan: ReverseTargetPlan = { cone, computedOnlyToTarget, ttuTargetEdgesByRel };
+  cm.reverseTargetPlans.set(planKey, plan);
+  return plan;
+};
+
 export const collectReverseReachableObjects = (
   m: AuthModel,
   index: ReadonlyTupleIndex,
@@ -1387,44 +1959,68 @@ export const collectReverseReachableObjects = (
   const baseIndex = resolveInternalIndex(index) ?? index;
   const extraIndex = ctxIndex ? (resolveInternalIndex(ctxIndex) ?? ctxIndex) : undefined;
   const cm = compileModel(m);
+  const plan = getReverseTargetPlan(cm, targetType, targetRel);
+  if (!plan) return [];
+
+  const { cone, computedOnlyToTarget, ttuTargetEdgesByRel } = plan;
   const visitedNodes = new Set<string>();
-  const queue: { o: ObjectRef; r: string }[] = [];
+  const queue: { o: ObjectRef; r: string; rel: CompiledRelation }[] = [];
   const candidates: ObjectRef[] = [];
   const seenCandidates = new Set<string>();
 
-  const enqueue = (o: ObjectRef, r: string): void => {
+  const enqueue = (o: ObjectRef, r: string, rel?: CompiledRelation): void => {
+    const resolved = rel ?? getCompiledRelation(cm, o.typeName, r);
+    if (!resolved || !cone.has(resolved)) return;
+    if (o.typeName === targetType && computedOnlyToTarget.has(resolved)) {
+      const prevSize = seenCandidates.size;
+      seenCandidates.add(o.id);
+      if (seenCandidates.size !== prevSize) {
+        candidates.push(o);
+      }
+      return;
+    }
     const key = `${o.typeName}:${o.id}#${r}`;
     if (visitedNodes.has(key)) return;
     visitedNodes.add(key);
-    queue.push({ o, r });
+    queue.push({ o, r, rel: resolved });
     if (o.typeName === targetType && r === targetRel) {
-      const objKey = `${o.typeName}:${o.id}`;
-      if (!seenCandidates.has(objKey)) {
-        seenCandidates.add(objKey);
+      const prevSize = seenCandidates.size;
+      seenCandidates.add(o.id);
+      if (seenCandidates.size !== prevSize) {
         candidates.push(o);
       }
     }
   };
 
+  const visitUserTuples = (
+    idx: ReadonlyTupleIndex,
+    uKey: string,
+    fn: (t: Tuple) => void,
+  ): void => {
+    if (idx instanceof TupleIndex) {
+      const entry = idx.getByUserKeyEntry(uKey);
+      if (entry === undefined) return;
+      if (Array.isArray(entry)) {
+        for (let i = 0; i < entry.length; i++) fn(entry[i]!);
+      } else {
+        fn(entry);
+      }
+      return;
+    }
+    const list = idx.getByUserKey(uKey);
+    for (let i = 0; i < list.length; i++) fn(list[i]!);
+  };
+
+  const handleSeedTuple = (t: Tuple): void => {
+    const rel = getCompiledRelation(cm, t.object.typeName, t.relation);
+    if (rel && cone.has(rel) && allowsCompiledDirectUser(rel, t.user, t.condition?.name)) {
+      enqueue(t.object, t.relation, rel);
+    }
+  };
+
   const seedFromUserKey = (uKey: string): void => {
-    const list1 = baseIndex.getByUserKey(uKey);
-    for (let i = 0; i < list1.length; i++) {
-      const t = list1[i]!;
-      const rel = getCompiledRelation(cm, t.object.typeName, t.relation);
-      if (rel && allowsCompiledDirectUser(rel, t.user, t.condition?.name)) {
-        enqueue(t.object, t.relation);
-      }
-    }
-    if (extraIndex) {
-      const list2 = extraIndex.getByUserKey(uKey);
-      for (let i = 0; i < list2.length; i++) {
-        const t = list2[i]!;
-        const rel = getCompiledRelation(cm, t.object.typeName, t.relation);
-        if (rel && allowsCompiledDirectUser(rel, t.user, t.condition?.name)) {
-          enqueue(t.object, t.relation);
-        }
-      }
-    }
+    visitUserTuples(baseIndex, uKey, handleSeedTuple);
+    if (extraIndex) visitUserTuples(extraIndex, uKey, handleSeedTuple);
   };
 
   seedFromUserKey(formatUserRef(u));
@@ -1439,7 +2035,6 @@ export const collectReverseReachableObjects = (
   let head = 0;
   while (head < queue.length) {
     const cur = queue[head++]!;
-    const curObjStr = `${cur.o.typeName}:${cur.o.id}`;
 
     const compParents = cm.computedReverse.get(`${cur.o.typeName}#${cur.r}`);
     if (compParents) {
@@ -1448,27 +2043,35 @@ export const collectReverseReachableObjects = (
       }
     }
 
-    const usersetKey = `${curObjStr}#${cur.r}`;
-    seedFromUserKey(usersetKey);
+    if (cur.rel.hasUsersetConsumers) {
+      const usersetKey = `${cur.o.typeName}:${cur.o.id}#${cur.r}`;
+      seedFromUserKey(usersetKey);
+    }
 
-    const ttuEdges = cm.ttuReverse.get(cur.r);
-    if (ttuEdges) {
-      const scanTtuTuples = (tuples: readonly Tuple[]): void => {
-        for (let i = 0; i < tuples.length; i++) {
-          const t = tuples[i]!;
-          if (t.user.kind !== "direct") continue;
-          const tsRel = getCompiledRelation(cm, t.object.typeName, t.relation);
-          if (!tsRel || !allowsCompiledDirectUser(tsRel, t.user, t.condition?.name)) continue;
+    if (cur.rel.hasTtuConsumers) {
+      const ttuEdges = ttuTargetEdgesByRel.get(cur.r);
+      if (ttuEdges) {
+        const curObjStr = `${cur.o.typeName}:${cur.o.id}`;
+        const handleTtuTuple = (t: Tuple): void => {
+          if (t.user.kind !== "direct") return;
           for (let j = 0; j < ttuEdges.length; j++) {
             const edge = ttuEdges[j]!;
-            if (edge.ownerType === t.object.typeName && edge.tupleset === t.relation) {
-              enqueue(t.object, edge.ownerRel);
+            if (edge.ownerType !== t.object.typeName || edge.tupleset !== t.relation) continue;
+            if (
+              edge.ownerType === targetType &&
+              computedOnlyToTarget.has(edge.ownerCompiled) &&
+              seenCandidates.has(t.object.id)
+            ) {
+              continue;
             }
+            const tsRel = getCompiledRelation(cm, t.object.typeName, t.relation);
+            if (!tsRel || !allowsCompiledDirectUser(tsRel, t.user, t.condition?.name)) return;
+            enqueue(t.object, edge.ownerRel, edge.ownerCompiled);
           }
-        }
-      };
-      scanTtuTuples(baseIndex.getByUserKey(curObjStr));
-      if (extraIndex) scanTtuTuples(extraIndex.getByUserKey(curObjStr));
+        };
+        visitUserTuples(baseIndex, curObjStr, handleTtuTuple);
+        if (extraIndex) visitUserTuples(extraIndex, curObjStr, handleTtuTuple);
+      }
     }
   }
 
@@ -1486,10 +2089,11 @@ export const listObjects = (
 ): ObjectRef[] => {
   const index = getOrBuildTupleIndex(ts);
   const candidates = collectReverseReachableObjects(m, index, undefined, u, targetType, r);
+  const sharedMemo = new Map<string, "allowed" | "denied">();
   const out: ObjectRef[] = [];
   for (let i = 0; i < candidates.length; i++) {
     const o = candidates[i]!;
-    if (evalCheckWithIndex(m, index, undefined, ce, fuel, u, o, r) === "allowed") {
+    if (evalCheckWithIndex(m, index, undefined, ce, fuel, u, o, r, undefined, sharedMemo) === "allowed") {
       out.push(o);
     }
   }
@@ -1514,6 +2118,9 @@ export const listUsersConcrete = (
 /* -------------------------------------------------------------------------- */
 /*  OpenFGA `Expand` userset tree (mirrors Warded.Eval.expand, Lean O13)      */
 /* -------------------------------------------------------------------------- */
+
+const bucketDirectObjects = (bucket: ObjectRelationBucket | undefined): readonly Tuple[] =>
+  bucket === undefined ? EMPTY_TUPLES : (bucket.directObjects ?? bucket.all);
 
 const expandExpr = (
   cm: CompiledModel,
@@ -1553,9 +2160,9 @@ const expandExpr = (
             }
           }
         };
-        pushTargets(lookupInternalBucket(index, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES);
+        pushTargets(bucketDirectObjects(lookupInternalBucket(index, o, e.tupleset)));
         if (ctxIndex) {
-          pushTargets(lookupInternalBucket(ctxIndex, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES);
+          pushTargets(bucketDirectObjects(lookupInternalBucket(ctxIndex, o, e.tupleset)));
         }
       }
       return { kind: "ttu", tupleset: e.tupleset, computedUserset: e.computedUserset, targets };
@@ -1762,13 +2369,13 @@ export const validateTupleAgainstModel = (
       message: `Tuple relation '${t.object.typeName}#${t.relation}' not found in model`,
     });
   }
-  if (!rel.allowedShapes.has(userRestrictionShapeKey(t.user))) {
-    throw new WardedValidationError({
-      code: errorCode,
-      message: `Tuple user '${formatUserRef(t.user)}' is not allowed on '${t.object.typeName}#${t.relation}'`,
-    });
-  }
   if (!allowsCompiledDirectUser(rel, t.user, t.condition?.name)) {
+    if (!rel.allowedShapes.has(userRestrictionShapeKey(t.user))) {
+      throw new WardedValidationError({
+        code: errorCode,
+        message: `Tuple user '${formatUserRef(t.user)}' is not allowed on '${t.object.typeName}#${t.relation}'`,
+      });
+    }
     throw new WardedValidationError({
       code: conditionMismatchCode,
       message: `Tuple user '${formatUserRef(t.user)}'${t.condition ? ` with '${t.condition.name}'` : ""} is not allowed on '${t.object.typeName}#${t.relation}'`,
@@ -1812,6 +2419,35 @@ export const raiseIndeterminateError = (
   }
 };
 
+const validateCheckInputsCompiled = (
+  cm: CompiledModel,
+  m: AuthModel,
+  u: UserRef,
+  o: ObjectRef,
+  r: string,
+  contextualTuples: readonly Tuple[],
+): CompiledRelation => {
+  const relMap = cm.relations.get(o.typeName);
+  if (!relMap) {
+    throw new WardedValidationError({
+      code: 2000,
+      message: `Object type '${o.typeName}' is not defined in model`,
+    });
+  }
+  const rootRel = relMap.get(r);
+  if (!rootRel) {
+    throw new WardedValidationError({
+      code: 2000,
+      message: `Relation '${o.typeName}#${r}' is not defined in model`,
+    });
+  }
+  validateUserRefInModel(cm, u, 2000);
+  if (contextualTuples.length > 0) {
+    validateContextualTuples(m, contextualTuples, 2027);
+  }
+  return rootRel;
+};
+
 export const validateCheckInputs = (
   m: AuthModel,
   u: UserRef,
@@ -1819,22 +2455,10 @@ export const validateCheckInputs = (
   r: string,
   contextualTuples: readonly Tuple[] = [],
 ): void => {
-  const cm = compileModel(m);
-  if (!cm.types.has(o.typeName)) {
-    throw new WardedValidationError({
-      code: 2000,
-      message: `Object type '${o.typeName}' is not defined in model`,
-    });
-  }
-  if (!getCompiledRelation(cm, o.typeName, r)) {
-    throw new WardedValidationError({
-      code: 2000,
-      message: `Relation '${o.typeName}#${r}' is not defined in model`,
-    });
-  }
-  validateUserRefInModel(cm, u, 2000);
-  validateContextualTuples(m, contextualTuples, 2027);
+  validateCheckInputsCompiled(compileModel(m), m, u, o, r, contextualTuples);
 };
+
+const noCondError = (): string | undefined => undefined;
 
 export const checkStrictWithIndex = (
   m: AuthModel,
@@ -1845,11 +2469,31 @@ export const checkStrictWithIndex = (
   contextualTuples: readonly Tuple[] = [],
   maxDepth: number = DEFAULT_MAX_DEPTH,
   context?: Readonly<Record<string, unknown>>,
+  sharedMemo?: Map<string, "allowed" | "denied">,
 ): { readonly allowed: boolean; readonly outcome: CheckOutcome } => {
-  validateCheckInputs(m, u, o, r, contextualTuples);
+  const cm = compileModel(m);
+  const rootRel = validateCheckInputsCompiled(cm, m, u, o, r, contextualTuples);
   const ctxIndex = contextualTuples.length > 0 ? getOrBuildTupleIndex(contextualTuples) : undefined;
-  const { evalCond, getLastError } = createConditionEvaluator(m, context);
-  const outcome = evalCheckWithIndex(m, index, ctxIndex, evalCond, maxDepth, u, o, r);
+  let evalCond: CondEval = alwaysSatisfiedCondEval;
+  let getLastError: () => string | undefined = noCondError;
+  if (rootRel.hasConditions) {
+    const ce = createConditionEvaluator(m, context);
+    evalCond = ce.evalCond;
+    getLastError = ce.getLastError;
+  }
+  const outcome = evalCheckCompiled(
+    cm,
+    rootRel,
+    index,
+    ctxIndex,
+    evalCond,
+    maxDepth,
+    u,
+    o,
+    r,
+    undefined,
+    sharedMemo,
+  );
   raiseIndeterminateError(outcome, maxDepth, getLastError);
   return { allowed: outcome === "allowed", outcome };
 };
@@ -1863,17 +2507,108 @@ export const checkStrict = (
   contextualTuples: readonly Tuple[] = [],
   maxDepth: number = DEFAULT_MAX_DEPTH,
   context?: Readonly<Record<string, unknown>>,
-): { readonly allowed: boolean; readonly outcome: CheckOutcome } =>
-  checkStrictWithIndex(
-    m,
-    getOrBuildTupleIndex(storedTuples),
-    u,
-    o,
-    r,
-    contextualTuples,
-    maxDepth,
-    context,
-  );
+): { readonly allowed: boolean; readonly outcome: CheckOutcome } => {
+  if (Object.isFrozen(storedTuples)) {
+    return checkStrictWithIndex(
+      m,
+      getOrBuildTupleIndex(storedTuples),
+      u,
+      o,
+      r,
+      contextualTuples,
+      maxDepth,
+      context,
+    );
+  }
+
+  const cm = compileModel(m);
+  const rootRel = validateCheckInputsCompiled(cm, m, u, o, r, contextualTuples);
+  if (maxDepth <= 0) {
+    raiseIndeterminateError("depthExceeded", maxDepth, noCondError);
+  }
+  if (u.kind === "userset" && u.relation === r && objectRefEq(u.object, o)) {
+    return { allowed: true, outcome: "allowed" };
+  }
+
+  let evalCond: CondEval = alwaysSatisfiedCondEval;
+  let getLastError: () => string | undefined = noCondError;
+  if (rootRel.hasConditions) {
+    const ce = createConditionEvaluator(m, context);
+    evalCond = ce.evalCond;
+    getLastError = ce.getLastError;
+  }
+
+  if (rootRel.def.rewrite.kind === "this") {
+    let acc: CheckOutcome = "denied";
+    let hasUsersets = false;
+    const oType = o.typeName;
+    const oId = o.id;
+
+    const scanDirect = (list: readonly Tuple[]): CheckOutcome | undefined => {
+      if (u.kind === "direct") {
+        const uType = u.ref.typeName;
+        const uId = u.ref.id;
+        for (let i = 0; i < list.length; i++) {
+          const t = list[i]!;
+          if (t.relation !== r || t.object.id !== oId || t.object.typeName !== oType) continue;
+          const tu = t.user;
+          if (tu.kind === "direct") {
+            if (tu.ref.id !== uId || tu.ref.typeName !== uType) continue;
+            if (allowsCompiledDirectUser(rootRel, tu, t.condition?.name)) {
+              const cur = outcomeFromCond(evalTupleCond(evalCond, t));
+              acc = outcomeOr(acc, cur);
+              if (acc === "allowed") return "allowed";
+            }
+          } else if (tu.kind === "wildcard") {
+            if (tu.typeName === uType && allowsCompiledDirectUser(rootRel, tu, t.condition?.name)) {
+              const cur = outcomeFromCond(evalTupleCond(evalCond, t));
+              acc = outcomeOr(acc, cur);
+              if (acc === "allowed") return "allowed";
+            }
+          } else if (allowsCompiledDirectUser(rootRel, tu, t.condition?.name)) {
+            hasUsersets = true;
+          }
+        }
+        return undefined;
+      }
+
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i]!;
+        if (t.relation !== r || t.object.id !== oId || t.object.typeName !== oType) continue;
+        if (userMatchesDirectOrWildcard(u, t.user)) {
+          if (allowsCompiledDirectUser(rootRel, t.user, t.condition?.name)) {
+            const cur = outcomeFromCond(evalTupleCond(evalCond, t));
+            acc = outcomeOr(acc, cur);
+            if (acc === "allowed") return "allowed";
+          }
+        } else if (
+          t.user.kind === "userset" &&
+          allowsCompiledDirectUser(rootRel, t.user, t.condition?.name)
+        ) {
+          hasUsersets = true;
+        }
+      }
+      return undefined;
+    };
+
+    if (scanDirect(storedTuples) === "allowed") {
+      return { allowed: true, outcome: "allowed" };
+    }
+    if (contextualTuples.length > 0 && scanDirect(contextualTuples) === "allowed") {
+      return { allowed: true, outcome: "allowed" };
+    }
+    if (!hasUsersets) {
+      raiseIndeterminateError(acc, maxDepth, getLastError);
+      return { allowed: false, outcome: acc };
+    }
+  }
+
+  const fwdIndex = buildForwardTupleIndex(storedTuples);
+  const ctxIndex = contextualTuples.length > 0 ? buildForwardTupleIndex(contextualTuples) : undefined;
+  const outcome = evalCheckCompiled(cm, rootRel, fwdIndex, ctxIndex, evalCond, maxDepth, u, o, r);
+  raiseIndeterminateError(outcome, maxDepth, getLastError);
+  return { allowed: outcome === "allowed", outcome };
+};
 
 export interface PrefetchedTupleBucket {
   readonly object: ObjectRef;
@@ -1895,6 +2630,8 @@ export const checkStrictAsync = async (
 ): Promise<{ readonly allowed: boolean; readonly outcome: CheckOutcome; readonly fetchedBuckets: number }> => {
   assertNotAborted(signal);
   validateCheckInputs(m, u, o, r, contextualTuples);
+  const cm = compileModel(m);
+  const rootRel = getCompiledRelation(cm, o.typeName, r)!;
 
   const memo = new Map<string, readonly Tuple[]>();
   let fetchedBuckets = 0;
@@ -1921,7 +2658,13 @@ export const checkStrictAsync = async (
     return combined;
   };
 
-  const { evalCond, getLastError } = createConditionEvaluator(m, context);
+  let evalCond: CondEval = alwaysSatisfiedCondEval;
+  let getLastError: () => string | undefined = noCondError;
+  if (rootRel.hasConditions) {
+    const ce = createConditionEvaluator(m, context);
+    evalCond = ce.evalCond;
+    getLastError = ce.getLastError;
+  }
   const outcome = await evalCheckScopedAsync(m, cachedLookup, evalCond, maxDepth, [], u, o, r, signal);
   raiseIndeterminateError(outcome, maxDepth, getLastError);
   return { allowed: outcome === "allowed", outcome, fetchedBuckets };
@@ -1962,13 +2705,33 @@ export const listObjectsStrictWithIndex = (
   context?: Readonly<Record<string, unknown>>,
 ): ObjectRef[] => {
   validateListObjectsInputs(m, u, targetType, r, contextualTuples);
+  const cm = compileModel(m);
+  const targetRel = getCompiledRelation(cm, targetType, r)!;
   const ctxIndex = contextualTuples.length > 0 ? getOrBuildTupleIndex(contextualTuples) : undefined;
-  const { evalCond, getLastError } = createConditionEvaluator(m, context);
+  let evalCond: CondEval = alwaysSatisfiedCondEval;
+  let getLastError: () => string | undefined = noCondError;
+  if (targetRel.hasConditions) {
+    const ce = createConditionEvaluator(m, context);
+    evalCond = ce.evalCond;
+    getLastError = ce.getLastError;
+  }
   const candidates = collectReverseReachableObjects(m, index, ctxIndex, u, targetType, r);
+  const sharedMemo = new Map<string, "allowed" | "denied">();
   const result: ObjectRef[] = [];
   for (let i = 0; i < candidates.length; i++) {
     const obj = candidates[i]!;
-    const outcome = evalCheckWithIndex(m, index, ctxIndex, evalCond, maxDepth, u, obj, r);
+    const outcome = evalCheckWithIndex(
+      m,
+      index,
+      ctxIndex,
+      evalCond,
+      maxDepth,
+      u,
+      obj,
+      r,
+      undefined,
+      sharedMemo,
+    );
     raiseIndeterminateError(outcome, maxDepth, getLastError);
     if (outcome === "allowed") result.push(obj);
   }
@@ -1984,8 +2747,138 @@ export const listObjectsStrict = (
   contextualTuples: readonly Tuple[] = [],
   maxDepth: number = DEFAULT_MAX_DEPTH,
   context?: Readonly<Record<string, unknown>>,
-): ObjectRef[] =>
-  listObjectsStrictWithIndex(
+): ObjectRef[] => {
+  if (Object.isFrozen(storedTuples)) {
+    return listObjectsStrictWithIndex(
+      m,
+      getOrBuildTupleIndex(storedTuples),
+      u,
+      targetType,
+      r,
+      contextualTuples,
+      maxDepth,
+      context,
+    );
+  }
+
+  validateListObjectsInputs(m, u, targetType, r, contextualTuples);
+
+  if (u.kind !== "userset") {
+    const cm = compileModel(m);
+    const targetRel = getCompiledRelation(cm, targetType, r)!;
+    const directCandidates: ObjectRef[] = [];
+    let seenIds: Set<string> | undefined;
+    let needsReverseWalk = false;
+    let allDirectlyAllowed = maxDepth > 0 && targetRel.hasUnconditionalDirectShortcut;
+
+    const scanSeeds = (list: readonly Tuple[]): void => {
+      if (u.kind === "direct") {
+        const uType = u.ref.typeName;
+        const uId = u.ref.id;
+        for (let i = 0; i < list.length; i++) {
+          const t = list[i]!;
+          const tu = t.user;
+          if (tu.kind === "direct") {
+            if (tu.ref.id !== uId || tu.ref.typeName !== uType) continue;
+          } else if (tu.kind === "wildcard") {
+            if (tu.typeName !== uType) continue;
+          } else {
+            continue;
+          }
+          const rel = getCompiledRelation(cm, t.object.typeName, t.relation);
+          if (!rel || !allowsCompiledDirectUser(rel, tu, t.condition?.name)) continue;
+          if (!rel.isReverseSink) {
+            needsReverseWalk = true;
+            return;
+          }
+          if (t.object.typeName === targetType && t.relation === r) {
+            if (t.condition !== undefined) {
+              allDirectlyAllowed = false;
+            }
+            const id = t.object.id;
+            if (!seenIds) {
+              seenIds = new Set<string>();
+              seenIds.add(id);
+              directCandidates.push(t.object);
+            } else {
+              const prev = seenIds.size;
+              seenIds.add(id);
+              if (seenIds.size !== prev) directCandidates.push(t.object);
+            }
+          }
+        }
+        return;
+      }
+
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i]!;
+        if (!userMatchesDirectOrWildcard(u, t.user)) continue;
+        const rel = getCompiledRelation(cm, t.object.typeName, t.relation);
+        if (!rel || !allowsCompiledDirectUser(rel, t.user, t.condition?.name)) continue;
+        if (!rel.isReverseSink) {
+          needsReverseWalk = true;
+          return;
+        }
+        if (t.object.typeName === targetType && t.relation === r) {
+          if (t.condition !== undefined) {
+            allDirectlyAllowed = false;
+          }
+          const id = t.object.id;
+          if (!seenIds) {
+            seenIds = new Set<string>();
+            seenIds.add(id);
+            directCandidates.push(t.object);
+          } else if (!seenIds.has(id)) {
+            seenIds.add(id);
+            directCandidates.push(t.object);
+          }
+        }
+      }
+    };
+
+    scanSeeds(storedTuples);
+    if (!needsReverseWalk && contextualTuples.length > 0) {
+      scanSeeds(contextualTuples);
+    }
+
+    if (!needsReverseWalk) {
+      if (directCandidates.length === 0 || allDirectlyAllowed) {
+        return directCandidates;
+      }
+      let evalCond: CondEval = alwaysSatisfiedCondEval;
+      let getLastError: () => string | undefined = noCondError;
+      if (targetRel.hasConditions) {
+        const ce = createConditionEvaluator(m, context);
+        evalCond = ce.evalCond;
+        getLastError = ce.getLastError;
+      }
+      const fwdIndex = buildForwardTupleIndex(storedTuples);
+      const ctxIndex =
+        contextualTuples.length > 0 ? buildForwardTupleIndex(contextualTuples) : undefined;
+      const sharedMemo = new Map<string, "allowed" | "denied">();
+      const result: ObjectRef[] = [];
+      for (let i = 0; i < directCandidates.length; i++) {
+        const obj = directCandidates[i]!;
+        const outcome = evalCheckWithIndex(
+          m,
+          fwdIndex,
+          ctxIndex,
+          evalCond,
+          maxDepth,
+          u,
+          obj,
+          r,
+          undefined,
+          sharedMemo,
+        );
+        raiseIndeterminateError(outcome, maxDepth, getLastError);
+        if (outcome === "allowed") result.push(obj);
+      }
+      return result;
+    }
+  }
+
+  return listObjectsStrictWithIndex(
     m,
     getOrBuildTupleIndex(storedTuples),
     u,
@@ -1995,6 +2888,7 @@ export const listObjectsStrict = (
     maxDepth,
     context,
   );
+};
 
 const walkReachableForListUsers = (
   cm: CompiledModel,
@@ -2112,14 +3006,14 @@ const walkReachableForListUsers = (
           if (!tsRel) return;
           scanTtu(
             tsRel,
-            lookupInternalBucket(baseIndex, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES,
+            bucketDirectObjects(lookupInternalBucket(baseIndex, o, e.tupleset)),
             e.computedUserset,
             propagateErr,
           );
           if (extraIndex) {
             scanTtu(
               tsRel,
-              lookupInternalBucket(extraIndex, o, e.tupleset)?.directObjects ?? EMPTY_TUPLES,
+              bucketDirectObjects(lookupInternalBucket(extraIndex, o, e.tupleset)),
               e.computedUserset,
               propagateErr,
             );
@@ -2160,17 +3054,14 @@ const makeFreshWildcardProbe = (
   return { kind: "direct", ref: { typeName, id } };
 };
 
-export const listUsersStrictWithIndex = (
+const validateListUsersInputs = (
+  cm: CompiledModel,
   m: AuthModel,
-  index: ReadonlyTupleIndex,
   o: ObjectRef,
   r: string,
   filters: readonly UserFilter[],
-  contextualTuples: readonly Tuple[] = [],
-  maxDepth: number = DEFAULT_MAX_DEPTH,
-  context?: Readonly<Record<string, unknown>>,
-): UserRef[] => {
-  const cm = compileModel(m);
+  contextualTuples: readonly Tuple[],
+): CompiledRelation => {
   if (!cm.types.has(o.typeName)) {
     throw new WardedValidationError({
       code: 2021,
@@ -2200,10 +3091,31 @@ export const listUsersStrictWithIndex = (
     }
   }
   validateContextualTuples(m, contextualTuples, 2000);
+  return rootRel;
+};
+
+export const listUsersStrictWithIndex = (
+  m: AuthModel,
+  index: ReadonlyTupleIndex,
+  o: ObjectRef,
+  r: string,
+  filters: readonly UserFilter[],
+  contextualTuples: readonly Tuple[] = [],
+  maxDepth: number = DEFAULT_MAX_DEPTH,
+  context?: Readonly<Record<string, unknown>>,
+): UserRef[] => {
+  const cm = compileModel(m);
+  const rootRel = validateListUsersInputs(cm, m, o, r, filters, contextualTuples);
 
   const baseIndex = resolveInternalIndex(index) ?? index;
   const ctxIndex = contextualTuples.length > 0 ? getOrBuildTupleIndex(contextualTuples) : undefined;
-  const { evalCond, getLastError } = createConditionEvaluator(m, context);
+  let evalCond: CondEval = alwaysSatisfiedCondEval;
+  let getLastError: () => string | undefined = noCondError;
+  if (rootRel.hasConditions) {
+    const ce = createConditionEvaluator(m, context);
+    evalCond = ce.evalCond;
+    getLastError = ce.getLastError;
+  }
   const results: UserRef[] = [];
   const seen = new Set<string>();
   const addUnique = (ref: UserRef) => {
@@ -2279,8 +3191,86 @@ export const listUsersStrict = (
   contextualTuples: readonly Tuple[] = [],
   maxDepth: number = DEFAULT_MAX_DEPTH,
   context?: Readonly<Record<string, unknown>>,
-): UserRef[] =>
-  listUsersStrictWithIndex(
+): UserRef[] => {
+  if (!Object.isFrozen(storedTuples) && maxDepth > 0 && filters.length === 1 && filters[0]!.relation === undefined) {
+    const cm = compileModel(m);
+    const rootRel = validateListUsersInputs(cm, m, o, r, filters, contextualTuples);
+    if (rootRel.def.rewrite.kind === "this") {
+      const filterType = filters[0]!.typeName;
+      let evalCond: CondEval = alwaysSatisfiedCondEval;
+      let getLastError: () => string | undefined = noCondError;
+      if (rootRel.hasConditions) {
+        const ce = createConditionEvaluator(m, context);
+        evalCond = ce.evalCond;
+        getLastError = ce.getLastError;
+      }
+
+      const oType = o.typeName;
+      const oId = o.id;
+      const seenIds = new Set<string>();
+      const concrete: UserRef[] = [];
+      let hasWildcard = false;
+      let hasUserset = false;
+      const allowsUncondDirectFilter = allowsCompiledDirectUser(
+        rootRel,
+        { kind: "direct", ref: { typeName: filterType, id: "_" } },
+        undefined,
+      );
+
+      const scan = (list: readonly Tuple[]): void => {
+        for (let i = 0; i < list.length; i++) {
+          const t = list[i]!;
+          if (t.relation !== r || t.object.id !== oId || t.object.typeName !== oType) continue;
+          const tu = t.user;
+          if (tu.kind === "direct") {
+            if (tu.ref.typeName !== filterType) continue;
+            if (t.condition === undefined) {
+              if (!allowsUncondDirectFilter) continue;
+            } else {
+              if (!allowsCompiledDirectUser(rootRel, tu, t.condition.name)) continue;
+              const c = evalCond(t);
+              if (c === "error") raiseIndeterminateError("conditionError", maxDepth, getLastError);
+              if (c === "unsatisfied") continue;
+            }
+            const id = tu.ref.id;
+            const prevSize = seenIds.size;
+            seenIds.add(id);
+            if (seenIds.size !== prevSize) {
+              concrete.push(tu);
+            }
+          } else if (tu.kind === "userset") {
+            if (allowsCompiledDirectUser(rootRel, tu, t.condition?.name)) {
+              hasUserset = true;
+              return;
+            }
+          } else if (
+            tu.typeName === filterType &&
+            allowsCompiledDirectUser(rootRel, tu, t.condition?.name)
+          ) {
+            if (t.condition !== undefined) {
+              const c = evalCond(t);
+              if (c === "error") raiseIndeterminateError("conditionError", maxDepth, getLastError);
+              if (c === "unsatisfied") continue;
+            }
+            hasWildcard = true;
+          }
+        }
+      };
+
+      scan(storedTuples);
+      if (!hasUserset && contextualTuples.length > 0) {
+        scan(contextualTuples);
+      }
+      if (!hasUserset) {
+        if (hasWildcard) {
+          concrete.unshift({ kind: "wildcard", typeName: filterType });
+        }
+        return concrete;
+      }
+    }
+  }
+
+  return listUsersStrictWithIndex(
     m,
     getOrBuildTupleIndex(storedTuples),
     o,
@@ -2290,3 +3280,4 @@ export const listUsersStrict = (
     maxDepth,
     context,
   );
+};

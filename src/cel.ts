@@ -859,12 +859,16 @@ const DURATION_UNIT_NS: Readonly<Record<string, bigint>> = {
   h: 3_600_000_000_000n,
 };
 
+const durationCache = new Map<string, CelDuration>();
+
 export function parseDuration(raw: string): CelDuration {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > 256) {
     throw new CelEvalError(
       `Invalid duration '${typeof raw === "string" ? raw.slice(0, 64) : String(raw)}'`,
     );
   }
+  const cached = durationCache.get(raw);
+  if (cached) return cached;
   let s = raw.trim();
   let sign = 1n;
   if (s.startsWith("-")) {
@@ -897,7 +901,10 @@ export function parseDuration(raw: string): CelDuration {
   if (matchedLen !== s.length || matchedLen === 0) {
     throw new CelEvalError(`Invalid duration '${raw}'`);
   }
-  return makeCelDurationFromNs(sign * totalNs);
+  const res = makeCelDurationFromNs(sign * totalNs);
+  if (durationCache.size > 2048) durationCache.clear();
+  durationCache.set(raw, res);
+  return res;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2124,7 +2131,7 @@ function evalComprehensionMacro(
   }
   const varName = ast.args[0]!.name;
   const body = ast.args[1]!;
-  let items: CelValue[];
+  let items: readonly CelValue[];
   if (Array.isArray(target)) {
     if (target.length > MAX_CEL_COLLECTION_SIZE) {
       throw new CelEvalError(
@@ -2132,7 +2139,7 @@ function evalComprehensionMacro(
       );
     }
     chargeWork(budget, target.length);
-    items = [...target];
+    items = target;
   } else if (isCelMap(target)) {
     const keys = Object.keys(target);
     if (keys.length > MAX_CEL_COLLECTION_SIZE) {
@@ -2429,8 +2436,15 @@ export function parseConditionParamTypeString(
 interface CompiledCondition {
   readonly paramNames: readonly string[];
   readonly paramTypes: readonly ConditionParamType[];
+  readonly paramCacheKeys: readonly string[];
   readonly ast: CelAst;
 }
+
+const formatParamTypeKey = (pt: ConditionParamType): string => {
+  const base = pt.typeName.toLowerCase();
+  if (!pt.genericTypes || pt.genericTypes.length === 0) return base;
+  return `${base}<${pt.genericTypes.map(formatParamTypeKey).join(",")}>`;
+};
 
 const compiledConditionCache = new WeakMap<ConditionDef, CompiledCondition>();
 
@@ -2442,13 +2456,18 @@ function getCompiledCondition(condDef: ConditionDef): CompiledCondition {
     const entries = Object.entries(condDef.parameters);
     const paramNames: string[] = new Array(entries.length);
     const paramTypes: ConditionParamType[] = new Array(entries.length);
+    const paramCacheKeys: string[] = new Array(entries.length);
     for (let i = 0; i < entries.length; i++) {
-      paramNames[i] = entries[i]![0];
-      paramTypes[i] = entries[i]![1];
+      const name = entries[i]![0];
+      const pt = entries[i]![1];
+      paramNames[i] = name;
+      paramTypes[i] = pt;
+      paramCacheKeys[i] = `${name}\0${formatParamTypeKey(pt)}`;
     }
     compiled = {
       paramNames,
       paramTypes,
+      paramCacheKeys,
       ast,
     };
     compiledConditionCache.set(condDef, compiled);
@@ -2456,11 +2475,17 @@ function getCompiledCondition(condDef: ConditionDef): CompiledCondition {
   return compiled;
 }
 
+interface CachedCoercedParam {
+  readonly value: CelValue;
+  readonly workCost: number;
+}
+
 function evalCompiledConditionDirect(
   condDef: ConditionDef,
   primaryContext: Readonly<Record<string, unknown>> | undefined,
   fallbackContext: Readonly<Record<string, unknown>> | undefined,
   onError: (msg: string) => void,
+  fallbackCache?: Map<string, CachedCoercedParam>,
 ): CondOutcome {
   try {
     const compiled = getCompiledCondition(condDef);
@@ -2468,26 +2493,39 @@ function evalCompiledConditionDirect(
     const env = Object.create(null) as Record<string, CelValue>;
     const names = compiled.paramNames;
     const types = compiled.paramTypes;
+    const cacheKeys = compiled.paramCacheKeys;
     for (let i = 0; i < names.length; i++) {
       const paramName = names[i]!;
-      let raw: unknown;
       if (
         primaryContext !== undefined &&
         Object.hasOwn(primaryContext, paramName) &&
         primaryContext[paramName] !== undefined
       ) {
-        raw = primaryContext[paramName];
+        env[paramName] = coerceParamValue(paramName, primaryContext[paramName], types[i]!, budget);
       } else if (
         fallbackContext !== undefined &&
         Object.hasOwn(fallbackContext, paramName) &&
         fallbackContext[paramName] !== undefined
       ) {
-        raw = fallbackContext[paramName];
+        if (fallbackCache !== undefined) {
+          const ck = cacheKeys[i]!;
+          const cached = fallbackCache.get(ck);
+          if (cached !== undefined) {
+            chargeWork(budget, cached.workCost);
+            env[paramName] = cached.value;
+            continue;
+          }
+          const stepsBefore = budget.steps;
+          const coerced = coerceParamValue(paramName, fallbackContext[paramName], types[i]!, budget);
+          fallbackCache.set(ck, { value: coerced, workCost: budget.steps - stepsBefore });
+          env[paramName] = coerced;
+        } else {
+          env[paramName] = coerceParamValue(paramName, fallbackContext[paramName], types[i]!, budget);
+        }
       } else {
         onError(`Missing required parameter '${paramName}' for condition '${condDef.name}'`);
         return "error";
       }
-      env[paramName] = coerceParamValue(paramName, raw, types[i]!, budget);
     }
     const result = evalCelAst(compiled.ast, env, budget, 0);
     if (typeof result !== "boolean") {
@@ -2588,6 +2626,8 @@ export function createConditionEvaluator(
   requestContext?: Readonly<Record<string, unknown>>,
 ): { readonly evalCond: CondEval; readonly getLastError: () => string | undefined } {
   let lastError: string | undefined;
+  let evalCount = 0;
+  let fallbackCache: Map<string, CachedCoercedParam> | undefined;
 
   const evalCond: CondEval = (tuple: Tuple): CondOutcome => {
     const cond = tuple.condition;
@@ -2611,9 +2651,19 @@ export function createConditionEvaluator(
       return "error";
     }
 
-    return evalCompiledConditionDirect(condDef, cond.context, requestContext, (msg) => {
-      lastError ??= msg;
-    });
+    evalCount++;
+    if (evalCount === 2 && requestContext !== undefined) {
+      fallbackCache = new Map();
+    }
+    return evalCompiledConditionDirect(
+      condDef,
+      cond.context,
+      requestContext,
+      (msg) => {
+        lastError ??= msg;
+      },
+      fallbackCache,
+    );
   };
 
   return {

@@ -380,4 +380,108 @@ type document
       evaluateConditionExpression({ name: "deep", parameters: {}, expression: deepExpr }, {}).outcome,
     ).toBe("error");
   });
+
+  test("preserves fail-closed cyclic exclusion in listObjects and temporal/dynamic context cache isolation", async () => {
+    // 1. Cyclic exclusion graph: o2 = base but not X, X -> o2; o1 = base and X.
+    //    Shared memo MUST NOT leak X=denied from o1 into o2 (where X cycles on o2 and must fail closed).
+    const cyclicExclModel = Dsl.parse(`
+model
+  schema 1.1
+type user
+type node
+  relations
+    define base: [user]
+    define link: [node]
+    define check_link: check_link from link
+    define sub: [user] or check_link
+    define allowed: base but not sub
+`);
+    const cyclicEngine = Warded.createEngine();
+    await cyclicEngine.setModel("cyc", cyclicExclModel);
+    await cyclicEngine.write({
+      tenantId: "cyc",
+      writes: [
+        // Cycle: n2 -> link -> x -> link -> n2
+        { user: "user:alice", relation: "base", object: "node:n1" },
+        { user: "user:alice", relation: "base", object: "node:n2" },
+        { user: "node:x", relation: "link", object: "node:n1" },
+        { user: "node:x", relation: "link", object: "node:n2" },
+        { user: "node:n2", relation: "link", object: "node:x" },
+      ],
+    });
+    // Both n1 and n2 traverse x -> n2 -> x (a cycle in sub), so NEITHER may be granted!
+    const cyclicListed = await cyclicEngine.listObjects({
+      tenantId: "cyc",
+      user: "user:alice",
+      type: "node",
+      relation: "allowed",
+    });
+    expect(cyclicListed.objects).toEqual([]);
+
+    // 2. Temporal condition (current_time reachable) never serves stale cache across advancing timestamps
+    const abacEngine = Warded.createEngine();
+    await abacEngine.setModel("abac", ABAC_MODEL);
+    await abacEngine.write({
+      tenantId: "abac",
+      writes: [
+        {
+          user: "user:bob",
+          relation: "viewer",
+          object: "document:1",
+          condition: {
+            name: "non_expired_grant",
+            context: { grant_time: "2026-01-01T00:00:00Z", grant_duration: "1h" },
+          },
+        },
+      ],
+    });
+    const beforeExp1 = await abacEngine.check({
+      tenantId: "abac",
+      user: "user:bob",
+      relation: "viewer",
+      object: "document:1",
+      context: { current_time: "2026-01-01T00:30:00Z" },
+    });
+    expect(beforeExp1.allowed).toBe(true);
+    expect(beforeExp1.cached).toBe(false);
+
+    const beforeExp2 = await abacEngine.check({
+      tenantId: "abac",
+      user: "user:bob",
+      relation: "viewer",
+      object: "document:1",
+      context: { current_time: "2026-01-01T00:30:00Z" },
+    });
+    expect(beforeExp2.allowed).toBe(true);
+    expect(beforeExp2.cached).toBe(true);
+
+    const afterExp = await abacEngine.check({
+      tenantId: "abac",
+      user: "user:bob",
+      relation: "viewer",
+      object: "document:1",
+      context: { current_time: "2026-01-01T02:00:00Z" },
+    });
+    expect(afterExp.allowed).toBe(false);
+    expect(afterExp.cached).toBe(false);
+
+    // 3. listObjects cache returns defensive copy so caller mutation cannot corrupt cached entries
+    const l1 = await abacEngine.listObjects({
+      tenantId: "abac",
+      user: "user:bob",
+      type: "document",
+      relation: "viewer",
+      context: { current_time: "2026-01-01T00:30:00Z" },
+    });
+    expect(l1.objects.map((o) => o.id)).toEqual(["1"]);
+    (l1.objects as unknown as { push: (x: unknown) => void }).push({ typeName: "document", id: "evil" });
+    const l2 = await abacEngine.listObjects({
+      tenantId: "abac",
+      user: "user:bob",
+      type: "document",
+      relation: "viewer",
+      context: { current_time: "2026-01-01T00:30:00Z" },
+    });
+    expect(l2.objects.map((o) => o.id)).toEqual(["1"]);
+  });
 });

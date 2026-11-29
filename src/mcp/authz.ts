@@ -2,6 +2,7 @@
 // Zero Node.js or Effect imports. Works across Cloudflare Workers, Node, Bun, Deno, and browsers.
 
 import { McpInsufficientScopeError, UnauthorizedError, WardedValidationError } from "../errors.ts";
+import { getActiveReachableContextKeys, type ReadonlyTupleIndex } from "../eval.ts";
 import type { OidcTokenVerifier } from "../http/auth.ts";
 import type {
   BatchCanEntry,
@@ -570,21 +571,52 @@ const normalizeTargets = <S extends WardedSchema<any, any>>(
 
 const resolveMissingScopes = (
   requiredScopes: readonly string[],
-  grantedScopes: readonly string[],
+  grantedSet: ReadonlySet<string>,
   isScopeSatisfied?: (requiredScope: string, granted: ReadonlySet<string>) => boolean,
 ): readonly string[] => {
   if (requiredScopes.length === 0) return [];
-  const grantedSet = new Set(grantedScopes);
   const matcher = isScopeSatisfied ?? ((req: string, set: ReadonlySet<string>) => set.has(req));
-  const missing: string[] = [];
-  const seen = new Set<string>();
-  for (const scope of requiredScopes) {
-    if (!seen.has(scope) && !matcher(scope, grantedSet)) {
-      seen.add(scope);
-      missing.push(scope);
+  let missing: string[] | undefined;
+  let seen: Set<string> | undefined;
+  for (let i = 0; i < requiredScopes.length; i++) {
+    const scope = requiredScopes[i]!;
+    if (!matcher(scope, grantedSet)) {
+      if (!missing) {
+        missing = [scope];
+      } else if (missing.length === 1) {
+        if (missing[0] !== scope) missing.push(scope);
+      } else {
+        if (!seen) seen = new Set(missing);
+        if (!seen.has(scope)) {
+          seen.add(scope);
+          missing.push(scope);
+        }
+      }
     }
   }
-  return missing;
+  return missing ?? [];
+};
+
+const isPromiseLike = <T>(value: T | Promise<T>): value is Promise<T> =>
+  typeof value === "object" &&
+  value !== null &&
+  typeof (value as { then?: unknown }).then === "function";
+
+const targetNeedsCurrentTime = (
+  model: WardedSchema<any, any>["model"],
+  index: ReadonlyTupleIndex | undefined,
+  objectType: string,
+  relation: string,
+): boolean => {
+  const keys = getActiveReachableContextKeys(model, index, objectType, relation);
+  if (keys === undefined) return true;
+  return keys.includes("current_time");
+};
+
+const objectTypeOfTarget = (object: string | ObjectRef): string => {
+  if (typeof object !== "string") return object.typeName;
+  const idx = object.indexOf(":");
+  return idx > 0 ? object.slice(0, idx) : "";
 };
 
 /**
@@ -595,6 +627,11 @@ export function make<S extends WardedSchema<any, any>>(
   options?: McpAuthorizerOptions,
 ): WardedMcpAuthorizer<S> {
   const userType = options?.userType ?? "user";
+  const schemaModel = client.schema.model;
+  const hasResolveContext = options?.resolveContext !== undefined;
+  const nowFn = options?.now;
+  const isScopeSatisfied = options?.isScopeSatisfied;
+  const onInsufficientScope = options?.onInsufficientScope;
 
   const forPrincipal = (
     principal: McpPrincipal,
@@ -614,15 +651,50 @@ export function make<S extends WardedSchema<any, any>>(
 
     const userRef = `${userType}:${principal.userId}`;
     const tenant = client.tenant(tenantId);
+    const getSnapshotIndexSync = client.engine.store.tuples.getSnapshotIndexSync;
+    const getSyncIndex = (hasContextualTuples: boolean): ReadonlyTupleIndex | undefined =>
+      !hasContextualTuples && getSnapshotIndexSync
+        ? getSnapshotIndexSync(tenantId).index
+        : undefined;
+    const grantedScopes = Object.freeze([...principal.scopes]);
+    const grantedScopeSet = new Set(principal.scopes);
+    const clientId = principal.clientId ?? "";
+    const staticMcpContext: Readonly<Record<string, unknown>> = Object.freeze({
+      granted_scopes: grantedScopes,
+      client_id: clientId,
+    });
+
+    const buildContextSync = (
+      callContext: Readonly<Record<string, unknown>> | undefined,
+      needsCurrentTime: boolean,
+    ): Readonly<Record<string, unknown>> => {
+      if (!needsCurrentTime && callContext === undefined) {
+        return staticMcpContext;
+      }
+      if (callContext === undefined) {
+        return {
+          granted_scopes: grantedScopes,
+          client_id: clientId,
+          current_time: (nowFn ? nowFn() : new Date()).toISOString(),
+        };
+      }
+      return {
+        ...callContext,
+        granted_scopes: grantedScopes,
+        client_id: clientId,
+        ...(needsCurrentTime
+          ? { current_time: (nowFn ? nowFn() : new Date()).toISOString() }
+          : {}),
+      };
+    };
 
     const resolveMergedContext = async (
-      callContext?: Readonly<Record<string, unknown>>,
+      callContext: Readonly<Record<string, unknown>> | undefined,
+      needsCurrentTime: boolean,
     ): Promise<Readonly<Record<string, unknown>>> => {
-      const serverCtx = options?.resolveContext
-        ? await options.resolveContext(principal, { tenantId })
-        : undefined;
+      const serverCtx = await options!.resolveContext!(principal, { tenantId });
       return buildMcpContext(principal, {
-        ...(options?.now ? { now: options.now } : {}),
+        ...(nowFn ? { now: nowFn } : {}),
         extraContext: {
           ...(callContext ?? {}),
           ...(serverCtx ?? {}),
@@ -631,7 +703,7 @@ export function make<S extends WardedSchema<any, any>>(
     };
 
     const checkScopes = (requiredScopes: readonly string[]): readonly string[] =>
-      resolveMissingScopes(requiredScopes, principal.scopes, options?.isScopeSatisfied);
+      resolveMissingScopes(requiredScopes, grantedScopeSet, isScopeSatisfied);
 
     const requireScopes = (...requiredScopes: readonly string[]): void => {
       const missingScopes = checkScopes(requiredScopes);
@@ -641,50 +713,147 @@ export function make<S extends WardedSchema<any, any>>(
         missingScopes,
         grantedScopes: principal.scopes,
       });
-      if (options?.onInsufficientScope) {
-        throw options.onInsufficientScope(err);
+      if (onInsufficientScope) {
+        throw onInsufficientScope(err);
       }
       throw err;
     };
 
-    const can: McpSessionAuthz<S>["can"] = async (target, opts) => {
-      const context = await resolveMergedContext(opts?.context);
-      return tenant.can(userRef as any, target, {
-        ...(opts ?? {}),
-        context: context as any,
-      });
+    const can: McpSessionAuthz<S>["can"] = (target, opts) => {
+      const hasCtx = opts?.contextualTuples !== undefined && opts.contextualTuples.length > 0;
+      const needsTime = targetNeedsCurrentTime(
+        schemaModel,
+        getSyncIndex(hasCtx),
+        objectTypeOfTarget(target.object as string | ObjectRef),
+        target.relation,
+      );
+      if (!hasResolveContext) {
+        const context = buildContextSync(opts?.context, needsTime);
+        return tenant.can(
+          userRef as any,
+          target,
+          opts ? { ...opts, context: context as any } : ({ context: context as any } as any),
+        );
+      }
+      return resolveMergedContext(opts?.context, needsTime).then((context) =>
+        tenant.can(userRef as any, target, {
+          ...(opts ?? {}),
+          context: context as any,
+        }),
+      );
     };
 
-    const check: McpSessionAuthz<S>["check"] = async (target, opts) => {
-      const context = await resolveMergedContext(opts?.context);
-      return tenant.check(userRef as any, target, {
-        ...(opts ?? {}),
-        context: context as any,
-      });
+    const check: McpSessionAuthz<S>["check"] = (target, opts) => {
+      const hasCtx = opts?.contextualTuples !== undefined && opts.contextualTuples.length > 0;
+      const needsTime = targetNeedsCurrentTime(
+        schemaModel,
+        getSyncIndex(hasCtx),
+        objectTypeOfTarget(target.object as string | ObjectRef),
+        target.relation,
+      );
+      if (!hasResolveContext) {
+        const context = buildContextSync(opts?.context, needsTime);
+        return tenant.check(
+          userRef as any,
+          target,
+          opts ? { ...opts, context: context as any } : ({ context: context as any } as any),
+        );
+      }
+      return resolveMergedContext(opts?.context, needsTime).then((context) =>
+        tenant.check(userRef as any, target, {
+          ...(opts ?? {}),
+          context: context as any,
+        }),
+      );
     };
 
-    const assertFn: McpSessionAuthz<S>["assert"] = async (target, opts) => {
-      const context = await resolveMergedContext(opts?.context);
-      return tenant.assert(userRef as any, target, {
-        ...(opts ?? {}),
-        context: context as any,
-      });
+    const assertFn: McpSessionAuthz<S>["assert"] = (target, opts) => {
+      const hasCtx = opts?.contextualTuples !== undefined && opts.contextualTuples.length > 0;
+      const needsTime = targetNeedsCurrentTime(
+        schemaModel,
+        getSyncIndex(hasCtx),
+        objectTypeOfTarget(target.object as string | ObjectRef),
+        target.relation,
+      );
+      if (!hasResolveContext) {
+        const context = buildContextSync(opts?.context, needsTime);
+        return tenant.assert(
+          userRef as any,
+          target,
+          opts ? { ...opts, context: context as any } : ({ context: context as any } as any),
+        );
+      }
+      return resolveMergedContext(opts?.context, needsTime).then((context) =>
+        tenant.assert(userRef as any, target, {
+          ...(opts ?? {}),
+          context: context as any,
+        }),
+      );
     };
 
-    const batchCan: McpSessionAuthz<S>["batchCan"] = async (targets, opts) => {
-      const context = await resolveMergedContext(opts?.context);
-      return tenant.batchCan(userRef as any, targets, {
-        ...(opts ?? {}),
-        context: context as any,
-      });
+    const batchCan: McpSessionAuthz<S>["batchCan"] = (targets, opts) => {
+      const hasCtx = opts?.contextualTuples !== undefined && opts.contextualTuples.length > 0;
+      const syncIdx = getSyncIndex(hasCtx);
+      let needsTime = false;
+      for (const entry of Object.values(targets as Record<string, any>)) {
+        const hasItemCtx =
+          entry && typeof entry === "object" && "contextualTuples" in entry && entry.contextualTuples?.length > 0;
+        const target =
+          entry && typeof entry === "object" && "target" in entry && entry.target !== undefined
+            ? entry.target
+            : entry;
+        if (
+          target &&
+          targetNeedsCurrentTime(
+            schemaModel,
+            hasItemCtx ? undefined : syncIdx,
+            objectTypeOfTarget(target.object as string | ObjectRef),
+            target.relation,
+          )
+        ) {
+          needsTime = true;
+          break;
+        }
+      }
+      if (!hasResolveContext) {
+        const context = buildContextSync(opts?.context, needsTime);
+        return tenant.batchCan(
+          userRef as any,
+          targets,
+          opts ? { ...opts, context: context as any } : ({ context: context as any } as any),
+        );
+      }
+      return resolveMergedContext(opts?.context, needsTime).then((context) =>
+        tenant.batchCan(userRef as any, targets, {
+          ...(opts ?? {}),
+          context: context as any,
+        }),
+      );
     };
 
-    const listObjects: McpSessionAuthz<S>["listObjects"] = async (target, opts) => {
-      const context = await resolveMergedContext(opts?.context);
-      return tenant.listObjects(userRef as any, target, {
-        ...(opts ?? {}),
-        context: context as any,
-      });
+    const listObjects: McpSessionAuthz<S>["listObjects"] = (target, opts) => {
+      const hasCtx = opts?.contextualTuples !== undefined && opts.contextualTuples.length > 0;
+      const typeName = "typeName" in target ? target.typeName : target.type;
+      const needsTime = targetNeedsCurrentTime(
+        schemaModel,
+        getSyncIndex(hasCtx),
+        typeName,
+        target.relation,
+      );
+      if (!hasResolveContext) {
+        const context = buildContextSync(opts?.context, needsTime);
+        return tenant.listObjects(
+          userRef as any,
+          target,
+          opts ? { ...opts, context: context as any } : ({ context: context as any } as any),
+        );
+      }
+      return resolveMergedContext(opts?.context, needsTime).then((context) =>
+        tenant.listObjects(userRef as any, target, {
+          ...(opts ?? {}),
+          context: context as any,
+        }),
+      );
     };
 
     const session: McpSessionAuthz<S> = {
@@ -706,7 +875,9 @@ export function make<S extends WardedSchema<any, any>>(
       filterTools: async (tools, opts) => {
         if (tools.length === 0) return [];
         const checksRecord: Record<string, BatchCanEntry<S>> = Object.create(null);
-        const indexToKey = new Map<number, string>();
+        const hidden = new Uint8Array(tools.length);
+        const keys: (string | undefined)[] = new Array(tools.length);
+        let checkCount = 0;
 
         for (let i = 0; i < tools.length; i++) {
           const item = tools[i]!;
@@ -715,6 +886,7 @@ export function make<S extends WardedSchema<any, any>>(
             item.requiredScopes &&
             checkScopes(item.requiredScopes).length > 0
           ) {
+            hidden[i] = 1;
             continue;
           }
           const resolved =
@@ -722,26 +894,19 @@ export function make<S extends WardedSchema<any, any>>(
           if (resolved !== undefined) {
             const key = `t_${i}`;
             checksRecord[key] = resolved as BatchCanEntry<S>;
-            indexToKey.set(i, key);
+            keys[i] = key;
+            checkCount++;
           }
         }
 
-        const results =
-          indexToKey.size > 0 ? await batchCan(checksRecord, opts) : undefined;
+        const results = checkCount > 0 ? await batchCan(checksRecord, opts) : undefined;
 
         const out: typeof tools[number][] = [];
         for (let i = 0; i < tools.length; i++) {
-          const item = tools[i]!;
-          if (
-            item.hideWhenMissingScope &&
-            item.requiredScopes &&
-            checkScopes(item.requiredScopes).length > 0
-          ) {
-            continue;
-          }
-          const key = indexToKey.get(i);
+          if (hidden[i] === 1) continue;
+          const key = keys[i];
           if (key === undefined || results?.[key] === true) {
-            out.push(item);
+            out.push(tools[i]!);
           }
         }
         return out;
@@ -750,10 +915,13 @@ export function make<S extends WardedSchema<any, any>>(
       guardTool: (policy, handler) => async (args) => {
         const extraCtx = policy.context?.(args, principal);
         const contextualTuples = policy.contextualTuples?.(args, principal);
-        const callOpts = {
-          ...(extraCtx !== undefined ? { context: extraCtx } : {}),
-          ...(contextualTuples !== undefined ? { contextualTuples } : {}),
-        };
+        const callOpts =
+          extraCtx !== undefined || contextualTuples !== undefined
+            ? {
+                ...(extraCtx !== undefined ? { context: extraCtx } : {}),
+                ...(contextualTuples !== undefined ? { contextualTuples } : {}),
+              }
+            : undefined;
 
         const toolTarget =
           typeof policy.tool === "function" ? policy.tool(args, principal) : policy.tool;
@@ -762,8 +930,8 @@ export function make<S extends WardedSchema<any, any>>(
         }
 
         const resourceTargets = normalizeTargets(policy.resource?.(args, principal));
-        for (const target of resourceTargets) {
-          await assertFn(target as any, callOpts as any);
+        for (let i = 0; i < resourceTargets.length; i++) {
+          await assertFn(resourceTargets[i] as any, callOpts as any);
         }
 
         if (policy.requiredScopes && policy.requiredScopes.length > 0) {
@@ -776,14 +944,17 @@ export function make<S extends WardedSchema<any, any>>(
       guardResource: (policy, handler) => async (input) => {
         const extraCtx = policy.context?.(input, principal);
         const contextualTuples = policy.contextualTuples?.(input, principal);
-        const callOpts = {
-          ...(extraCtx !== undefined ? { context: extraCtx } : {}),
-          ...(contextualTuples !== undefined ? { contextualTuples } : {}),
-        };
+        const callOpts =
+          extraCtx !== undefined || contextualTuples !== undefined
+            ? {
+                ...(extraCtx !== undefined ? { context: extraCtx } : {}),
+                ...(contextualTuples !== undefined ? { contextualTuples } : {}),
+              }
+            : undefined;
 
         const targets = normalizeTargets(policy.target(input, principal));
-        for (const target of targets) {
-          await assertFn(target as any, callOpts as any);
+        for (let i = 0; i < targets.length; i++) {
+          await assertFn(targets[i] as any, callOpts as any);
         }
 
         if (policy.requiredScopes && policy.requiredScopes.length > 0) {
@@ -795,7 +966,17 @@ export function make<S extends WardedSchema<any, any>>(
 
       listAuthorizedResources: async (target, mapObject, opts) => {
         const res = await listObjects(target, opts);
-        return Promise.all(res.objects.map((ref) => mapObject(ref.id, ref)));
+        const objs = res.objects;
+        const len = objs.length;
+        const mapped: (any | Promise<any>)[] = new Array(len);
+        let hasAsync = false;
+        for (let i = 0; i < len; i++) {
+          const ref = objs[i]!;
+          const item = mapObject(ref.id, ref);
+          mapped[i] = item;
+          if (!hasAsync && isPromiseLike(item)) hasAsync = true;
+        }
+        return hasAsync ? Promise.all(mapped) : mapped;
       },
     };
 
@@ -860,3 +1041,137 @@ export function make<S extends WardedSchema<any, any>>(
 }
 
 export const createMcpAuthorizer = make;
+
+/* -------------------------------------------------------------------------- */
+/*  3. Verified Bearer Token Cache (`createMcpTokenCache`)                    */
+/* -------------------------------------------------------------------------- */
+
+export interface McpTokenCacheOptions {
+  /** Maximum TTL in milliseconds for cached verified Bearer tokens. Defaults to `30_000` (30s). */
+  readonly ttlMs?: number;
+  /** Maximum number of cached verified tokens (oldest evicted when full). Defaults to `2_048`. */
+  readonly maxEntries?: number;
+  /** Safety margin subtracted from JWT `exp` in milliseconds. Defaults to `1_000` (1s). */
+  readonly expSkewMs?: number;
+  /** Custom clock returning epoch milliseconds (for deterministic tests). Defaults to `Date.now`. */
+  readonly nowMs?: () => number;
+}
+
+export interface McpTokenCache<TClaims extends McpAccessTokenClaims = McpAccessTokenClaims> {
+  readonly getForRequest: (request: Request) => TClaims | undefined;
+  readonly setForRequest: (request: Request, claims: TClaims) => void;
+  readonly wrapProtectedHandler: (
+    createProtected: (
+      onVerified: (request: Request, claims: TClaims) => Promise<Response>,
+    ) => (request: Request) => Promise<Response>,
+    onVerified: (request: Request, claims: TClaims) => Promise<Response>,
+  ) => (request: Request) => Promise<Response>;
+  readonly invalidate: (token: string) => boolean;
+  readonly clear: () => void;
+  readonly size: () => number;
+}
+
+const MAX_CACHEABLE_TOKEN_LENGTH = 16_384;
+
+const extractCacheableBearerToken = (request: Request): string | undefined => {
+  // Always bypass cache for DPoP requests so proof signatures, htm/htu/ath, and replay checks run every time.
+  if (request.headers.get("dpop") !== null) return undefined;
+  const header = request.headers.get("authorization");
+  if (!header || header.length < 8 || header.length > MAX_CACHEABLE_TOKEN_LENGTH) return undefined;
+  // Fast case-insensitive check for "Bearer " prefix with a single non-whitespace token.
+  const c0 = header.charCodeAt(0);
+  if (c0 !== 66 && c0 !== 98) return undefined; // 'B' or 'b'
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
+  return match?.[1];
+};
+
+/**
+ * Security-hardened bounded TTL cache for verified OAuth 2.1 / `@better-auth/mcp`
+ * Bearer JWT access token claims.
+ *
+ * Security invariants:
+ * - Strictly bypasses cache for any `DPoP` request (`Authorization: DPoP` or `DPoP` header).
+ * - Never caches sender-constrained tokens carrying a `cnf` confirmation claim.
+ * - Never caches unverified, failed, or expired tokens; clamps TTL to `min(ttlMs, exp - expSkewMs)`.
+ * - Bounded size with oldest-entry eviction; supports explicit `invalidate(token)` and `clear()`.
+ */
+export function createMcpTokenCache<TClaims extends McpAccessTokenClaims = McpAccessTokenClaims>(
+  options?: McpTokenCacheOptions,
+): McpTokenCache<TClaims> {
+  const ttlMs = Math.max(0, options?.ttlMs ?? 30_000);
+  const maxEntries = Math.max(1, options?.maxEntries ?? 2_048);
+  const expSkewMs = Math.max(0, options?.expSkewMs ?? 1_000);
+  const nowMs = options?.nowMs ?? Date.now;
+
+  const entries = new Map<string, { readonly claims: TClaims; readonly expiresAtMs: number }>();
+
+  const getForRequest = (request: Request): TClaims | undefined => {
+    if (ttlMs <= 0) return undefined;
+    const token = extractCacheableBearerToken(request);
+    if (!token) return undefined;
+    const entry = entries.get(token);
+    if (!entry) return undefined;
+    if (nowMs() >= entry.expiresAtMs) {
+      entries.delete(token);
+      return undefined;
+    }
+    return entry.claims;
+  };
+
+  const setForRequest = (request: Request, claims: TClaims): void => {
+    if (ttlMs <= 0) return;
+    if ((claims as { readonly cnf?: unknown }).cnf !== undefined) return;
+    const token = extractCacheableBearerToken(request);
+    if (!token) return;
+    const now = nowMs();
+    const expDeadline =
+      typeof claims.exp === "number" && Number.isFinite(claims.exp)
+        ? claims.exp * 1000 - expSkewMs
+        : now + ttlMs;
+    const expiresAtMs = Math.min(now + ttlMs, expDeadline);
+    if (expiresAtMs <= now) return;
+    if (!entries.has(token) && entries.size >= maxEntries) {
+      const oldest = entries.keys().next().value;
+      if (oldest !== undefined) entries.delete(oldest);
+    }
+    entries.set(token, { claims, expiresAtMs });
+  };
+
+  const wrapProtectedHandler: McpTokenCache<TClaims>["wrapProtectedHandler"] = (
+    createProtected,
+    onVerified,
+  ) => {
+    const slowPath = createProtected((req, claims) => {
+      setForRequest(req, claims);
+      return onVerified(req, claims);
+    });
+
+    return async (request) => {
+      const cachedClaims = getForRequest(request);
+      if (cachedClaims !== undefined) {
+        try {
+          return await onVerified(request, cachedClaims);
+        } catch (err) {
+          if (
+            typeof err === "object" &&
+            err !== null &&
+            (err as { readonly code?: unknown }).code === "insufficient_scope"
+          ) {
+            return slowPath(request);
+          }
+          throw err;
+        }
+      }
+      return slowPath(request);
+    };
+  };
+
+  return {
+    getForRequest,
+    setForRequest,
+    wrapProtectedHandler,
+    invalidate: (token) => entries.delete(token),
+    clear: () => entries.clear(),
+    size: () => entries.size,
+  };
+}

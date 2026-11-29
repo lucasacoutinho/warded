@@ -19,6 +19,7 @@ import {
   betterAuthMcpSchema,
   buildMcpContext,
   createMcpServer,
+  createMcpTokenCache,
   mcpConditions,
   mcpSchema,
   principalFromAuthInfo,
@@ -679,5 +680,151 @@ describe("Warded MCP server (offline modeling, online engine/HTTP, and stdio CLI
     });
     expect(code).toBe(1);
     expect(errs[0]).toContain("--allow-write requires --api-url");
+  });
+
+  test("context-aware CheckCache & ListObjectsCache hit across clock ticks and invalidate on revocation", async () => {
+    const warded = Warded.make({ schema: appSchema });
+    const { organization, note, tool, user } = appSchema.entities;
+    const { has_scope } = appSchema.conditions;
+    const orgId = "org-cache";
+
+    await warded.tenant(orgId).grant(
+      organization(orgId).owner.grant(user("alice")),
+      organization(orgId).mcp_read_policy.grant(
+        user.wildcard,
+        has_scope({ required_scope: "notes:read" }),
+      ),
+      tool("read_note").can_call.grant(organization(orgId).member),
+      note("n1").organization.grant(organization(orgId)),
+      note("n2").organization.grant(organization(orgId)),
+      note("n2").mcp_blocked.grant(user.wildcard),
+    );
+
+    let tick = 0;
+    const mcpAuth = Mcp.make(warded, {
+      now: () => new Date(Date.UTC(2026, 5, 1, 0, 0, tick++)),
+    });
+    const aliceRead = mcpAuth.forClaims({
+      sub: "alice",
+      azp: "claude-desktop",
+      scope: "openid notes:read",
+      referenceId: orgId,
+    });
+    const aliceNoScope = mcpAuth.forClaims({
+      sub: "alice",
+      azp: "claude-desktop",
+      scope: "openid",
+      referenceId: orgId,
+    });
+
+    // First check populates CheckCache; second check hits cache even as current_time advances
+    const first = await aliceRead.check(note("n1").mcp_viewer);
+    expect(first.allowed).toBe(true);
+    expect(first.cached).toBe(false);
+
+    const second = await aliceRead.check(note("n1").mcp_viewer);
+    expect(second.allowed).toBe(true);
+    expect(second.cached).toBe(true);
+
+    // Different granted_scopes never collide with the cached verdict
+    const noScopeCheck = await aliceNoScope.check(note("n1").mcp_viewer);
+    expect(noScopeCheck.allowed).toBe(false);
+    expect(noScopeCheck.cached).toBe(false);
+
+    // listObjects caches per reachable context and immediately reflects revocation
+    const listed1 = await aliceRead.listObjects(note.mcp_viewer);
+    expect(listed1.ids).toEqual(["n1"]);
+    const listed2 = await aliceRead.listObjects(note.mcp_viewer);
+    expect(listed2.ids).toEqual(["n1"]);
+    const listedNoScope = await aliceNoScope.listObjects(note.mcp_viewer);
+    expect(listedNoScope.ids).toEqual([]);
+
+    await warded.tenant(orgId).grant(note("n1").mcp_blocked.grant(user.wildcard));
+    const afterBlockCheck = await aliceRead.check(note("n1").mcp_viewer);
+    expect(afterBlockCheck.allowed).toBe(false);
+    expect(afterBlockCheck.cached).toBe(false);
+    const afterBlockList = await aliceRead.listObjects(note.mcp_viewer);
+    expect(afterBlockList.ids).toEqual([]);
+  });
+
+  test("createMcpTokenCache caches verified Bearer tokens, bypasses DPoP/cnf, and respects exp/TTL/invalidation", async () => {
+    let now = 1_700_000_000_000;
+    const cache = createMcpTokenCache({
+      ttlMs: 30_000,
+      expSkewMs: 1_000,
+      maxEntries: 2,
+      nowMs: () => now,
+    });
+
+    let verifyCount = 0;
+    const wrapped = cache.wrapProtectedHandler(
+      (onVerified) => async (request) => {
+        verifyCount++;
+        const auth = request.headers.get("authorization") ?? "";
+        if (auth === "Bearer tok-good") {
+          return onVerified(request, {
+            sub: "alice",
+            azp: "client-1",
+            scope: "notes:read",
+            exp: Math.floor((now + 10_000) / 1000),
+          });
+        }
+        if (auth === "Bearer tok-cnf") {
+          return onVerified(request, {
+            sub: "alice",
+            cnf: { jkt: "thumbprint" },
+            exp: Math.floor((now + 60_000) / 1000),
+          });
+        }
+        if (auth.startsWith("DPoP ")) {
+          return onVerified(request, {
+            sub: "alice",
+            exp: Math.floor((now + 60_000) / 1000),
+          });
+        }
+        return new Response("unauthorized", { status: 401 });
+      },
+      async (_req, claims) => Response.json({ sub: claims.sub }),
+    );
+
+    const makeReq = (headers: Record<string, string>) =>
+      new Request("https://example.test/mcp", { method: "POST", headers });
+
+    // Unauthenticated requests are never cached
+    expect((await wrapped(makeReq({}))).status).toBe(401);
+    expect((await wrapped(makeReq({}))).status).toBe(401);
+    expect(verifyCount).toBe(2);
+
+    // Verified Bearer token caches and skips verifier on subsequent requests
+    expect((await wrapped(makeReq({ authorization: "Bearer tok-good" }))).status).toBe(200);
+    expect((await wrapped(makeReq({ authorization: "Bearer tok-good" }))).status).toBe(200);
+    expect(verifyCount).toBe(3);
+
+    // DPoP header or DPoP auth scheme ALWAYS bypasses cache
+    expect(
+      (await wrapped(makeReq({ authorization: "Bearer tok-good", dpop: "proof-jwt" }))).status,
+    ).toBe(200);
+    expect(
+      (await wrapped(makeReq({ authorization: "DPoP tok-dpop", dpop: "proof-jwt" }))).status,
+    ).toBe(200);
+    expect(verifyCount).toBe(5);
+
+    // Sender-constrained `cnf` token is NEVER cached
+    expect((await wrapped(makeReq({ authorization: "Bearer tok-cnf" }))).status).toBe(200);
+    expect((await wrapped(makeReq({ authorization: "Bearer tok-cnf" }))).status).toBe(200);
+    expect(verifyCount).toBe(7);
+
+    // Expiry honors exp - expSkewMs (10s - 1s = 9s)
+    now += 8_999;
+    expect((await wrapped(makeReq({ authorization: "Bearer tok-good" }))).status).toBe(200);
+    expect(verifyCount).toBe(7);
+    now += 1;
+    expect((await wrapped(makeReq({ authorization: "Bearer tok-good" }))).status).toBe(200);
+    expect(verifyCount).toBe(8);
+
+    // Explicit invalidation forces re-verification
+    expect(cache.invalidate("tok-good")).toBe(true);
+    expect((await wrapped(makeReq({ authorization: "Bearer tok-good" }))).status).toBe(200);
+    expect(verifyCount).toBe(9);
   });
 });

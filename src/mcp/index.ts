@@ -24,6 +24,7 @@ export {
 export {
   buildMcpContext,
   createMcpAuthorizer,
+  createMcpTokenCache,
   extractAuthToken,
   isMcpPrincipal,
   make,
@@ -43,6 +44,8 @@ export {
   type McpResourceGuardPolicy,
   type McpScopeChallenge,
   type McpSessionAuthz,
+  type McpTokenCache,
+  type McpTokenCacheOptions,
   type McpToolGuardPolicy,
   type McpToolPolicy,
   type ResolveMcpPrincipalOptions,

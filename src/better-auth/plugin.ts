@@ -1480,6 +1480,25 @@ export function make<S extends WardedSchema<any, any>>(
     });
   };
 
+  let defaultMcpAuthorizer: WardedMcpAuthorizer<S> | undefined;
+  const getDefaultMcpAuthorizer = (): WardedMcpAuthorizer<S> =>
+    (defaultMcpAuthorizer ??= mcpFactory());
+
+  const hasCustomMcpOptions = (
+    mcpOpts?: Omit<McpAuthorizerOptions, "userType"> & { readonly tenantId?: string },
+  ): boolean => {
+    if (!mcpOpts) return false;
+    return (
+      mcpOpts.tenantClaim !== undefined ||
+      mcpOpts.defaultTenantId !== undefined ||
+      mcpOpts.resolveTenantId !== undefined ||
+      mcpOpts.resolveContext !== undefined ||
+      mcpOpts.now !== undefined ||
+      mcpOpts.isScopeSatisfied !== undefined ||
+      mcpOpts.onInsufficientScope !== undefined
+    );
+  };
+
   return {
     schema: client.schema,
     entities: client.schema.entities,
@@ -1565,16 +1584,20 @@ export function make<S extends WardedSchema<any, any>>(
       }
     },
     mcp: mcpFactory,
-    forMcpClaims: (claims, mcpOpts) =>
-      mcpFactory(mcpOpts).forClaims(
+    forMcpClaims: (claims, mcpOpts) => {
+      const authz = hasCustomMcpOptions(mcpOpts) ? mcpFactory(mcpOpts) : getDefaultMcpAuthorizer();
+      return authz.forClaims(
         claims,
         mcpOpts?.tenantId !== undefined ? { tenantId: mcpOpts.tenantId } : undefined,
-      ),
-    forMcpAuthInfo: (authInfo, mcpOpts) =>
-      mcpFactory(mcpOpts).forAuthInfo(
+      );
+    },
+    forMcpAuthInfo: (authInfo, mcpOpts) => {
+      const authz = hasCustomMcpOptions(mcpOpts) ? mcpFactory(mcpOpts) : getDefaultMcpAuthorizer();
+      return authz.forAuthInfo(
         authInfo,
         mcpOpts?.tenantId !== undefined ? { tenantId: mcpOpts.tenantId } : undefined,
-      ),
+      );
+    },
   };
 }
 
