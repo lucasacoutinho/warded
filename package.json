@@ -11,7 +11,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/lucasacoutinho/warded.git"
+    "url": "git+https://github.com/lucasacoutinho/warded.git"
   },
   "homepage": "https://github.com/lucasacoutinho/warded#readme",
   "bugs": {
@@ -100,7 +100,8 @@
     }
   },
   "scripts": {
-    "postinstall": "effect-tsgo patch --typescript --no-oxlint --skip-missing",
+    "prepare": "effect-tsgo patch --typescript --no-oxlint --skip-missing",
+    "prepublishOnly": "pnpm clean && pnpm typecheck && pnpm build && pnpm test",
     "clean": "rm -rf dist *.tsbuildinfo",
     "build": "tsc -p tsconfig.build.json && chmod +x dist/cli/bin.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
