@@ -2,34 +2,67 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   pull_request:
 
-jobs:
-  typescript:
-    name: Typecheck, build, and parallel tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: "pnpm"
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm build
-      - run: pnpm test
+permissions:
+  contents: read
 
-  lean:
-    name: Lean 4 formal proofs and axiom audit
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Check (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        node:
+          - "24.x"
+          - "26.x"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
       - name: Install elan and Lean 4
         run: |
           curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Build proofs and audit axioms
-        working-directory: lean
-        run: lake build && lake env lean Warded/Verify.lean
+      - name: Install pinned Lean toolchain
+        run: elan toolchain install "$(cat lean/lean-toolchain)"
+      - name: Cache Lean build
+        uses: actions/cache@v6
+        with:
+          path: lean/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/lake-manifest.json', 'lean/lakefile.toml', 'lean/**/*.lean') }}
+          restore-keys: |
+            lake-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain') }}-
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lean:verify
+      - run: pnpm typecheck
+      - run: pnpm build
+      - run: pnpm test
+
+  package:
+    name: Package
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.x"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Check tarball contents
+        run: npm pack --dry-run --json --ignore-scripts | node .github/scripts/check-pack.mjs

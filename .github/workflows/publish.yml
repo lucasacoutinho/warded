@@ -1,0 +1,75 @@
+name: Publish package
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types:
+      - published
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-publish-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.x"
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Ensure npm supports OIDC trusted publishing
+        run: npm install --global npm@^11.15.0
+      - name: Install elan and Lean 4
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Lean toolchain
+        run: elan toolchain install "$(cat lean/lean-toolchain)"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lean:verify
+      - run: pnpm clean && pnpm typecheck && pnpm build && pnpm test
+      - name: Check tarball contents
+        run: npm pack --dry-run --json --ignore-scripts | node .github/scripts/check-pack.mjs
+      - name: Publish the checked commit
+        run: |
+          version=$(jq -er .version package.json)
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package version $version"
+            exit 1
+          fi
+          metadata=$(curl --fail --silent --show-error --retry 3 https://registry.npmjs.org/@lucasacoutinho%2fwarded)
+          published=$(jq -r --arg v "$version" '.versions | has($v)' <<< "$metadata")
+          if [[ "$published" == false ]]; then
+            tag_args=()
+            if [[ "$version" == *-* ]]; then
+              tag_args=(--tag next)
+            fi
+            npm publish --provenance --access public --ignore-scripts "${tag_args[@]}"
+          elif ! jq -e --arg v "$version" --arg sha "$(git rev-parse HEAD)" '.versions[$v].gitHead == $sha' <<< "$metadata" >/dev/null; then
+            echo "::error::npm already has $version from another commit"
+            exit 1
+          fi
+
+  github-release:
+    needs: publish
+    permissions:
+      contents: write
+    uses: ./.github/workflows/github-release.yml
+    with:
+      revision: ${{ github.sha }}
