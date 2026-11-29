@@ -4,13 +4,13 @@ import {
   Warded,
   WardedMemoryLive,
   type EffectWardedClient,
-} from "warded/effect";
+} from "@lucasacoutinho/warded/effect";
 import { NotesAuthzSchema } from "./Authz.schema.ts";
 
 /**
  * Schema-typed Warded client bound to {@link NotesAuthzSchema}.
  *
- * Swap `WardedMemoryLive` for `WardedPgLive` from `warded/pg/effect` when
+ * Swap `WardedMemoryLive` for `WardedPgLive` from `@lucasacoutinho/warded/pg/effect` when
  * backing the Worker with Postgres (for example over Cloudflare Hyperdrive).
  */
 export class NotesAuthz extends Context.Service<

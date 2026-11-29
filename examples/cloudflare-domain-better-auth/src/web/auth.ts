@@ -1,6 +1,6 @@
 import { createAuthClient } from "better-auth/client";
 import { organizationClient } from "better-auth/client/plugins";
-import { wardedClient } from "warded/better-auth/client";
+import { wardedClient } from "@lucasacoutinho/warded/better-auth/client";
 import { NotesAuthzSchema } from "../Authz.schema.ts";
 
 /**

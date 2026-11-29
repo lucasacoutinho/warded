@@ -1,5 +1,5 @@
-// Pure-Promise Drizzle Postgres adapter for Warded (`warded/pg`). Zero `effect` imports.
-// For native Effect v4 Drizzle Postgres layers, import from `warded/pg/effect`.
+// Pure-Promise Drizzle Postgres adapter for Warded (`@lucasacoutinho/warded/pg`). Zero `effect` imports.
+// For native Effect v4 Drizzle Postgres layers, import from `@lucasacoutinho/warded/pg/effect`.
 
 export * as PgStore from "./store.ts";
 

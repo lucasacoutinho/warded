@@ -1,4 +1,4 @@
-// Native Effect v4 HttpApi & HttpApiClient for Warded (`warded/http/effect`).
+// Native Effect v4 HttpApi & HttpApiClient for Warded (`@lucasacoutinho/warded/http/effect`).
 
 import * as Effect from "effect/Effect";
 import { HttpRouter, HttpServer } from "effect/http";

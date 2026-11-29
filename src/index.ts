@@ -1,6 +1,6 @@
 // Warded: formally verified OpenFGA 1.1 / Zanzibar ReBAC & CEL ABAC engine.
 // Zero-dependency Promise-first root entrypoint (zero `effect` imports).
-// For native Effect v4 services, layers, and streams, import from "warded/effect".
+// For native Effect v4 services, layers, and streams, import from "@lucasacoutinho/warded/effect".
 
 export * as Warded from "./runtime.ts";
 export * as Schema from "./schema.ts";

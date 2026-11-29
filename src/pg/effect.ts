@@ -1,4 +1,4 @@
-// Native Effect v4 Drizzle Postgres adapter for Warded (`warded/pg/effect`).
+// Native Effect v4 Drizzle Postgres adapter for Warded (`@lucasacoutinho/warded/pg/effect`).
 
 import { and, asc, desc, eq, gte, gt, sql, type SQL } from "drizzle-orm";
 import type { DrizzlePostgresClient } from "drizzle-orm/postgres/client/effect/core";

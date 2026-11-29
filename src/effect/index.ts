@@ -1,4 +1,4 @@
-// Native Effect v4 entrypoint for Warded (`warded/effect`).
+// Native Effect v4 entrypoint for Warded (`@lucasacoutinho/warded/effect`).
 // Uses `Context.Service`, `Layer`, `Effect`, and `Stream` with typed error channels.
 
 export {

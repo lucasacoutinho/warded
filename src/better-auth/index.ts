@@ -1,6 +1,6 @@
-// Pure-Promise Better Auth integration for Warded (`warded/better-auth`). Zero `effect` imports.
-// For browser clients, import `wardedClient` from `warded/better-auth/client`.
-// For native Effect v4 helpers, import from `warded/better-auth/effect`.
+// Pure-Promise Better Auth integration for Warded (`@lucasacoutinho/warded/better-auth`). Zero `effect` imports.
+// For browser clients, import `wardedClient` from `@lucasacoutinho/warded/better-auth/client`.
+// For native Effect v4 helpers, import from `@lucasacoutinho/warded/better-auth/effect`.
 
 export * as BetterAuth from "./plugin.ts";
 

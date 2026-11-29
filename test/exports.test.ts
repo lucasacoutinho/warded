@@ -55,7 +55,7 @@ describe("Package subpath exports and zero-Effect core isolation", () => {
       bin: Record<string, string>;
     };
 
-    expect(pkg.name).toBe("warded");
+    expect(pkg.name).toBe("@lucasacoutinho/warded");
     expect(Object.keys(pkg.dependencies)).toEqual([]);
     for (const peer of Object.keys(pkg.peerDependencies)) {
       expect(pkg.peerDependenciesMeta[peer]?.optional).toBe(true);

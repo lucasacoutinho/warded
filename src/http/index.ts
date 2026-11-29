@@ -1,5 +1,5 @@
-// Pure Web Fetch OpenFGA 1.1 HTTP server & client for Warded (`warded/http`). Zero `effect` imports.
-// For native Effect v4 `HttpApi` & `HttpApiClient`, import from `warded/http/effect`.
+// Pure Web Fetch OpenFGA 1.1 HTTP server & client for Warded (`@lucasacoutinho/warded/http`). Zero `effect` imports.
+// For native Effect v4 `HttpApi` & `HttpApiClient`, import from `@lucasacoutinho/warded/http/effect`.
 
 export * as Http from "./handler.ts";
 

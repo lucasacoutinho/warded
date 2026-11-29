@@ -1,5 +1,5 @@
-import { Schema } from "warded";
-import { betterAuthSchema } from "warded/better-auth/client";
+import { Schema } from "@lucasacoutinho/warded";
+import { betterAuthSchema } from "@lucasacoutinho/warded/better-auth/client";
 
 /**
  * Shared authorization schema extending Better Auth's organization, team, and

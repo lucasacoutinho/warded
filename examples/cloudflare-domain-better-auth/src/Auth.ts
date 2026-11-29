@@ -11,9 +11,9 @@ import * as Redacted from "effect/Redacted";
 import {
   createOrganizationSyncHooks,
   wardedBetterAuthPlugin,
-} from "warded/better-auth";
-import { createEffectWardedAdapter } from "warded/better-auth/effect";
-import { Warded } from "warded/effect";
+} from "@lucasacoutinho/warded/better-auth";
+import { createEffectWardedAdapter } from "@lucasacoutinho/warded/better-auth/effect";
+import { Warded } from "@lucasacoutinho/warded/effect";
 import { NotesAuthzSchema } from "./Authz.schema.ts";
 
 export interface AuthSession {

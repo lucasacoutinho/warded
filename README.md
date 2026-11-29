@@ -7,16 +7,16 @@ Use it to add relationship-based access control (workspaces, teams, sharing, cus
 ## Install
 
 ```sh
-npm install warded
-pnpm add warded
+npm install @lucasacoutinho/warded
+pnpm add @lucasacoutinho/warded
 ```
 
-Requires Node >= 24. The root `warded` package is Promise-based and has zero runtime dependencies. Optional integrations live on subpaths with optional peer dependencies, and `warded/effect` offers the same engine over [Effect](https://effect.website) (see [Using Effect](#using-effect)).
+Requires Node >= 24. The root `@lucasacoutinho/warded` package is Promise-based and has zero runtime dependencies. Optional integrations live on subpaths with optional peer dependencies, and `@lucasacoutinho/warded/effect` offers the same engine over [Effect](https://effect.website) (see [Using Effect](#using-effect)).
 
 ## Quick start
 
 ```ts
-import { Cel, Schema, Warded } from "warded";
+import { Cel, Schema, Warded } from "@lucasacoutinho/warded";
 
 const schema = Schema.define({
   conditions: {
@@ -111,7 +111,7 @@ await acme.revoke(document("q4").blocked.revoke(user("alice")));
 `Schema.extend` adds types, relations, or conditions to an existing schema, `Schema.reduce` removes them (and fails at compile time if any remaining relation still references what you dropped), and `Schema.diff` reports whether a change is breaking.
 
 ```ts
-import { Dsl, Schema } from "warded";
+import { Dsl, Schema } from "@lucasacoutinho/warded";
 
 const next = Schema.extend(schema, {
   types: {
@@ -135,19 +135,19 @@ const parsed = Dsl.parse(dsl);
 
 Call `Warded.make()` with no schema (or `Warded.createEngine()`) when models are authored or loaded dynamically at runtime as OpenFGA 1.1/1.2 DSL or JSON.
 
-## Storage (`warded/pg`)
+## Storage (`@lucasacoutinho/warded/pg`)
 
 ```sh
 npm install drizzle-orm pg
 # or @electric-sql/pglite for embedded Postgres in dev and tests
 ```
 
-`warded/pg` stores models, tuples, changelogs, assertions, and tenant versions in Postgres via Drizzle `1.0.0-rc.6`. Pass the store to `Warded.make({ schema, store })`. Migrations are bundled under `drizzle/` and run with `migrate: true` or `store.migrate()`.
+`@lucasacoutinho/warded/pg` stores models, tuples, changelogs, assertions, and tenant versions in Postgres via Drizzle `1.0.0-rc.6`. Pass the store to `Warded.make({ schema, store })`. Migrations are bundled under `drizzle/` and run with `migrate: true` or `store.migrate()`.
 
 ```ts
 import { PGlite } from "@electric-sql/pglite";
-import { Warded } from "warded";
-import { PgStore } from "warded/pg";
+import { Warded } from "@lucasacoutinho/warded";
+import { PgStore } from "@lucasacoutinho/warded/pg";
 
 const store = await PgStore.make({
   pglite: new PGlite(), // or { url: process.env.DATABASE_URL! } or { db }
@@ -170,15 +170,15 @@ await store.db.transaction(async (tx) => {
 });
 ```
 
-Call `await store.enableRls()`, pass `enforceRls: true`, and connect as a non-superuser role (`NOBYPASSRLS`) to enforce Postgres Row-Level Security across tenants. Import the Drizzle table definitions from `warded/pg/schema`.
+Call `await store.enableRls()`, pass `enforceRls: true`, and connect as a non-superuser role (`NOBYPASSRLS`) to enforce Postgres Row-Level Security across tenants. Import the Drizzle table definitions from `@lucasacoutinho/warded/pg/schema`.
 
-## HTTP server and client (`warded/http`)
+## HTTP server and client (`@lucasacoutinho/warded/http`)
 
-`warded/http` exposes a Web Fetch handler for OpenFGA 1.1 REST endpoints, `/openapi.json`, `/health`, NDJSON `streamed-list-objects`, constant-time pre-shared bearer keys, and Web Crypto (`crypto.subtle`) OIDC discovery and JWKS JWT verification. It has no extra dependencies.
+`@lucasacoutinho/warded/http` exposes a Web Fetch handler for OpenFGA 1.1 REST endpoints, `/openapi.json`, `/health`, NDJSON `streamed-list-objects`, constant-time pre-shared bearer keys, and Web Crypto (`crypto.subtle`) OIDC discovery and JWKS JWT verification. It has no extra dependencies.
 
 ```ts
-import { Warded } from "warded";
-import { Http } from "warded/http";
+import { Warded } from "@lucasacoutinho/warded";
+import { Http } from "@lucasacoutinho/warded/http";
 
 const app = Http.make(Warded.createEngine(), {
   auth: {
@@ -195,20 +195,20 @@ const client = Http.client({
 });
 ```
 
-## Better Auth (`warded/better-auth`)
+## Better Auth (`@lucasacoutinho/warded/better-auth`)
 
 ```sh
 npm install better-auth
 ```
 
-`warded/better-auth` syncs Better Auth organizations, members, roles, and teams into Warded, adds fail-closed session permission endpoints (`/api/auth/warded/*`), and ships a browser-safe client plugin at `warded/better-auth/client` (which also exports `betterAuthSchema` so shared schema modules pull no server code into frontend bundles).
+`@lucasacoutinho/warded/better-auth` syncs Better Auth organizations, members, roles, and teams into Warded, adds fail-closed session permission endpoints (`/api/auth/warded/*`), and ships a browser-safe client plugin at `@lucasacoutinho/warded/better-auth/client` (which also exports `betterAuthSchema` so shared schema modules pull no server code into frontend bundles).
 
 ```ts
 import { betterAuth } from "better-auth";
 import { organization } from "better-auth/plugins/organization";
-import { Schema, Warded } from "warded";
-import { BetterAuth } from "warded/better-auth";
-import { betterAuthSchema } from "warded/better-auth/client";
+import { Schema, Warded } from "@lucasacoutinho/warded";
+import { BetterAuth } from "@lucasacoutinho/warded/better-auth";
+import { betterAuthSchema } from "@lucasacoutinho/warded/better-auth/client";
 
 const appSchema = Schema.extend(betterAuthSchema, {
   types: {
@@ -232,11 +232,11 @@ export const auth = betterAuth({
 });
 ```
 
-On the browser, register `wardedClient(appSchema)` from `warded/better-auth/client`:
+On the browser, register `wardedClient(appSchema)` from `@lucasacoutinho/warded/better-auth/client`:
 
 ```ts
 import { createAuthClient } from "better-auth/client";
-import { wardedClient } from "warded/better-auth/client";
+import { wardedClient } from "@lucasacoutinho/warded/better-auth/client";
 
 const authClient = createAuthClient({
   plugins: [wardedClient(appSchema)],
@@ -249,28 +249,28 @@ const perms = await authClient.authz.batchCan({
 
 Built-in `beforeDeleteOrganization` and `beforeDeleteTeam` hooks abort before Better Auth deletes an organization or team if tuple cleanup cannot read existing relationships. Wire SCIM group events from application code with `syncBetterAuthEvent` or `syncBetterAuthEventInTx`.
 
-## CLI (`warded/cli`)
+## CLI (`@lucasacoutinho/warded/cli`)
 
-Validate modular `.fga` files, convert between DSL and OpenFGA JSON, run `.fga.yaml` test suites (install optional peer `yaml` for `model test`), or start a standalone Node HTTP server:
+Validate modular `.fga` files, convert between DSL and OpenFGA JSON, run `.fga.yaml` test suites (install optional peer `yaml` for `model test`), or start a standalone Node HTTP server. Installing the package also exposes the `warded` binary locally (`pnpm exec warded`).
 
 ```sh
-npx warded model validate model.fga
-npx warded model transform model.fga --to json
-npx warded model test suite.fga.yaml
-npx warded serve --port 8080 --api-key "$WARDED_API_KEY"
+npx @lucasacoutinho/warded model validate model.fga
+npx @lucasacoutinho/warded model transform model.fga --to json
+npx @lucasacoutinho/warded model test suite.fga.yaml
+npx @lucasacoutinho/warded serve --port 8080 --api-key "$WARDED_API_KEY"
 ```
 
 ## Using Effect
 
 ```sh
-npm install warded effect
+npm install @lucasacoutinho/warded effect
 ```
 
 Every runtime surface has a native Effect v4 subpath using `Context.Service`, `Layer`, `Effect`, and `Stream`. All Warded errors carry a `_tag` discriminant for `Effect.catchTag`.
 
 ```ts
 import * as Effect from "effect/Effect";
-import { Warded, WardedMemoryLive } from "warded/effect";
+import { Warded, WardedMemoryLive } from "@lucasacoutinho/warded/effect";
 
 const program = Effect.gen(function* () {
   const authz = yield* Warded.forSchema(schema);
@@ -290,10 +290,10 @@ console.log(await Effect.runPromise(program));
 
 Effect subpaths:
 
-- **`warded/effect`**: `Warded`, `Warded.forSchema`, `WardedLive`, `WardedMemoryLive`, `WardedFromStore`, `StoreFromBackend`, and store service tags (`TupleStore`, `ModelStore`, `StoreRegistry`, `AssertionsStore`).
-- **`warded/pg/effect`**: `WardedPgLive`, `WardedPgRlsLive`, `migrateWarded`, `enableTenantRls`, `mutateTuplesInTx`, and `setTransactionTenantContext`.
-- **`warded/http/effect`**: `WardedHttpApi`, `WardedHttpApiLive`, `createWardedWebHandler`, `makeWardedHttpClient`, and `generateWardedOpenApi`.
-- **`warded/better-auth/effect`**: `createEffectWardedAdapter`, `createEffectWardedSync`, and `syncBetterAuthEventInTx`.
+- **`@lucasacoutinho/warded/effect`**: `Warded`, `Warded.forSchema`, `WardedLive`, `WardedMemoryLive`, `WardedFromStore`, `StoreFromBackend`, and store service tags (`TupleStore`, `ModelStore`, `StoreRegistry`, `AssertionsStore`).
+- **`@lucasacoutinho/warded/pg/effect`**: `WardedPgLive`, `WardedPgRlsLive`, `migrateWarded`, `enableTenantRls`, `mutateTuplesInTx`, and `setTransactionTenantContext`.
+- **`@lucasacoutinho/warded/http/effect`**: `WardedHttpApi`, `WardedHttpApiLive`, `createWardedWebHandler`, `makeWardedHttpClient`, and `generateWardedOpenApi`.
+- **`@lucasacoutinho/warded/better-auth/effect`**: `createEffectWardedAdapter`, `createEffectWardedSync`, and `syncBetterAuthEventInTx`.
 
 ## Limits and security model
 
@@ -317,13 +317,13 @@ Fixed caps keep graph resolution and CEL evaluation bounded:
 
 - **No gRPC wire transport.** Warded exposes OpenFGA-compatible HTTP/JSON, Web Fetch, Effect `HttpApi`, and OpenAPI 3.1.0.
 - **No MySQL or SQLite storage backend.** Warded targets Postgres (via Drizzle `1.0.0-rc.6` over `pg` or PGlite) and in-memory stores.
-- **No bundled Playground UI.** Use `warded/cli` or OpenFGA's external tooling with `schema.toDsl()` / `schema.toJson()`.
-- **No per-store RBAC inside `warded/http`'s built-in auth middleware.** Pre-shared keys and OIDC tokens authorize all `/stores/*` routes; enforce per-store authorization in `auth.verifyToken` or an upstream gateway.
+- **No bundled Playground UI.** Use `@lucasacoutinho/warded/cli` or OpenFGA's external tooling with `schema.toDsl()` / `schema.toJson()`.
+- **No per-store RBAC inside `@lucasacoutinho/warded/http`'s built-in auth middleware.** Pre-shared keys and OIDC tokens authorize all `/stores/*` routes; enforce per-store authorization in `auth.verifyToken` or an upstream gateway.
 - **No backtracking regex features in CEL `matches()`.** Lookarounds, backreferences, inline flags, Unicode property classes, and POSIX bracket classes are rejected eagerly so `matches()` stays linear-time.
 
 ## Conformance and formal verification
 
-Warded's evaluation semantics, 5-valued exclusion safety, `Check`/`ListObjects`/`ListUsers` equivalence, multi-tenant non-interference, type-restriction non-escalation, indexed lookup equivalence, store purge isolation, and consistency-token cache safety are proved in Lean 4 under [`lean/Warded/`](lean/Warded/) (35 theorems, zero `sorry`, standard Lean axioms only; audited by [`lean/Warded/Verify.lean`](lean/Warded/Verify.lean) and documented in [`docs/LDD-SPEC.md`](docs/LDD-SPEC.md)).
+Warded's evaluation semantics, 5-valued exclusion safety, `Check`/`ListObjects`/`ListUsers` equivalence, multi-tenant non-interference, type-restriction non-escalation, indexed lookup equivalence, store purge isolation, and consistency-token cache safety are proved in Lean 4 under [`lean/Warded/`](https://github.com/lucasacoutinho/warded/tree/main/lean/Warded) (35 theorems, zero `sorry`, standard Lean axioms only; audited by [`lean/Warded/Verify.lean`](https://github.com/lucasacoutinho/warded/blob/main/lean/Warded/Verify.lean) and documented in [`docs/LDD-SPEC.md`](https://github.com/lucasacoutinho/warded/blob/main/docs/LDD-SPEC.md)).
 
 The TypeScript suite runs 217 tests across 11 files, including all 153 official OpenFGA 1.1 graph conformance suites, all 34 official ABAC/CEL conformance suites, differential tests comparing the TypeScript evaluator against the compiled Lean 4 `warded-oracle` binary, PGlite + Postgres RLS tests, Web Crypto OIDC/JWKS HTTP tests, Better Auth E2E tests, and a static audit confirming zero `effect` imports outside `/effect` subpaths.
 
@@ -338,7 +338,7 @@ pnpm lean:verify  # rebuild Lean proofs and audit axioms
 pnpm bench        # microbenchmarks (memory + PGlite)
 ```
 
-A full collaborative Notes example using Alchemy, Effect v4, Better Auth organizations, Foldkit, and Warded lives in [`examples/cloudflare-domain-better-auth`](examples/cloudflare-domain-better-auth/README.md).
+A full collaborative Notes example using Alchemy, Effect v4, Better Auth organizations, Foldkit, and Warded lives in [`examples/cloudflare-domain-better-auth`](https://github.com/lucasacoutinho/warded/tree/main/examples/cloudflare-domain-better-auth).
 
 ## License
 

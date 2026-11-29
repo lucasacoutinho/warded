@@ -1,5 +1,5 @@
 {
-  "name": "warded",
+  "name": "@lucasacoutinho/warded",
   "version": "0.1.0",
   "description": "Lean 4 verified OpenFGA 1.1 / Zanzibar ReBAC and CEL ABAC authorization engine with typed schemas, zero-dependency core, and optional Effect v4, Postgres, HTTP, Better Auth, and CLI subpaths.",
   "license": "MIT",

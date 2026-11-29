@@ -1,4 +1,4 @@
-// Browser-safe Better Auth client plugin for Warded (`warded/better-auth/client`).
+// Browser-safe Better Auth client plugin for Warded (`@lucasacoutinho/warded/better-auth/client`).
 // Zero Node.js, Effect, or server imports.
 
 import type { BetterAuthClientPlugin } from "better-auth/client";

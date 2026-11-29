@@ -4,7 +4,7 @@ A collaborative Notes app built on Alchemy's `cloudflare-domain-better-auth` exa
 
 ## What this example shows
 
-- **Shared typed ReBAC schema ([src/Authz.schema.ts](./src/Authz.schema.ts))**: extends `betterAuthSchema` from `warded/better-auth/client` with `notebook` (`owner`, `editor`, `viewer`, `blocked`, `organization`) and `role` (`assignee`) so both the Cloudflare Worker and Vite browser bundle share one compile-time schema.
+- **Shared typed ReBAC schema ([src/Authz.schema.ts](./src/Authz.schema.ts))**: extends `betterAuthSchema` from `@lucasacoutinho/warded/better-auth/client` with `notebook` (`owner`, `editor`, `viewer`, `blocked`, `organization`) and `role` (`assignee`) so both the Cloudflare Worker and Vite browser bundle share one compile-time schema.
 - **Better Auth + Warded sync ([src/Auth.ts](./src/Auth.ts))**: wires `organization({ teams: { enabled: true }, organizationHooks: createOrganizationSyncHooks(adapter) })` and `wardedBetterAuthPlugin(adapter)` into `@alchemy.run/better-auth`.
 - **Warded RPC middleware ([src/Authz.middleware.ts](./src/Authz.middleware.ts))**: keeps Alchemy `Domain.Aggregate` `decide` handlers pure while checking `editor`, `owner`, and organization `admin` permissions in Warded before commands run and committing linearizable tuple mutations when commands succeed.
 - **Warded read validation ([src/Notes.view.ts](./src/Notes.view.ts))**: resolves `NotesAuthz` once in `Notes.toLayer` and checks `notebook(id).viewer` on every read and live watch update.

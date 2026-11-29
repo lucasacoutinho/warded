@@ -1,4 +1,4 @@
-// Native Effect v4 Better Auth integration helpers (`warded/better-auth/effect`).
+// Native Effect v4 Better Auth integration helpers (`@lucasacoutinho/warded/better-auth/effect`).
 
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";

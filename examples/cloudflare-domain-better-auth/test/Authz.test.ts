@@ -17,9 +17,9 @@ import { OAuth2Server } from "oauth2-mock-server";
 import {
   createOrganizationSyncHooks,
   wardedBetterAuthPlugin,
-} from "warded/better-auth";
-import { createEffectWardedAdapter } from "warded/better-auth/effect";
-import { Warded } from "warded/effect";
+} from "@lucasacoutinho/warded/better-auth";
+import { createEffectWardedAdapter } from "@lucasacoutinho/warded/better-auth/effect";
+import { Warded } from "@lucasacoutinho/warded/effect";
 import { Auth } from "../src/Auth.ts";
 import { NotebookAuthzLive } from "../src/Authz.middleware.ts";
 import { NotesAuthzSchema } from "../src/Authz.schema.ts";
