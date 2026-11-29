@@ -1,33 +1,19 @@
 # warded
 
-Warded is a TypeScript OpenFGA 1.1 and Zanzibar authorization engine with CEL conditions, compile-time schema types, and a Lean 4 formal core.
+A TypeScript OpenFGA 1.1 and Zanzibar authorization engine with CEL conditions, compile-time schema types, and a Lean 4 formal core. Define your entity graph and conditions in TypeScript, store relationship tuples in memory or Postgres, and run `can`, `batchCan`, `listObjects`, `listUsers`, and `expand` against an evaluator whose core semantics are proved in Lean 4.
 
-The root `warded` package is Promise-first and has zero runtime dependencies. Postgres, HTTP, Better Auth, CLI, and native Effect v4 APIs live on dedicated subpaths with optional peer dependencies.
+Use it to add relationship-based access control (workspaces, teams, sharing, custom roles, exclusions, and time or IP conditions) to a TypeScript app without running a separate authorization service, or expose the built-in OpenFGA 1.1 HTTP API when you do want one.
 
 ## Install
 
-```bash
+```sh
+npm install warded
 pnpm add warded
 ```
 
-Install only the peer dependencies needed for the subpaths you import:
+Requires Node >= 24. The root `warded` package is Promise-based and has zero runtime dependencies. Optional integrations live on subpaths with optional peer dependencies, and `warded/effect` offers the same engine over [Effect](https://effect.website) (see [Using Effect](#using-effect)).
 
-| Subpath | Purpose | Optional peer dependencies |
-| --- | --- | --- |
-| `warded` | Core engine, typed `Schema` and `Cel` builders, in-memory store, DSL/JSON tools | None |
-| `warded/effect` | Native Effect v4 `Context.Service`, `Layer`, `Effect`, and `Stream` APIs | `effect` |
-| `warded/pg`, `warded/pg/schema` | Drizzle Postgres and PGlite store, migrations, transactions, and RLS | `drizzle-orm`, and `pg` or `@electric-sql/pglite` |
-| `warded/pg/effect` | Native Effect v4 Drizzle Postgres layers (`WardedPgLive`, `WardedPgRlsLive`) | `effect`, `drizzle-orm`, and `pg` or `@electric-sql/pglite` |
-| `warded/http` | Web Fetch OpenFGA 1.1 server, typed Fetch client, OpenAPI 3.1, PSK and OIDC/JWKS auth | None |
-| `warded/http/effect` | Native Effect v4 `HttpApi` server and `HttpApiClient` | `effect` |
-| `warded/better-auth` | Better Auth plugin, org/team sync hooks, and server session guards | `better-auth` |
-| `warded/better-auth/client` | Browser-safe typed Better Auth client plugin (`wardedClient`) | None |
-| `warded/better-auth/effect` | Native Effect v4 Better Auth adapter and transactional sync helpers | `effect`, `better-auth` |
-| `warded/cli` | CLI binary (`warded`) and standalone Node HTTP server | `yaml` (only for `warded model test`) |
-
-## Quickstart
-
-Define your types and CEL conditions with `Schema.define`. Warded validates the schema at compile time and returns callable `entities` and `conditions` handles.
+## Quick start
 
 ```ts
 import { Cel, Schema, Warded } from "warded";
@@ -69,13 +55,12 @@ const schema = Schema.define({
   },
 });
 
-const { user, organization, team, document } = schema.entities;
+const { user, organization, document } = schema.entities;
 const { activeGrant } = schema.conditions;
 
 const authz = Warded.make({ schema });
 const acme = authz.tenant("acme");
 
-// First write auto-syncs the schema for the tenant (idempotent across restarts).
 await acme.grant(
   organization("acme").owner.grant(user("alice")),
   document("q4").org.grant(organization("acme")),
@@ -85,56 +70,50 @@ await acme.grant(
   ),
 );
 
-const canAliceView = await acme.can(user("alice"), document("q4").viewer);
-// true
+console.log(await acme.can(user("alice"), document("q4").viewer));
+console.log(
+  await acme.can(user("bob"), document("secret").viewer, {
+    context: { now: "2026-06-01T00:00:00Z", ip: "10.20.30.40" },
+  }),
+);
+console.log(
+  JSON.stringify(
+    await acme.batchCan(user("alice"), {
+      viewQ4: document("q4").viewer,
+      viewSecret: document("secret").viewer,
+    }),
+  ),
+);
+console.log((await acme.listObjects(user("alice"), document.viewer)).ids);
+console.log((await acme.listUsers(document("q4").viewer, [user])).ids);
+```
 
-const canBobView = await acme.can(user("bob"), document("secret").viewer, {
-  context: {
-    now: "2026-06-01T00:00:00Z",
-    ip: "10.20.30.40",
-  },
-});
-// true
+```
+true
+true
+{"viewQ4":true,"viewSecret":false}
+[ 'q4' ]
+[ 'alice' ]
+```
 
-// Exact-key typed batch checks over a single snapshot.
-const perms = await acme.batchCan(user("alice"), {
-  viewQ4: document("q4").viewer,
-  viewSecret: document("secret").viewer,
-});
-// { readonly viewQ4: boolean; readonly viewSecret: boolean }
+The first write or check for a tenant syncs the schema automatically and skips duplicate model rows across restarts. TypeScript rejects unknown type names, relations, userset targets (`"team#membr"`), tuplesets, condition names, wrong user types in `.grant(...)`, and context keys that are not reachable from the checked relation.
 
-// Narrowed listObjects returns ids and typed ObjectRef<"document">[].
-const docs = await acme.listObjects(user("alice"), document.viewer);
-// docs.ids -> ["q4"]
-// docs.objects -> [{ typeName: "document", id: "q4" }]
+`assert(user, target)` throws `UnauthorizedError` when access is denied. `check`, `can`, `assert`, `batchCan`, `listObjects`, `streamObjects`, `listUsers`, and `expand` accept `{ signal }` (`AbortSignal`) and reject with `AbortedError` when aborted.
 
-// Narrowed listUsers returns ids, wildcard boolean, and filter-narrowed refs.
-const viewers = await acme.listUsers(document("q4").viewer, [user]);
-// viewers.ids -> ["alice"]
-// viewers.wildcard -> false
-
-// Revoke access or assert with UnauthorizedError.
+```ts
 await acme.grant(document("q4").blocked.grant(user("alice")));
 await acme.assert(user("alice"), document("q4").viewer); // throws UnauthorizedError
 await acme.revoke(document("q4").blocked.revoke(user("alice")));
 ```
 
-### What TypeScript checks at compile time
+## Schema evolution and OpenFGA DSL
 
-- Unknown type names, relation names, userset targets (`"team#membr"`), tuplesets, or condition names fail inside `Schema.define`.
-- `entity("id").relation.grant(...)` accepts only the user types and conditions allowed on that relation and type-checks condition parameter values.
-- `can`, `check`, `assert`, `listObjects`, and `listUsers` compute `ReachableConditions<S, T, R>` across computed relations, userset edges, and tuple-to-userset edges so `context` accepts only parameters reachable from that relation.
-- `Schema.reduce` rejects removing a type or relation that another remaining relation still references.
-- `batchCan` preserves your exact result object keys, `listObjects` narrows `ObjectRef<T>`, and `listUsers` narrows `UserRef` to the exact `filters` tuple.
-
-## Evolve schemas and convert OpenFGA DSL or JSON
-
-Extend or contract an existing schema without rewriting it from scratch, then diff the change before deploying.
+`Schema.extend` adds types, relations, or conditions to an existing schema, `Schema.reduce` removes them (and fails at compile time if any remaining relation still references what you dropped), and `Schema.diff` reports whether a change is breaking.
 
 ```ts
 import { Dsl, Schema } from "warded";
 
-const extended = Schema.extend(schema, {
+const next = Schema.extend(schema, {
   types: {
     organization: {
       billing_admin: Schema.direct("user").or("owner"),
@@ -146,19 +125,24 @@ const extended = Schema.extend(schema, {
   },
 });
 
-const diff = Schema.diff(schema, extended);
-// diff.breaking === false, diff.addedTypes === ["invoice"]
+const diff = Schema.diff(schema, next);
+// { breaking: false, addedTypes: ["invoice"], ... }
 
-const dslText = extended.toDsl();
-const openFgaJson = extended.toJson();
-const parsedBack = Dsl.parse(dslText);
+const dsl = next.toDsl();
+const json = next.toJson();
+const parsed = Dsl.parse(dsl);
 ```
 
-For dynamic models loaded at runtime, call `Warded.make()` without a `schema` (or `Warded.createEngine()`) to get the untyped OpenFGA 1.1 engine.
+Call `Warded.make()` with no schema (or `Warded.createEngine()`) when models are authored or loaded dynamically at runtime as OpenFGA 1.1/1.2 DSL or JSON.
 
-## Postgres storage (`warded/pg`)
+## Storage (`warded/pg`)
 
-`warded/pg` uses Drizzle `1.0.0-rc.6` over `pg` or `@electric-sql/pglite` with bundled SQL migrations (`drizzle/`), transactional writes, MVCC-consistent snapshots, and optional Postgres Row-Level Security.
+```sh
+npm install drizzle-orm pg
+# or @electric-sql/pglite for embedded Postgres in dev and tests
+```
+
+`warded/pg` stores models, tuples, changelogs, assertions, and tenant versions in Postgres via Drizzle `1.0.0-rc.6`. Pass the store to `Warded.make({ schema, store })`. Migrations are bundled under `drizzle/` and run with `migrate: true` or `store.migrate()`.
 
 ```ts
 import { PGlite } from "@electric-sql/pglite";
@@ -166,13 +150,13 @@ import { Warded } from "warded";
 import { PgStore } from "warded/pg";
 
 const store = await PgStore.make({
-  pglite: new PGlite(), // or `url: process.env.DATABASE_URL!` or `db: existingDrizzleDb`
+  pglite: new PGlite(), // or { url: process.env.DATABASE_URL! } or { db }
   migrate: true,
 });
 
 const authz = Warded.make({ schema, store });
 
-// Write tuples inside your own Drizzle transaction so domain rows and tuples commit atomically.
+// Commit domain rows and Warded tuples in the same Drizzle transaction.
 await store.db.transaction(async (tx) => {
   await store.inTx(tx, "acme", {
     writes: [
@@ -186,18 +170,17 @@ await store.db.transaction(async (tx) => {
 });
 ```
 
-Enable Postgres Row-Level Security with `await store.enableRls()`, pass `enforceRls: true` to `PgStore.make`, and run the application under a non-superuser role with `NOBYPASSRLS`. Import table definitions from `warded/pg/schema` when composing Warded tables with your own Drizzle schema.
+Call `await store.enableRls()`, pass `enforceRls: true`, and connect as a non-superuser role (`NOBYPASSRLS`) to enforce Postgres Row-Level Security across tenants. Import the Drizzle table definitions from `warded/pg/schema`.
 
-## OpenFGA 1.1 HTTP server and client (`warded/http`)
+## HTTP server and client (`warded/http`)
 
-`warded/http` exposes a pure Web Standards Fetch handler covering the OpenFGA 1.1 REST endpoints, `/openapi.json`, `/health`, NDJSON `streamed-list-objects`, constant-time pre-shared bearer keys, and Web Crypto (`crypto.subtle`) OIDC discovery and JWKS JWT verification.
+`warded/http` exposes a Web Fetch handler for OpenFGA 1.1 REST endpoints, `/openapi.json`, `/health`, NDJSON `streamed-list-objects`, constant-time pre-shared bearer keys, and Web Crypto (`crypto.subtle`) OIDC discovery and JWKS JWT verification. It has no extra dependencies.
 
 ```ts
 import { Warded } from "warded";
 import { Http } from "warded/http";
 
-const engine = Warded.createEngine();
-const app = Http.make(engine, {
+const app = Http.make(Warded.createEngine(), {
   auth: {
     oidc: {
       issuer: "https://auth.example.com",
@@ -206,24 +189,26 @@ const app = Http.make(engine, {
   },
 });
 
-// Mount `app.handler` in Bun, Deno, Cloudflare Workers, Next.js, or Node.
 const client = Http.client({
   baseUrl: "https://authz.example.com",
   token: process.env.WARDED_TOKEN!,
 });
 ```
 
-Built-in HTTP credentials authorize all `/stores/*` routes. Enforce per-store authorization in `auth.verifyToken` or an upstream gateway.
+## Better Auth (`warded/better-auth`)
 
-## Better Auth integration (`warded/better-auth`)
+```sh
+npm install better-auth
+```
 
-`warded/better-auth` syncs Better Auth organizations, members, roles, and teams into Warded, adds typed server session guards, and ships a browser-safe client plugin at `warded/better-auth/client`.
+`warded/better-auth` syncs Better Auth organizations, members, roles, and teams into Warded, adds fail-closed session permission endpoints (`/api/auth/warded/*`), and ships a browser-safe client plugin at `warded/better-auth/client` (which also exports `betterAuthSchema` so shared schema modules pull no server code into frontend bundles).
 
 ```ts
 import { betterAuth } from "better-auth";
 import { organization } from "better-auth/plugins/organization";
 import { Schema, Warded } from "warded";
-import { BetterAuth, betterAuthSchema } from "warded/better-auth";
+import { BetterAuth } from "warded/better-auth";
+import { betterAuthSchema } from "warded/better-auth/client";
 
 const appSchema = Schema.extend(betterAuthSchema, {
   types: {
@@ -245,10 +230,6 @@ export const auth = betterAuth({
     authz.plugin,
   ],
 });
-
-// Server-side session check (reads activeOrganizationId automatically).
-const { document } = appSchema.entities;
-await authz.assert(session, document("q4").viewer);
 ```
 
 On the browser, register `wardedClient(appSchema)` from `warded/better-auth/client`:
@@ -261,19 +242,18 @@ const authClient = createAuthClient({
   plugins: [wardedClient(appSchema)],
 });
 
-const { data } = await authClient.authz.can(document("q4").viewer);
 const perms = await authClient.authz.batchCan({
-  viewQ4: document("q4").viewer,
+  viewQ4: appSchema.entities.document("q4").viewer,
 });
 ```
 
-Built-in `beforeDeleteOrganization` and `beforeDeleteTeam` hooks abort before Better Auth deletes an organization or team if tuple cleanup cannot read existing relationships. Wire SCIM group events (`scimGroupCreated`, `scimGroupMemberAdded`, `scimGroupMemberRemoved`, `scimGroupDeleted`) from your application code with `syncBetterAuthEvent` or `syncBetterAuthEventInTx`.
+Built-in `beforeDeleteOrganization` and `beforeDeleteTeam` hooks abort before Better Auth deletes an organization or team if tuple cleanup cannot read existing relationships. Wire SCIM group events from application code with `syncBetterAuthEvent` or `syncBetterAuthEventInTx`.
 
 ## CLI (`warded/cli`)
 
-Run model validation, DSL/JSON transforms, `.fga.yaml` test suites, or a standalone Node HTTP server:
+Validate modular `.fga` files, convert between DSL and OpenFGA JSON, run `.fga.yaml` test suites (install optional peer `yaml` for `model test`), or start a standalone Node HTTP server:
 
-```bash
+```sh
 npx warded model validate model.fga
 npx warded model transform model.fga --to json
 npx warded model test suite.fga.yaml
@@ -282,7 +262,11 @@ npx warded serve --port 8080 --api-key "$WARDED_API_KEY"
 
 ## Using Effect
 
-Every runtime surface has a native Effect v4 subpath using `Context.Service`, `Layer`, `Effect`, and `Stream`, with typed errors carrying `_tag` discriminants for `Effect.catchTag`.
+```sh
+npm install warded effect
+```
+
+Every runtime surface has a native Effect v4 subpath using `Context.Service`, `Layer`, `Effect`, and `Stream`. All Warded errors carry a `_tag` discriminant for `Effect.catchTag`.
 
 ```ts
 import * as Effect from "effect/Effect";
@@ -300,36 +284,62 @@ const program = Effect.gen(function* () {
   return yield* acme.can(user("alice"), document("q4").viewer);
 }).pipe(Effect.provide(WardedMemoryLive));
 
-await Effect.runPromise(program);
+console.log(await Effect.runPromise(program));
+// true
 ```
 
 Effect subpaths:
 
-- `warded/effect`: `Warded` service, `Warded.forSchema`, `WardedLive`, `WardedMemoryLive`, `WardedFromStore`, `StoreFromBackend`, `TupleStore`, `ModelStore`, `StoreRegistry`, `AssertionsStore`.
-- `warded/pg/effect`: `WardedPgLive`, `WardedPgRlsLive`, `migrateWarded`, `enableTenantRls`, `mutateTuplesInTx`, `setTransactionTenantContext`.
-- `warded/http/effect`: `WardedHttpApi`, `WardedHttpApiLive`, `createWardedWebHandler`, `makeWardedHttpClient`, `generateWardedOpenApi`.
-- `warded/better-auth/effect`: `createEffectWardedAdapter`, `createEffectWardedSync`, `syncBetterAuthEventInTx`.
+- **`warded/effect`**: `Warded`, `Warded.forSchema`, `WardedLive`, `WardedMemoryLive`, `WardedFromStore`, `StoreFromBackend`, and store service tags (`TupleStore`, `ModelStore`, `StoreRegistry`, `AssertionsStore`).
+- **`warded/pg/effect`**: `WardedPgLive`, `WardedPgRlsLive`, `migrateWarded`, `enableTenantRls`, `mutateTuplesInTx`, and `setTransactionTenantContext`.
+- **`warded/http/effect`**: `WardedHttpApi`, `WardedHttpApiLive`, `createWardedWebHandler`, `makeWardedHttpClient`, and `generateWardedOpenApi`.
+- **`warded/better-auth/effect`**: `createEffectWardedAdapter`, `createEffectWardedSync`, and `syncBetterAuthEventInTx`.
 
-## Formal verification and testing
+## Limits and security model
 
-Warded's evaluation semantics, cycle and depth handling through `but not`, `Check`/`ListObjects`/`ListUsers` equivalence, multi-tenant non-interference, type-restriction enforcement, indexed lookup equivalence, and consistency-token cache safety are proved in Lean 4 under `lean/Warded/` (35 theorems, zero `sorry`, standard Lean axioms only). See [docs/LDD-SPEC.md](docs/LDD-SPEC.md) for the full obligation ledger and trust boundaries.
+Fixed caps keep graph resolution and CEL evaluation bounded:
 
-Verify everything locally:
+| Limit | Default / Cap | Behavior when exceeded |
+| --- | --- | --- |
+| Graph resolution depth | 26 (25 hops + root) | Fails with `ResolutionTooComplexError` (code 2002) |
+| Model rewrite nesting / terms | 64 deep / 1,024 terms | Rejected by `Dsl.parse`, `Dsl.fromJson`, `Dsl.validate`, and `Schema.define` |
+| CEL evaluation budget | 10,000 work units / 64 AST depth | Condition evaluates to `conditionError` (fails closed, code 2000) |
+| CEL regex (`matches`) | 512-char pattern, 4,096-char subject, 1,024 NFA states, 250,000 transitions | Evaluated by a linear-time Thompson NFA (immune to backtracking ReDoS); unsupported syntax fails closed |
+| Persisted tuple `condition.context` | 16,384 UTF-8 bytes / depth 16 | Rejected at write time; stored tuples are transitively frozen |
 
-```bash
-pnpm typecheck
-pnpm build
-pnpm test
-pnpm lean:verify
-pnpm bench
+- **Fail-closed exclusion (`but not`).** If the subtracted branch hits a cycle, depth limit, or condition error, access is never granted.
+- **Type-restriction enforcement.** Stored tuples that violate a relation's `directRestrictions` (for example after a schema contraction) cannot grant access.
+- **No stale cache reads after revocation.** Each tenant write or delete bumps a monotonic consistency token; cached check entries are returned only when their token matches the current store version.
+- **Tuple context precedence.** When a persisted tuple condition context and a runtime request context define the same parameter name, the persisted tuple value wins.
+- **Strict CEL sandbox.** Null-prototype maps with own-property lookups, finite IEEE-754 arithmetic, exact nanosecond `bigint` timestamps and durations, 0-arg UTC-only timestamp accessors, and private symbol-branded temporal and IP values.
+
+## Not supported
+
+- **No gRPC wire transport.** Warded exposes OpenFGA-compatible HTTP/JSON, Web Fetch, Effect `HttpApi`, and OpenAPI 3.1.0.
+- **No MySQL or SQLite storage backend.** Warded targets Postgres (via Drizzle `1.0.0-rc.6` over `pg` or PGlite) and in-memory stores.
+- **No bundled Playground UI.** Use `warded/cli` or OpenFGA's external tooling with `schema.toDsl()` / `schema.toJson()`.
+- **No per-store RBAC inside `warded/http`'s built-in auth middleware.** Pre-shared keys and OIDC tokens authorize all `/stores/*` routes; enforce per-store authorization in `auth.verifyToken` or an upstream gateway.
+- **No backtracking regex features in CEL `matches()`.** Lookarounds, backreferences, inline flags, Unicode property classes, and POSIX bracket classes are rejected eagerly so `matches()` stays linear-time.
+
+## Conformance and formal verification
+
+Warded's evaluation semantics, 5-valued exclusion safety, `Check`/`ListObjects`/`ListUsers` equivalence, multi-tenant non-interference, type-restriction non-escalation, indexed lookup equivalence, store purge isolation, and consistency-token cache safety are proved in Lean 4 under [`lean/Warded/`](lean/Warded/) (35 theorems, zero `sorry`, standard Lean axioms only; audited by [`lean/Warded/Verify.lean`](lean/Warded/Verify.lean) and documented in [`docs/LDD-SPEC.md`](docs/LDD-SPEC.md)).
+
+The TypeScript suite runs 217 tests across 11 files, including all 153 official OpenFGA 1.1 graph conformance suites, all 34 official ABAC/CEL conformance suites, differential tests comparing the TypeScript evaluator against the compiled Lean 4 `warded-oracle` binary, PGlite + Postgres RLS tests, Web Crypto OIDC/JWKS HTTP tests, Better Auth E2E tests, and a static audit confirming zero `effect` imports outside `/effect` subpaths.
+
+## Development
+
+```sh
+pnpm install
+pnpm typecheck    # tsgo across src/ and test/
+pnpm build        # dist/
+pnpm test         # 217 tests (conformance, Lean oracle, PGlite + RLS, HTTP, Better Auth, CLI)
+pnpm lean:verify  # rebuild Lean proofs and audit axioms
+pnpm bench        # microbenchmarks (memory + PGlite)
 ```
 
-`pnpm test` runs 217 tests across 11 suites, including all 153 official OpenFGA 1.1 graph conformance suites, all 34 official OpenFGA ABAC/CEL suites, differential tests comparing the TypeScript evaluator against the compiled Lean 4 oracle binary, zero-Effect import isolation checks on `src/` and `dist/`, PGlite + RLS integration tests, Web Crypto OIDC/JWKS HTTP tests, Better Auth + browser client E2E tests, and CLI tests.
-
-## Examples
-
-- [examples/cloudflare-domain-better-auth](./examples/cloudflare-domain-better-auth): Collaborative Notes built with Alchemy, Effect v4, Better Auth organizations, Foldkit, and Warded ReBAC (owner, viewer, editor, explicit block exclusion, and dynamic custom workspace roles).
+A full collaborative Notes example using Alchemy, Effect v4, Better Auth organizations, Foldkit, and Warded lives in [`examples/cloudflare-domain-better-auth`](examples/cloudflare-domain-better-auth/README.md).
 
 ## License
 
-MIT
+MIT.
