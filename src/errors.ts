@@ -84,6 +84,27 @@ export class UnauthorizedError extends WardedBaseError {
   }
 }
 
+export class McpInsufficientScopeError extends WardedBaseError {
+  readonly _tag = "McpInsufficientScopeError" as const;
+  readonly requiredScopes: readonly string[];
+  readonly missingScopes: readonly string[];
+  readonly grantedScopes: readonly string[];
+  constructor(params: {
+    readonly requiredScopes: readonly string[];
+    readonly missingScopes: readonly string[];
+    readonly grantedScopes: readonly string[];
+    readonly message?: string;
+  }) {
+    super(
+      params.message ??
+        `Insufficient OAuth scope: missing ${params.missingScopes.join(" ")}`,
+    );
+    this.requiredScopes = [...params.requiredScopes];
+    this.missingScopes = [...params.missingScopes];
+    this.grantedScopes = [...params.grantedScopes];
+  }
+}
+
 export class AbortedError extends WardedBaseError {
   readonly _tag = "AbortedError" as const;
   constructor(
@@ -109,4 +130,5 @@ export type WardedError =
   | StoreError
   | TupleConflictError
   | UnauthorizedError
+  | McpInsufficientScopeError
   | AbortedError;

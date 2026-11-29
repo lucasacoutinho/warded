@@ -30,6 +30,13 @@ import {
   type Tuple,
   type TupleInput,
 } from "../types.ts";
+import {
+  DEFAULT_MAX_MCP_LINE_BYTES,
+  runWardedMcpStdioServer,
+  type StartWardedMcpStdioOptions,
+} from "./mcp.ts";
+
+export { DEFAULT_MAX_MCP_LINE_BYTES, runWardedMcpStdioServer, type StartWardedMcpStdioOptions };
 
 export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 
@@ -630,6 +637,62 @@ function parseServeArgs(args: readonly string[]): {
   };
 }
 
+const KNOWN_MCP_VALUE_FLAGS = new Set([
+  "--model",
+  "--api-url",
+  "--store-id",
+  "--api-key",
+]);
+
+function parseMcpArgs(args: readonly string[]): {
+  readonly modelPaths: readonly string[];
+  readonly apiUrl?: string;
+  readonly storeId?: string;
+  readonly apiKey?: string;
+  readonly allowWrite: boolean;
+} {
+  const modelPaths: string[] = [];
+  const values = new Map<string, string>();
+  let allowWrite = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i]!;
+    if (flag === "--allow-write") {
+      allowWrite = true;
+      continue;
+    }
+    if (!KNOWN_MCP_VALUE_FLAGS.has(flag)) {
+      throw new Error(`Unknown mcp flag '${flag}'`);
+    }
+    const next = args[i + 1];
+    if (next === undefined || next.startsWith("--") || next.trim().length === 0) {
+      throw new Error(`Missing value for flag '${flag}'`);
+    }
+    if (flag === "--model") {
+      modelPaths.push(next);
+    } else {
+      values.set(flag, next);
+    }
+    i++;
+  }
+
+  const apiUrl = values.get("--api-url") ?? process.env.WARDED_API_URL;
+  const storeId = values.get("--store-id") ?? process.env.WARDED_STORE_ID;
+  const apiKey = values.get("--api-key") ?? (apiUrl ? process.env.WARDED_API_KEY : undefined);
+
+  if (allowWrite && !apiUrl) {
+    throw new Error("--allow-write requires --api-url (or WARDED_API_URL)");
+  }
+
+  return {
+    modelPaths,
+    allowWrite,
+    ...(apiUrl !== undefined ? { apiUrl } : {}),
+    ...(storeId !== undefined ? { storeId } : {}),
+    ...(apiKey !== undefined ? { apiKey } : {}),
+  };
+}
+
 export async function runCli(
   argv: readonly string[],
   io: { readonly stdout: (s: string) => void; readonly stderr: (s: string) => void } = {
@@ -649,6 +712,7 @@ export async function runCli(
         "  warded model transform <file.fga|model.json> [--to json|dsl]",
         "  warded model test <suite.fga.yaml>",
         "  warded serve [--port 8080] [--host 127.0.0.1] [--api-key <token>] [--oidc-issuer <url> --oidc-audience <aud>] [--oidc-jwks-uri <url>] [--max-body-bytes <bytes>]",
+        "  warded mcp [--model <file.fga>] [--api-url <url>] [--store-id <id>] [--api-key <token>] [--allow-write]",
       ].join("\n"),
     );
     return 0;
@@ -732,6 +796,32 @@ export async function runCli(
         };
         process.once("SIGINT", stop);
         process.once("SIGTERM", stop);
+      });
+      return 0;
+    } catch (err) {
+      io.stderr(`ERROR: ${formatErrorMessage(err)}`);
+      return 1;
+    }
+  }
+
+  if (cmd === "mcp") {
+    try {
+      const allArgs = [sub, ...rest].filter((x): x is string => x !== undefined);
+      const parsed = parseMcpArgs(allArgs);
+      const model =
+        parsed.modelPaths.length > 0 ? loadAuthModelFromFiles(parsed.modelPaths) : undefined;
+      if (model) {
+        const issues = validateModel(model);
+        if (issues.length > 0) {
+          throw new Error(`Invalid preloaded model: ${issues.join("; ")}`);
+        }
+      }
+      await runWardedMcpStdioServer({
+        ...(model !== undefined ? { model } : {}),
+        ...(parsed.apiUrl !== undefined ? { apiUrl: parsed.apiUrl } : {}),
+        ...(parsed.storeId !== undefined ? { storeId: parsed.storeId } : {}),
+        ...(parsed.apiKey !== undefined ? { apiKey: parsed.apiKey } : {}),
+        allowWrite: parsed.allowWrite,
       });
       return 0;
     } catch (err) {

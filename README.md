@@ -249,15 +249,64 @@ const perms = await authClient.authz.batchCan({
 
 Built-in `beforeDeleteOrganization` and `beforeDeleteTeam` hooks abort before Better Auth deletes an organization or team if tuple cleanup cannot read existing relationships. Wire SCIM group events from application code with `syncBetterAuthEvent` or `syncBetterAuthEventInTx`.
 
+The same `BetterAuth.make(client)` bridge also accepts verified `@better-auth/mcp` / OAuth 2.1 JWT claims via `authz.forMcpClaims(claims)`, `authz.forMcpAuthInfo(authInfo)`, or `authz.mcp(...)`, so cookie sessions and MCP clients evaluate against one schema and one store.
+
+## MCP (`@lucasacoutinho/warded/mcp`)
+
+`@lucasacoutinho/warded/mcp` has zero runtime dependencies and provides two capabilities:
+
+1. **Runtime MCP authorization**: typed OpenFGA MCP schemas (`mcpSchema` and `betterAuthMcpSchema` with `tool#can_call`, `temporal_grant`, `has_scope`, and `mcp_token`), Better Auth + `@modelcontextprotocol/server` bridging (`toMcpAuthInfo`, `principalFromClaims`, `principalFromAuthInfo`), batched tool discovery (`filterTools`), and fail-closed tool and resource guards (`guardTool`, `guardResource`, `listAuthorizedResources`).
+2. **Warded MCP modeling and inspection server (`createMcpServer` and `warded mcp`)**: an `openfga-mcp` style JSON-RPC 2.0 server for offline model validation, DSL/JSON conversion, schema diffing, and sandbox checks, plus online store inspection (read-only by default; pass `--allow-write` to permit tuple or model writes).
+
+```ts
+import { Schema, Warded } from "@lucasacoutinho/warded";
+import { BetterAuth } from "@lucasacoutinho/warded/better-auth";
+import { betterAuthMcpSchema, toMcpAuthInfo } from "@lucasacoutinho/warded/mcp";
+
+const appSchema = Schema.extend(betterAuthMcpSchema, {
+  types: {
+    note: {
+      organization: Schema.direct("organization"),
+      mcp_blocked: Schema.direct("user", "user:*"),
+      editor: Schema.direct("user").or(Schema.from("organization", "admin")),
+      viewer: Schema.direct("user").or("editor").or(Schema.from("organization", "member")),
+      mcp_viewer: Schema.computed("viewer")
+        .and(Schema.from("organization", "mcp_read_policy"))
+        .butNot("mcp_blocked"),
+    },
+  },
+});
+
+const authz = BetterAuth.make(Warded.make({ schema: appSchema, store }));
+
+// Inside @better-auth/mcp `requireMcpAuth(auth, (request, claims) => ...)`:
+const authInfo = toMcpAuthInfo(request, claims, { resource: "https://api.example.com/mcp" });
+const mcpAuthz = authz.forMcpAuthInfo(authInfo, {
+  onInsufficientScope: (err) => createInsufficientScopeError(err.missingScopes),
+});
+
+// ReBAC runs before OAuth scope checks so forbidden users never trigger scope step-up prompts.
+const updateNote = mcpAuthz.guardTool(
+  {
+    tool: appSchema.entities.tool("update_note").can_call,
+    resource: (args: { id: string }) => appSchema.entities.note(args.id).editor,
+    requiredScopes: ["notes:write"],
+  },
+  async ({ id }) => ({ updated: id }),
+);
+```
+
 ## CLI (`@lucasacoutinho/warded/cli`)
 
-Validate modular `.fga` files, convert between DSL and OpenFGA JSON, run `.fga.yaml` test suites (install optional peer `yaml` for `model test`), or start a standalone Node HTTP server. Installing the package also exposes the `warded` binary locally (`pnpm exec warded`).
+Validate modular `.fga` files, convert between DSL and OpenFGA JSON, run `.fga.yaml` test suites (install optional peer `yaml` for `model test`), start a standalone Node HTTP server, or run the Warded MCP server over stdio. Installing the package also exposes the `warded` binary locally (`pnpm exec warded`).
 
 ```sh
 npx @lucasacoutinho/warded model validate model.fga
 npx @lucasacoutinho/warded model transform model.fga --to json
 npx @lucasacoutinho/warded model test suite.fga.yaml
 npx @lucasacoutinho/warded serve --port 8080 --api-key "$WARDED_API_KEY"
+npx @lucasacoutinho/warded mcp --model model.fga
+npx @lucasacoutinho/warded mcp --api-url http://127.0.0.1:8080 --store-id "$WARDED_STORE_ID"
 ```
 
 ## Using Effect
@@ -294,6 +343,7 @@ Effect subpaths:
 - **`@lucasacoutinho/warded/pg/effect`**: `WardedPgLive`, `WardedPgRlsLive`, `migrateWarded`, `enableTenantRls`, `mutateTuplesInTx`, and `setTransactionTenantContext`.
 - **`@lucasacoutinho/warded/http/effect`**: `WardedHttpApi`, `WardedHttpApiLive`, `createWardedWebHandler`, `makeWardedHttpClient`, and `generateWardedOpenApi`.
 - **`@lucasacoutinho/warded/better-auth/effect`**: `createEffectWardedAdapter`, `createEffectWardedSync`, and `syncBetterAuthEventInTx`.
+- **`@lucasacoutinho/warded/mcp/effect`**: `WardedMcp.forSchema`, `WardedMcp.fromClient`, and Effect-native `filterTools`, `guardTool`, `guardResource`, and `listAuthorizedResources`.
 
 ## Limits and security model
 
@@ -325,7 +375,7 @@ Fixed caps keep graph resolution and CEL evaluation bounded:
 
 Warded's evaluation semantics, 5-valued exclusion safety, `Check`/`ListObjects`/`ListUsers` equivalence, multi-tenant non-interference, type-restriction non-escalation, indexed lookup equivalence, store purge isolation, and consistency-token cache safety are proved in Lean 4 under [`lean/Warded/`](https://github.com/lucasacoutinho/warded/tree/main/lean/Warded) (35 theorems, zero `sorry`, standard Lean axioms only; audited by [`lean/Warded/Verify.lean`](https://github.com/lucasacoutinho/warded/blob/main/lean/Warded/Verify.lean) and documented in [`docs/LDD-SPEC.md`](https://github.com/lucasacoutinho/warded/blob/main/docs/LDD-SPEC.md)).
 
-The TypeScript suite runs 217 tests across 11 files, including all 153 official OpenFGA 1.1 graph conformance suites, all 34 official ABAC/CEL conformance suites, differential tests comparing the TypeScript evaluator against the compiled Lean 4 `warded-oracle` binary, PGlite + Postgres RLS tests, Web Crypto OIDC/JWKS HTTP tests, Better Auth E2E tests, and a static audit confirming zero `effect` imports outside `/effect` subpaths.
+The TypeScript suite runs 226 tests across 12 files, including all 153 official OpenFGA 1.1 graph conformance suites, all 34 official ABAC/CEL conformance suites, differential tests comparing the TypeScript evaluator against the compiled Lean 4 `warded-oracle` binary, PGlite + Postgres RLS tests, Web Crypto OIDC/JWKS HTTP tests, Better Auth E2E tests, MCP authorization and server tests, and a static audit confirming zero `effect` imports outside `/effect` subpaths.
 
 ## Development
 
@@ -333,7 +383,7 @@ The TypeScript suite runs 217 tests across 11 files, including all 153 official 
 pnpm install
 pnpm typecheck    # tsgo across src/ and test/
 pnpm build        # dist/
-pnpm test         # 217 tests (conformance, Lean oracle, PGlite + RLS, HTTP, Better Auth, CLI)
+pnpm test         # 226 tests (conformance, Lean oracle, PGlite + RLS, HTTP, Better Auth, MCP, CLI)
 pnpm lean:verify  # rebuild Lean proofs and audit axioms
 pnpm bench        # microbenchmarks (memory + PGlite)
 ```

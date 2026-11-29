@@ -14,6 +14,7 @@ export { CheckCache, type CheckCacheEntry, type CheckCacheEntry as CacheEntry } 
 
 export {
   AbortedError,
+  McpInsufficientScopeError,
   ModelParseError,
   ModelValidationError,
   ResolutionTooComplexError,

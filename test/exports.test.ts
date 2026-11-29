@@ -72,6 +72,8 @@ describe("Package subpath exports and zero-Effect core isolation", () => {
       "./better-auth",
       "./better-auth/client",
       "./better-auth/effect",
+      "./mcp",
+      "./mcp/effect",
       "./cli",
     ];
     expect(Object.keys(pkg.exports)).toEqual(expectedSubpaths);

@@ -16,16 +16,32 @@ export {
 } from "./mapping.ts";
 
 export {
+  betterAuthMcpEntities,
+  betterAuthMcpSchema,
+  mcpConditions,
+} from "../mcp/schema.ts";
+
+export {
   MAX_BETTER_AUTH_BATCH_CHECK_SIZE,
   assertSessionPermission,
   checkSessionPermission,
   createOrganizationSyncHooks,
   createWardedAdapter,
   createWardedBetterAuth,
+  isMcpPrincipal,
   make,
+  principalFromAuthInfo,
+  principalFromClaims,
   syncBetterAuthEvent,
   syncBetterAuthEventInTx,
+  toMcpAuthInfo,
   wardedBetterAuthPlugin,
+  type BetterAuthPrincipal,
+  type McpAccessTokenClaims,
+  type McpAuthInfoLike,
+  type McpPrincipal,
+  type ResolveMcpPrincipalOptions,
+  type SessionBatchCallOptions,
   type SessionCallOptions,
   type SessionCheckParams,
   type SessionLike,

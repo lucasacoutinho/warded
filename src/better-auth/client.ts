@@ -17,6 +17,11 @@ import type {
 import type { ObjectRef, TupleInput } from "../types.ts";
 
 export { betterAuthEntities, betterAuthSchema } from "./mapping.ts";
+export {
+  betterAuthMcpEntities,
+  betterAuthMcpSchema,
+  mcpConditions,
+} from "../mcp/schema.ts";
 
 export interface WardedClientFetchError {
   readonly message?: string | undefined;

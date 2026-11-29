@@ -1,7 +1,7 @@
 {
   "name": "@lucasacoutinho/warded",
-  "version": "0.1.1",
-  "description": "Lean 4 verified OpenFGA 1.1 / Zanzibar ReBAC and CEL ABAC authorization engine with typed schemas, zero-dependency core, and optional Effect v4, Postgres, HTTP, Better Auth, and CLI subpaths.",
+  "version": "0.2.0",
+  "description": "Lean 4 verified OpenFGA 1.1 / Zanzibar ReBAC and CEL ABAC authorization engine with typed schemas, zero-dependency core, and optional Effect v4, Postgres, HTTP, Better Auth, MCP, and CLI subpaths.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -27,6 +27,7 @@
     "drizzle",
     "postgres",
     "better-auth",
+    "mcp",
     "effect",
     "lean4",
     "typescript"
@@ -92,6 +93,16 @@
       "types": "./dist/better-auth/effect.d.ts",
       "import": "./dist/better-auth/effect.js",
       "default": "./dist/better-auth/effect.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp/index.d.ts",
+      "import": "./dist/mcp/index.js",
+      "default": "./dist/mcp/index.js"
+    },
+    "./mcp/effect": {
+      "types": "./dist/mcp/effect.d.ts",
+      "import": "./dist/mcp/effect.js",
+      "default": "./dist/mcp/effect.js"
     },
     "./cli": {
       "types": "./dist/cli/index.d.ts",

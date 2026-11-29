@@ -1,11 +1,28 @@
 import type { BetterAuthPlugin } from "better-auth";
 import { APIError, createAuthEndpoint, sessionMiddleware } from "better-auth/api";
 import {
+  McpInsufficientScopeError,
   ResolutionTooComplexError,
   UnauthorizedError,
   WardedValidationError,
 } from "../errors.ts";
+import {
+  buildMcpContext,
+  createMcpAuthorizer,
+  isMcpPrincipal,
+  principalFromAuthInfo,
+  principalFromClaims,
+  toMcpAuthInfo,
+  type McpAccessTokenClaims,
+  type McpAuthInfoLike,
+  type McpAuthorizerOptions,
+  type McpPrincipal,
+  type McpSessionAuthz,
+  type ResolveMcpPrincipalOptions,
+  type WardedMcpAuthorizer,
+} from "../mcp/authz.ts";
 import type {
+  BatchCanEntry,
   BatchCheckItem,
   BatchCheckRequest,
   BatchCheckResponse,
@@ -23,6 +40,7 @@ import {
   type ContextFor,
   type EntityRelationHandle,
   type ObjectRelationTarget,
+  type SchemaAnyContext,
   type SchemaRelationName,
   type SchemaTypesWithRelations,
   type SchemaWriteTuple,
@@ -56,6 +74,12 @@ export interface SessionLike {
     | null
     | undefined;
 }
+
+/**
+ * Any authenticated Better Auth caller: either a cookie/session object or a
+ * verified `@better-auth/mcp` / OAuth 2.1 `McpPrincipal`.
+ */
+export type BetterAuthPrincipal = SessionLike | McpPrincipal;
 
 export interface WardedBetterAuthOptions extends RoleMappingOptions {
   readonly writeTuples: (request: WriteRequest) => Promise<{ readonly consistencyToken: number }>;
@@ -597,19 +621,39 @@ const resolveActiveTenantId = (
 
 const resolveTrustedServerScope = (
   options: WardedBetterAuthOptions,
-  session: SessionLike | null | undefined,
+  principal: BetterAuthPrincipal | null | undefined,
   explicitTenantId?: string,
-): { readonly userId: string; readonly tenantId: string } => {
-  if (!session?.user?.id) {
+): {
+  readonly userId: string;
+  readonly tenantId: string;
+  readonly mcpPrincipal?: McpPrincipal;
+} => {
+  if (isMcpPrincipal(principal)) {
+    const rawTenant = principal.tenantId;
+    const mappedTenant =
+      rawTenant !== undefined
+        ? options.resolveTenantId
+          ? options.resolveTenantId(rawTenant)
+          : rawTenant
+        : undefined;
+    const tenantId = explicitTenantId ?? mappedTenant;
+    if (!tenantId) {
+      throw new APIError("BAD_REQUEST", {
+        message: "Missing 'tenantId' and no organization or tenant claim is set on MCP principal",
+      });
+    }
+    return { userId: principal.userId, tenantId, mcpPrincipal: principal };
+  }
+  if (!principal?.user?.id) {
     throw new APIError("UNAUTHORIZED", { message: "Authentication required" });
   }
-  const tenantId = explicitTenantId ?? resolveActiveTenantId(options, session);
+  const tenantId = explicitTenantId ?? resolveActiveTenantId(options, principal);
   if (!tenantId) {
     throw new APIError("BAD_REQUEST", {
       message: "Missing 'tenantId' and no active organization is set on session",
     });
   }
-  return { userId: session.user.id, tenantId };
+  return { userId: principal.user.id, tenantId };
 };
 
 const resolveEndpointScope = async (
@@ -663,6 +707,9 @@ const mapWardedToApiError = (err: unknown, options?: WardedBetterAuthOptions): n
   if (err instanceof UnauthorizedError) {
     throw new APIError("FORBIDDEN", { message: err.message });
   }
+  if (err instanceof McpInsufficientScopeError) {
+    throw new APIError("FORBIDDEN", { message: err.message });
+  }
   reportEndpointError(options, err);
   throw new APIError("INTERNAL_SERVER_ERROR", {
     message: "Authorization check failed",
@@ -672,7 +719,7 @@ const mapWardedToApiError = (err: unknown, options?: WardedBetterAuthOptions): n
 
 export async function checkSessionPermission(
   options: WardedBetterAuthOptions,
-  session: SessionLike | null | undefined,
+  principal: BetterAuthPrincipal | null | undefined,
   params: SessionCheckParams,
 ): Promise<CheckResponse> {
   if (!options.check) {
@@ -681,14 +728,24 @@ export async function checkSessionPermission(
     });
   }
   try {
-    const { userId, tenantId } = resolveTrustedServerScope(options, session, params.tenantId);
+    const { userId, tenantId, mcpPrincipal } = resolveTrustedServerScope(
+      options,
+      principal,
+      params.tenantId,
+    );
     const cfg = resolveMappingConfig(options);
+    const context = mcpPrincipal
+      ? buildMcpContext(
+          mcpPrincipal,
+          params.context !== undefined ? { extraContext: params.context } : undefined,
+        )
+      : params.context;
     return await options.check({
       tenantId,
       user: `${cfg.userType}:${userId}`,
       relation: params.relation,
       object: params.object,
-      ...(params.context !== undefined ? { context: params.context } : {}),
+      ...(context !== undefined ? { context } : {}),
       ...(params.contextualTuples !== undefined ? { contextualTuples: params.contextualTuples } : {}),
     });
   } catch (err) {
@@ -698,10 +755,10 @@ export async function checkSessionPermission(
 
 export async function assertSessionPermission(
   options: WardedBetterAuthOptions,
-  session: SessionLike | null | undefined,
+  principal: BetterAuthPrincipal | null | undefined,
   params: SessionCheckParams,
 ): Promise<CheckResponse> {
-  const res = await checkSessionPermission(options, session, params);
+  const res = await checkSessionPermission(options, principal, params);
   if (!res.allowed) {
     throw new APIError("FORBIDDEN", {
       message: `Forbidden: lacks '${params.relation}' on '${params.object}'`,
@@ -1217,6 +1274,12 @@ export interface SessionCallOptions<
   readonly contextualTuples?: readonly SchemaWriteTuple<S>[];
 }
 
+export interface SessionBatchCallOptions<S extends WardedSchema<any, any>> {
+  readonly tenantId?: string;
+  readonly context?: SchemaAnyContext<S>;
+  readonly contextualTuples?: readonly SchemaWriteTuple<S>[];
+}
+
 export interface WardedBetterAuthBridge<S extends WardedSchema<any, any>> {
   readonly schema: S;
   readonly entities: S["entities"];
@@ -1229,12 +1292,12 @@ export interface WardedBetterAuthBridge<S extends WardedSchema<any, any>> {
 
   readonly can: {
     <T extends SchemaTypesWithRelations<S>, R extends SchemaRelationName<S, T>>(
-      session: SessionLike | null | undefined,
+      principal: BetterAuthPrincipal | null | undefined,
       target: ObjectRelationTarget<T, R>,
       options?: SessionCallOptions<S, T, R>,
     ): Promise<CheckResponse>;
     <T extends SchemaTypesWithRelations<S>, R extends SchemaRelationName<S, T>>(
-      session: SessionLike | null | undefined,
+      principal: BetterAuthPrincipal | null | undefined,
       params: {
         readonly tenantId?: string;
         readonly object: TypedObjectInput<T>;
@@ -1247,12 +1310,12 @@ export interface WardedBetterAuthBridge<S extends WardedSchema<any, any>> {
 
   readonly assert: {
     <T extends SchemaTypesWithRelations<S>, R extends SchemaRelationName<S, T>>(
-      session: SessionLike | null | undefined,
+      principal: BetterAuthPrincipal | null | undefined,
       target: ObjectRelationTarget<T, R>,
       options?: SessionCallOptions<S, T, R>,
     ): Promise<CheckResponse>;
     <T extends SchemaTypesWithRelations<S>, R extends SchemaRelationName<S, T>>(
-      session: SessionLike | null | undefined,
+      principal: BetterAuthPrincipal | null | undefined,
       params: {
         readonly tenantId?: string;
         readonly object: TypedObjectInput<T>;
@@ -1265,9 +1328,15 @@ export interface WardedBetterAuthBridge<S extends WardedSchema<any, any>> {
 
   readonly allowed: WardedBetterAuthBridge<S>["assert"];
 
+  readonly batchCan: <const TTargets extends Readonly<Record<string, BatchCanEntry<S>>>>(
+    principal: BetterAuthPrincipal | null | undefined,
+    targets: TTargets,
+    options?: SessionBatchCallOptions<S>,
+  ) => Promise<{ readonly [K in keyof TTargets]: boolean }>;
+
   readonly listObjects: {
     <T extends SchemaTypesWithRelations<S>, R extends SchemaRelationName<S, T>>(
-      session: SessionLike | null | undefined,
+      principal: BetterAuthPrincipal | null | undefined,
       target: EntityRelationHandle<T, R>,
       options?: SessionCallOptions<S, T, R>,
     ): Promise<{
@@ -1276,7 +1345,7 @@ export interface WardedBetterAuthBridge<S extends WardedSchema<any, any>> {
       readonly consistencyToken: number;
     }>;
     <T extends SchemaTypesWithRelations<S>, R extends SchemaRelationName<S, T>>(
-      session: SessionLike | null | undefined,
+      principal: BetterAuthPrincipal | null | undefined,
       params: {
         readonly tenantId?: string;
         readonly type: T;
@@ -1290,6 +1359,30 @@ export interface WardedBetterAuthBridge<S extends WardedSchema<any, any>> {
       readonly consistencyToken: number;
     }>;
   };
+
+  /**
+   * Create a unified Warded MCP authorizer sharing this Better Auth bridge's
+   * client, schema, user type, and tenant mapping.
+   */
+  readonly mcp: (options?: Omit<McpAuthorizerOptions, "userType">) => WardedMcpAuthorizer<S>;
+
+  /**
+   * Shorthand to authorize a verified `@better-auth/mcp` JWT payload directly
+   * against this Better Auth bridge.
+   */
+  readonly forMcpClaims: (
+    claims: McpAccessTokenClaims | null | undefined,
+    options?: Omit<McpAuthorizerOptions, "userType"> & { readonly tenantId?: string },
+  ) => McpSessionAuthz<S>;
+
+  /**
+   * Shorthand to authorize an `@modelcontextprotocol/server` `AuthInfo`
+   * produced by `toMcpAuthInfo(req, claims)` against this Better Auth bridge.
+   */
+  readonly forMcpAuthInfo: (
+    authInfo: McpAuthInfoLike | null | undefined,
+    options?: Omit<McpAuthorizerOptions, "userType"> & { readonly tenantId?: string },
+  ) => McpSessionAuthz<S>;
 }
 
 const formatTypedObject = (input: string | ObjectRef): string =>
@@ -1338,11 +1431,54 @@ export function make<S extends WardedSchema<any, any>>(
   };
 
   const assertFn = (
-    session: SessionLike | null | undefined,
+    principal: BetterAuthPrincipal | null | undefined,
     targetOrParams: any,
     opts?: any,
   ): Promise<CheckResponse> =>
-    assertSessionPermission(adapter, session, toSessionCheckParams(targetOrParams, opts));
+    assertSessionPermission(adapter, principal, toSessionCheckParams(targetOrParams, opts));
+
+  const mcpFactory = (mcpOpts?: Omit<McpAuthorizerOptions, "userType">): WardedMcpAuthorizer<S> => {
+    const mapRawOrg = (orgId: string | undefined): string | undefined =>
+      orgId === undefined
+        ? undefined
+        : options?.resolveTenantId
+          ? options.resolveTenantId(orgId)
+          : orgId;
+    const resolveTenantId = (claims: McpAccessTokenClaims): string | undefined => {
+      if (mcpOpts?.resolveTenantId) {
+        return mapRawOrg(mcpOpts.resolveTenantId(claims));
+      }
+      const claimKey = mcpOpts?.tenantClaim;
+      const raw =
+        (claimKey !== undefined && typeof claims[claimKey] === "string"
+          ? (claims[claimKey] as string)
+          : undefined) ??
+        (typeof claims.referenceId === "string" ? claims.referenceId : undefined) ??
+        (typeof claims.org_id === "string" ? claims.org_id : undefined) ??
+        (typeof claims.tenant_id === "string" ? claims.tenant_id : undefined);
+      return mapRawOrg(raw);
+    };
+
+    const resolveContext: McpAuthorizerOptions["resolveContext"] =
+      mcpOpts?.resolveContext ??
+      (options?.resolveContext
+        ? (principal, info) =>
+            options.resolveContext!(
+              {
+                user: { id: principal.userId },
+                session: { activeOrganizationId: info.tenantId },
+              },
+              info,
+            )
+        : undefined);
+
+    return createMcpAuthorizer(client, {
+      ...mcpOpts,
+      userType: cfg.userType,
+      resolveTenantId,
+      ...(resolveContext !== undefined ? { resolveContext } : {}),
+    });
+  };
 
   return {
     schema: client.schema,
@@ -1353,11 +1489,40 @@ export function make<S extends WardedSchema<any, any>>(
     plugin: wardedBetterAuthPlugin(adapter),
     tenant: client.tenant,
     dispose: client.dispose,
-    can: (session: SessionLike | null | undefined, targetOrParams: any, opts?: any) =>
-      checkSessionPermission(adapter, session, toSessionCheckParams(targetOrParams, opts)),
+    can: (principal: BetterAuthPrincipal | null | undefined, targetOrParams: any, opts?: any) =>
+      checkSessionPermission(adapter, principal, toSessionCheckParams(targetOrParams, opts)),
     assert: assertFn,
     allowed: assertFn,
-    listObjects: async (session: SessionLike | null | undefined, targetOrParams: any, opts?: any) => {
+    batchCan: async (principal, targets, opts) => {
+      try {
+        const { userId, tenantId, mcpPrincipal } = resolveTrustedServerScope(
+          adapter,
+          principal,
+          opts?.tenantId,
+        );
+        const context = mcpPrincipal
+          ? buildMcpContext(
+              mcpPrincipal,
+              opts?.context !== undefined
+                ? { extraContext: opts.context as Readonly<Record<string, unknown>> }
+                : undefined,
+            )
+          : opts?.context;
+        return await client.tenant(tenantId).batchCan(`${cfg.userType}:${userId}` as any, targets, {
+          ...(context !== undefined ? { context: context as any } : {}),
+          ...(opts?.contextualTuples !== undefined
+            ? { contextualTuples: opts.contextualTuples }
+            : {}),
+        });
+      } catch (err) {
+        return mapWardedToApiError(err, adapter);
+      }
+    },
+    listObjects: async (
+      principal: BetterAuthPrincipal | null | undefined,
+      targetOrParams: any,
+      opts?: any,
+    ) => {
       const explicitTenantId = isEntityRelationHandle(targetOrParams)
         ? opts?.tenantId
         : targetOrParams.tenantId;
@@ -1365,12 +1530,21 @@ export function make<S extends WardedSchema<any, any>>(
         ? targetOrParams.typeName
         : targetOrParams.type;
       const relation = targetOrParams.relation;
-      const context = isEntityRelationHandle(targetOrParams) ? opts?.context : targetOrParams.context;
+      const rawContext = isEntityRelationHandle(targetOrParams)
+        ? opts?.context
+        : targetOrParams.context;
       const contextualTuples = isEntityRelationHandle(targetOrParams)
         ? opts?.contextualTuples
         : targetOrParams.contextualTuples;
       try {
-        const { userId, tenantId } = resolveTrustedServerScope(adapter, session, explicitTenantId);
+        const { userId, tenantId, mcpPrincipal } = resolveTrustedServerScope(
+          adapter,
+          principal,
+          explicitTenantId,
+        );
+        const context = mcpPrincipal
+          ? buildMcpContext(mcpPrincipal, { extraContext: rawContext })
+          : rawContext;
         const res = await adapter.listObjects!({
           tenantId,
           user: `${cfg.userType}:${userId}`,
@@ -1390,8 +1564,30 @@ export function make<S extends WardedSchema<any, any>>(
         return mapWardedToApiError(err, adapter);
       }
     },
+    mcp: mcpFactory,
+    forMcpClaims: (claims, mcpOpts) =>
+      mcpFactory(mcpOpts).forClaims(
+        claims,
+        mcpOpts?.tenantId !== undefined ? { tenantId: mcpOpts.tenantId } : undefined,
+      ),
+    forMcpAuthInfo: (authInfo, mcpOpts) =>
+      mcpFactory(mcpOpts).forAuthInfo(
+        authInfo,
+        mcpOpts?.tenantId !== undefined ? { tenantId: mcpOpts.tenantId } : undefined,
+      ),
   };
 }
+
+export {
+  isMcpPrincipal,
+  principalFromAuthInfo,
+  principalFromClaims,
+  toMcpAuthInfo,
+  type McpAccessTokenClaims,
+  type McpAuthInfoLike,
+  type McpPrincipal,
+  type ResolveMcpPrincipalOptions,
+};
 
 export const createWardedBetterAuth = make;
 export const hooks = createOrganizationSyncHooks;
