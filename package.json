@@ -1,30 +1,160 @@
 {
-  "name": "warded-workspace",
+  "name": "warded",
   "version": "0.1.0",
-  "private": true,
+  "description": "Lean 4 verified OpenFGA 1.1 / Zanzibar ReBAC and CEL ABAC authorization engine with typed schemas, zero-dependency core, and optional Effect v4, Postgres, HTTP, Better Auth, and CLI subpaths.",
+  "license": "MIT",
   "type": "module",
+  "sideEffects": false,
   "packageManager": "pnpm@11.28.10",
   "engines": {
     "node": ">=24"
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lucasacoutinho/warded.git"
+  },
+  "homepage": "https://github.com/lucasacoutinho/warded#readme",
+  "bugs": {
+    "url": "https://github.com/lucasacoutinho/warded/issues"
+  },
+  "keywords": [
+    "openfga",
+    "zanzibar",
+    "rebac",
+    "abac",
+    "authorization",
+    "cel",
+    "drizzle",
+    "postgres",
+    "better-auth",
+    "effect",
+    "lean4",
+    "typescript"
+  ],
+  "files": [
+    "dist",
+    "drizzle",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "warded": "./dist/cli/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./effect": {
+      "types": "./dist/effect/index.d.ts",
+      "import": "./dist/effect/index.js",
+      "default": "./dist/effect/index.js"
+    },
+    "./pg": {
+      "types": "./dist/pg/index.d.ts",
+      "import": "./dist/pg/index.js",
+      "default": "./dist/pg/index.js"
+    },
+    "./pg/schema": {
+      "types": "./dist/pg/schema.d.ts",
+      "import": "./dist/pg/schema.js",
+      "default": "./dist/pg/schema.js"
+    },
+    "./pg/effect": {
+      "types": "./dist/pg/effect.d.ts",
+      "import": "./dist/pg/effect.js",
+      "default": "./dist/pg/effect.js"
+    },
+    "./http": {
+      "types": "./dist/http/index.d.ts",
+      "import": "./dist/http/index.js",
+      "default": "./dist/http/index.js"
+    },
+    "./http/effect": {
+      "types": "./dist/http/effect.d.ts",
+      "import": "./dist/http/effect.js",
+      "default": "./dist/http/effect.js"
+    },
+    "./better-auth": {
+      "types": "./dist/better-auth/index.d.ts",
+      "import": "./dist/better-auth/index.js",
+      "default": "./dist/better-auth/index.js"
+    },
+    "./better-auth/client": {
+      "types": "./dist/better-auth/client.d.ts",
+      "import": "./dist/better-auth/client.js",
+      "default": "./dist/better-auth/client.js"
+    },
+    "./better-auth/effect": {
+      "types": "./dist/better-auth/effect.d.ts",
+      "import": "./dist/better-auth/effect.js",
+      "default": "./dist/better-auth/effect.js"
+    },
+    "./cli": {
+      "types": "./dist/cli/index.d.ts",
+      "import": "./dist/cli/index.js",
+      "default": "./dist/cli/index.js"
+    }
+  },
   "scripts": {
     "postinstall": "effect-tsgo patch --typescript --no-oxlint --skip-missing",
+    "clean": "rm -rf dist *.tsbuildinfo",
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli/bin.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:conformance": "vitest run test/openfga-conformance.test.ts test/abac-conformance.test.ts",
+    "test:differential": "vitest run test/differential.test.ts",
     "lean:build": "cd lean && lake build",
     "lean:verify": "cd lean && lake build && lake env lean Warded/Verify.lean",
-    "build": "tsc -b",
-    "typecheck": "tsc -b && pnpm -r --parallel run typecheck",
-    "test": "vitest run",
-    "test:conformance": "vitest run packages/warded/test/openfga-conformance.test.ts packages/warded/test/abac-conformance.test.ts",
-    "test:differential": "vitest run packages/warded/test/differential.test.ts",
-    "db:generate": "pnpm --filter @warded/pg db:generate",
-    "bench": "pnpm build && node packages/pg/scripts/bench.mts"
+    "db:generate": "drizzle-kit generate --config drizzle.config.ts",
+    "bench": "pnpm build && node scripts/bench.mts"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@electric-sql/pglite": ">=0.2.0",
+    "better-auth": "^1.4.0",
+    "drizzle-orm": "^1.0.0-rc.6",
+    "effect": "^4.1.0",
+    "pg": ">=8.0.0",
+    "yaml": "^2.8.0"
+  },
+  "peerDependenciesMeta": {
+    "@electric-sql/pglite": {
+      "optional": true
+    },
+    "better-auth": {
+      "optional": true
+    },
+    "drizzle-orm": {
+      "optional": true
+    },
+    "effect": {
+      "optional": true
+    },
+    "pg": {
+      "optional": true
+    },
+    "yaml": {
+      "optional": true
+    }
   },
   "devDependencies": {
-    "@effect/tsgo": "catalog:",
-    "@effect/vitest": "catalog:",
-    "@types/node": "catalog:",
-    "typescript": "catalog:",
-    "vitest": "catalog:",
-    "yaml": "catalog:"
+    "@effect/platform-node": "4.1.6",
+    "@effect/tsgo": "0.51.1",
+    "@effect/vitest": "4.1.6",
+    "@electric-sql/pglite": "0.6.1",
+    "@types/node": "^24.12.0",
+    "@types/pg": "^8.20.0",
+    "better-auth": "1.7.28",
+    "drizzle-kit": "1.0.0-rc.6",
+    "drizzle-orm": "1.0.0-rc.6",
+    "effect": "4.1.6",
+    "pg": "8.23.1",
+    "typescript": "7.0.2",
+    "vitest": "^5.0.4",
+    "yaml": "^2.8.1"
   }
 }

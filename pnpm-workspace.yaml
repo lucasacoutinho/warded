@@ -1,25 +1,6 @@
-packages:
-  - packages/*
-
 allowBuilds:
   "@electric-sql/pglite": true
   esbuild: true
 
-catalog:
-  "@effect/platform-node": "4.1.6"
-  "@effect/tsgo": "0.51.1"
-  "@effect/vitest": "4.1.6"
-  "@electric-sql/pglite": "0.6.1"
-  "@types/node": "^24.12.0"
-  "@types/pg": "^8.20.0"
-  better-auth: "1.7.28"
-  drizzle-kit: "1.0.0-rc.6"
-  drizzle-orm: "1.0.0-rc.6"
-  effect: "4.1.6"
-  pg: "8.23.1"
-  typescript: "7.0.2"
-  vitest: "^5.0.4"
-  yaml: "^2.8.1"
-
 minimumReleaseAgeExclude:
-  - '@electric-sql/pglite@0.6.1'
+  - "@electric-sql/pglite@0.6.1"
