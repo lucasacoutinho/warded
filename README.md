@@ -326,6 +326,10 @@ pnpm bench
 
 `pnpm test` runs 217 tests across 11 suites, including all 153 official OpenFGA 1.1 graph conformance suites, all 34 official OpenFGA ABAC/CEL suites, differential tests comparing the TypeScript evaluator against the compiled Lean 4 oracle binary, zero-Effect import isolation checks on `src/` and `dist/`, PGlite + RLS integration tests, Web Crypto OIDC/JWKS HTTP tests, Better Auth + browser client E2E tests, and CLI tests.
 
+## Examples
+
+- [examples/cloudflare-domain-better-auth](./examples/cloudflare-domain-better-auth): Collaborative Notes built with Alchemy, Effect v4, Better Auth organizations, Foldkit, and Warded ReBAC (owner, viewer, editor, explicit block exclusion, and dynamic custom workspace roles).
+
 ## License
 
 MIT

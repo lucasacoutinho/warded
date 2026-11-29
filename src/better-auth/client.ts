@@ -16,6 +16,8 @@ import type {
 } from "../schema.ts";
 import type { ObjectRef, TupleInput } from "../types.ts";
 
+export { betterAuthEntities, betterAuthSchema } from "./mapping.ts";
+
 export interface WardedClientFetchError {
   readonly message?: string | undefined;
   readonly status: number;

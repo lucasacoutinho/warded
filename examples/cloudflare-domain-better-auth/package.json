@@ -1,0 +1,37 @@
+{
+  "name": "warded-example-cloudflare-domain-better-auth",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "alchemy dev",
+    "deploy": "alchemy deploy",
+    "destroy": "alchemy destroy",
+    "typecheck": "tsc --noEmit",
+    "build": "vite build",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@alchemy.run/better-auth": "2.0.0-beta.87",
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "@alchemy.run/domain": "2.0.0-beta.87",
+    "@effect/platform-browser": "4.1.6",
+    "alchemy": "2.0.0-beta.87",
+    "better-auth": "1.7.28",
+    "effect": "4.1.6",
+    "foldkit": "0.171.0",
+    "warded": "link:../.."
+  },
+  "devDependencies": {
+    "@alchemy.run/frontend-frameworks": "2.0.0-beta.87",
+    "@effect/platform-node": "4.1.6",
+    "@effect/vitest": "4.1.6",
+    "@foldkit/vite-plugin": "0.29.1",
+    "@types/node": "^24.12.0",
+    "oauth2-mock-server": "^9.3.0",
+    "typescript": "7.0.2",
+    "vite": "^7.0.0",
+    "vitest": "^5.0.4"
+  }
+}
