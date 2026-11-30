@@ -253,6 +253,22 @@ describe("warded/http (pure Web Fetch OpenFGA 1.1 server, Web Crypto OIDC/JWKS, 
         ).status,
       ).toBe(409);
 
+      // Not 2009: a client may treat "already exists" as done, and the new condition was not stored.
+      const conditionConflict = await app.handler(
+        new Request(`http://warded.local/stores/${storeId}/write`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            writes: {
+              tuple_keys: [{ user: "user:bob", relation: "viewer", object: "document:spec" }],
+              on_duplicate: "ignore",
+            },
+          }),
+        }),
+      );
+      expect(conditionConflict.status).toBe(409);
+      expect(await conditionConflict.json()).toMatchObject({ code: 2017 });
+
       // DeleteStore returns 204
       await client.deleteStore(storeId);
       expect((await app.handler(new Request(`http://warded.local/stores/${storeId}`))).status).toBe(
@@ -488,6 +504,25 @@ describe("warded/http/effect (native Effect v4 HttpApi + HttpApiClient)", () => 
               tuple_key: { user: "user:alice", relation: "viewer", object: "document:spec" },
             },
           });
+          const conflict = yield* Effect.flip(
+            client.stores.write({
+              params: { storeId: created.id },
+              payload: {
+                writes: {
+                  tuple_keys: [
+                    { user: "user:bob", relation: "viewer", object: "document:spec" },
+                    {
+                      user: "user:bob",
+                      relation: "viewer",
+                      object: "document:spec",
+                      condition: { name: "active_grant", context: {} },
+                    },
+                  ],
+                },
+              },
+            }),
+          );
+          expect(conflict).toMatchObject({ _tag: "WardedHttpConflict", code: 2017 });
           return res.allowed;
         }).pipe(Effect.provide(httpClientLayer)),
       );

@@ -3,6 +3,7 @@ import { APIError, createAuthEndpoint, sessionMiddleware } from "better-auth/api
 import {
   McpInsufficientScopeError,
   ResolutionTooComplexError,
+  TupleConflictError,
   UnauthorizedError,
   WardedValidationError,
 } from "../errors.ts";
@@ -186,6 +187,35 @@ const runWithSyncErrorReporting = async <T>(
   }
 };
 
+/** Also as the error that either HTTP client reports for a remote server (409, code 2017). */
+export const isConditionConflict = (err: unknown): boolean => {
+  if (err instanceof TupleConflictError) return err.kind === "condition";
+  if (!(err instanceof Error)) return false;
+  const { _tag, status, code } = err as {
+    readonly _tag?: unknown;
+    readonly status?: unknown;
+    readonly code?: unknown;
+  };
+  return (status === 409 || _tag === "WardedHttpConflict") && code === 2017;
+};
+
+/**
+ * Write one event atomically. If a granted role is stored with a condition, apply the revocations of
+ * the event without its grants and rethrow: the conflict must not keep the old role in place.
+ */
+const writeKeepingRevocations = async <T, A>(
+  writes: readonly T[],
+  deletes: readonly T[],
+  write: (batch: { readonly writes?: readonly T[]; readonly deletes: readonly T[] }) => Promise<A>,
+): Promise<A> => {
+  try {
+    return await write({ writes, deletes });
+  } catch (err) {
+    if (deletes.length > 0 && isConditionConflict(err)) await write({ deletes });
+    throw err;
+  }
+};
+
 export const dedupeTupleInputs = (tuples: readonly TupleInput[]): TupleInput[] => {
   const seen = new Set<string>();
   const out: TupleInput[] = [];
@@ -345,11 +375,9 @@ export const syncBetterAuthEvent = async (
     if (options.ensureModel && delta.writes.length > 0) {
       await options.ensureModel(delta.tenantId);
     }
-    return options.writeTuples({
-      tenantId: delta.tenantId,
-      writes: delta.writes,
-      deletes: delta.deletes,
-    });
+    return writeKeepingRevocations(delta.writes, delta.deletes, (batch) =>
+      options.writeTuples({ tenantId: delta.tenantId, ...batch }),
+    );
   });
 
 /**
@@ -424,7 +452,9 @@ export async function syncBetterAuthEventInTx(
     }
     deletes.push(t);
   }
-  const { version } = await mutateInTx(delta.tenantId, { writes, deletes });
+  const { version } = await writeKeepingRevocations(writes, deletes, (batch) =>
+    mutateInTx(delta.tenantId, batch),
+  );
   return { consistencyToken: version };
 }
 
