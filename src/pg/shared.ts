@@ -1,7 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import { fileURLToPath } from "node:url";
 import { conditionConflict, StoreError, TupleConflictError, WardedValidationError } from "../errors.ts";
-import type { TupleMutationBatch, TupleRead, TupleReadResult } from "../store.ts";
+import type { TenantState, TupleMutationBatch, TupleRead, TupleReadResult } from "../store.ts";
 import {
   conditionEq,
   formatObjectRef,
@@ -258,6 +258,45 @@ export const TENANT_STRIPES = 32;
 export const tenantVersionSql = (tenantId: string): SQL =>
   sql`(SELECT COALESCE(sum(stripe_version), 0)::bigint FROM warded_tenants WHERE tenant_id = ${tenantId})`;
 
+/** Whether this transaction has written something. Taking row locks counts as well. */
+export const UNCOMMITTED_SQL: SQL = sql`(pg_current_xact_id_if_assigned() IS NOT NULL)`;
+
+/** Version, latest model id and commit state of a tenant, in one statement. */
+export const tenantStateSql = (tenantId: string, includeModelId: boolean): SQL => sql`SELECT
+  ${tenantVersionSql(tenantId)} AS version,
+  ${includeModelId ? latestModelIdSql(tenantId) : sql`NULL::text`} AS latest_model_id,
+  ${UNCOMMITTED_SQL} AS uncommitted`;
+
+const latestModelIdSql = (tenantId: string): SQL =>
+  sql`(SELECT id FROM warded_models WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1)`;
+
+/** Decode the columns that `tenantStateSql` and the first arm of `tupleReadsSql` return. */
+export const decodeTenantState = (
+  tenantId: string,
+  row: Record<string, unknown> | undefined,
+  operation: string,
+): TenantState | StoreError => {
+  if (!row) {
+    return new StoreError({ message: `${operation} returned no version for tenant '${tenantId}'` });
+  }
+  const version = decodeSafePgVersionSync(row.version, operation);
+  if (version instanceof StoreError) return version;
+  const modelId = row.latest_model_id ?? undefined;
+  if (modelId !== undefined && typeof modelId !== "string") {
+    return new StoreError({
+      message: `Malformed latest_model_id in ${operation} for tenant '${tenantId}'`,
+    });
+  }
+  if (typeof row.uncommitted !== "boolean") {
+    return new StoreError({ message: `Malformed uncommitted in ${operation} for tenant '${tenantId}'` });
+  }
+  return {
+    version,
+    ...(modelId !== undefined ? { modelId } : {}),
+    ...(row.uncommitted ? { uncommitted: true } : {}),
+  };
+};
+
 /**
  * Bump the stripe of this connection and return it with the new version. The row lock lasts until
  * commit. A transaction keeps its backend, so it always locks the same stripe of a tenant.
@@ -409,14 +448,12 @@ export const tupleReadsSql = (
   reads: readonly TupleRead[],
   includeModelId: boolean,
 ): SQL => {
-  const modelExpr = includeModelId
-    ? sql`(SELECT id FROM warded_models WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1)`
-    : sql`NULL::text`;
   const arms: SQL[] = [
     sql`SELECT
       -1 AS read_index,
       ${tenantVersionSql(tenantId)} AS version,
-      ${modelExpr} AS latest_model_id,
+      ${includeModelId ? latestModelIdSql(tenantId) : sql`NULL::text`} AS latest_model_id,
+      ${UNCOMMITTED_SQL} AS uncommitted,
       NULL::text AS object_type, NULL::text AS object_id, NULL::text AS relation,
       NULL::text AS user_raw, NULL::text AS condition_name, NULL::jsonb AS condition_context`,
   ];
@@ -443,7 +480,7 @@ export const tupleReadsSql = (
           text: (n) => sql`${row[n]}`,
           json: (n) => sql`${JSON.stringify(row[n])}::text::jsonb`,
         };
-        arms.push(sql`(SELECT ${sql.raw(String(row[0]))}, NULL::bigint, NULL::text, ${TUPLE_COLUMNS}
+        arms.push(sql`(SELECT ${sql.raw(String(row[0]))}, NULL::bigint, NULL::text, NULL::boolean, ${TUPLE_COLUMNS}
           FROM warded_tuples t
           WHERE t.tenant_id = ${tenantId} AND ${where(values)} ${limit ?? sql.empty()})`);
       }
@@ -453,7 +490,7 @@ export const tupleReadsSql = (
       text: (n) => sql.raw(`(r.v->>${n})`),
       json: (n) => sql.raw(`(r.v->${n})`),
     };
-    arms.push(sql`SELECT (r.v->>0)::int, NULL::bigint, NULL::text, ${TUPLE_COLUMNS}
+    arms.push(sql`SELECT (r.v->>0)::int, NULL::bigint, NULL::text, NULL::boolean, ${TUPLE_COLUMNS}
       FROM jsonb_array_elements(${JSON.stringify(rows)}::text::jsonb) AS r(v)
       CROSS JOIN LATERAL (
         SELECT ${TUPLE_COLUMNS} FROM warded_tuples t
@@ -642,24 +679,15 @@ export const decodeTupleReads = (
   const rows = decodeExecutedRowsSync(res, "readTupleSets");
   if (rows instanceof StoreError) return rows;
   const tuples: Tuple[][] = reads.map(() => []);
-  let version: number | undefined;
-  let modelId: string | undefined;
+  let state: TenantState | undefined;
 
   for (let n = 0; n < rows.length; n++) {
     const row = rows[n]!;
     const at = row.read_index;
     if (at === -1) {
-      const decoded = decodeSafePgVersionSync(row.version, "readTupleSets");
+      const decoded = decodeTenantState(tenantId, row, "readTupleSets");
       if (decoded instanceof StoreError) return decoded;
-      version = decoded;
-      if (row.latest_model_id !== null && row.latest_model_id !== undefined) {
-        if (typeof row.latest_model_id !== "string") {
-          return new StoreError({
-            message: `Malformed latest_model_id in readTupleSets for tenant '${tenantId}'`,
-          });
-        }
-        modelId = row.latest_model_id;
-      }
+      state = decoded;
       continue;
     }
     const bucket = typeof at === "number" ? tuples[at] : undefined;
@@ -673,8 +701,8 @@ export const decodeTupleReads = (
     if (tuple instanceof StoreError) return tuple;
     bucket.push(tuple);
   }
-  if (version === undefined) {
+  if (state === undefined) {
     return new StoreError({ message: `readTupleSets returned no version for tenant '${tenantId}'` });
   }
-  return { version, ...(modelId !== undefined ? { modelId } : {}), tuples };
+  return { ...state, tuples };
 };

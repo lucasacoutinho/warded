@@ -11,6 +11,9 @@ importers:
       '@effect/platform-node':
         specifier: 4.1.6
         version: 4.1.6(effect@4.1.6)(redis@6.4.0)
+      '@effect/sql-pg':
+        specifier: 4.1.6
+        version: 4.1.6(effect@4.1.6)
       '@effect/tsgo':
         specifier: 0.51.1
         version: 0.51.1
@@ -1186,7 +1189,6 @@ snapshots:
   '@effect/sql-pg@4.1.6(effect@4.1.6)':
     dependencies:
       effect: 4.1.6
-    optional: true
 
   '@effect/tsgo-darwin-arm64@0.51.1':
     optional: true

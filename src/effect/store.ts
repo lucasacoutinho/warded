@@ -16,6 +16,7 @@ import {
   type PaginationOptions,
   type ReadChangesOptions,
   type TenantSnapshot,
+  type TenantState,
   type TupleFilter,
   type TupleMutationBatch,
   type TupleMutationResult,
@@ -85,7 +86,7 @@ export interface WardedBackendFastPathShape {
   readonly readVersionAndLatestModelId?: (
     tenantId: string,
     includeModelId: boolean,
-  ) => Effect.Effect<{ readonly version: number; readonly modelId?: string }, StoreError>;
+  ) => Effect.Effect<TenantState, StoreError>;
   /** See `BackendFastPath.readTupleSets`. */
   readonly readTupleSets?: (
     tenantId: string,
@@ -131,6 +132,8 @@ export interface TupleStoreShape {
     WardedValidationError | StoreError
   >;
   readonly getVersion: (tenantId: string) => Effect.Effect<number, StoreError>;
+  /** See `TupleStoreBackend.getState`. */
+  readonly getState?: (tenantId: string) => Effect.Effect<TenantState, StoreError>;
   readonly mutate: (
     tenantId: string,
     batch: TupleMutationBatch,
@@ -267,6 +270,12 @@ export function liftWardedStore(store: WardedStore): {
       }),
     getVersion: (tenantId) =>
       Effect.tryPromise({ try: () => store.tuples.getVersion(tenantId), catch: mapStoreError }),
+    ...(store.tuples.getState
+      ? {
+          getState: (tenantId: string) =>
+            Effect.tryPromise({ try: () => store.tuples.getState!(tenantId), catch: mapStoreError }),
+        }
+      : {}),
     mutate: (tenantId, batch) =>
       Effect.tryPromise({
         try: () => store.tuples.mutate(tenantId, batch),

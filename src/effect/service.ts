@@ -512,7 +512,10 @@ const toCoreStore = (
     ...(models.getModelSync ? { getModelSync: models.getModelSync } : {}),
     ...(getSnapshotIndex ? { getSnapshotIndex: (t) => suspend(getSnapshotIndex(t)) } : {}),
     getModel: (t, id) => suspend(models.getModel(t, id)),
-    getVersion: (t) => suspend(tuples.getVersion(t)),
+    getState: (t) =>
+      tuples.getState
+        ? suspend(tuples.getState(t))
+        : suspend(Effect.map(tuples.getVersion(t), (version) => ({ version }))),
     readTuples: (t) => suspend(tuples.readTuples(t)),
     ...(readVersionAndLatestModelId
       ? { readVersionAndLatestModelId: (t, m) => suspend(readVersionAndLatestModelId(t, m)) }

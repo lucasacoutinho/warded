@@ -7,6 +7,7 @@ import type {
   EffectPostgresDatabase,
   EffectPostgresTransaction,
 } from "drizzle-orm/postgres/effect";
+import type { PgEffectDatabase, PgEffectTransaction } from "drizzle-orm/pg-core/effect";
 import { migrate } from "drizzle-orm/postgres/effect/migrator";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -31,6 +32,7 @@ import { StoreError, TupleConflictError, WardedValidationError } from "../errors
 import {
   generateModelId,
   generateStoreId,
+  type TenantState,
   type TupleMutationBatch,
   type TupleMutationResult,
   type TupleRead,
@@ -52,7 +54,7 @@ import {
   decodeBumpedVersion,
   decodeChanges,
   decodeExecutedRowsSync,
-  decodeSafePgVersionSync,
+  decodeTenantState,
   decodeTupleReads,
   DEFAULT_MIGRATIONS_FOLDER,
   insertAttemptsExhausted,
@@ -66,7 +68,7 @@ import {
   sameKeySql,
   skippedRows,
   storeRowToRecord,
-  tenantVersionSql,
+  tenantStateSql,
   tupleReadsSql,
   WARDED_RLS_SPECS,
   WARDED_RLS_STATEMENTS,
@@ -92,14 +94,24 @@ const parseChangesTokenEffect = (
         : new WardedValidationError({ code: 2000, message: String(e) }),
   });
 
+/** A Drizzle Effect Postgres database of any driver, for example `drizzle-orm/effect-postgres`. */
+export type AnyPgEffectDatabase = PgEffectDatabase<any, any, any>;
+export type AnyPgEffectTransaction = PgEffectTransaction<any, any, any>;
+
+/** The queries used here are the ones every driver shares; only their result types differ. */
+const asDatabase = (db: AnyPgEffectDatabase): EffectPostgresDatabase<any> =>
+  db as unknown as EffectPostgresDatabase<any>;
+const asTransaction = (tx: AnyPgEffectTransaction): EffectPostgresTransaction<any> =>
+  tx as unknown as EffectPostgresTransaction<any>;
+
 type PgQueryable = EffectPostgresDatabase<any> | EffectPostgresTransaction<any>;
 type PreservedPgError<E> = Extract<E, TupleConflictError | WardedValidationError>;
 
 export const setTransactionTenantContext = (
-  tx: EffectPostgresTransaction<any>,
+  tx: AnyPgEffectTransaction,
   tenantId: string,
 ): Effect.Effect<void, StoreError> =>
-  tx
+  asTransaction(tx)
     .execute(sql`SELECT set_config('app.tenant_id', ${tenantId}, true)`)
     .pipe(
       Effect.asVoid,
@@ -112,10 +124,8 @@ export const setTransactionTenantContext = (
       ),
     );
 
-export const enableTenantRls = (
-  db: EffectPostgresDatabase<any>,
-): Effect.Effect<void, StoreError> =>
-  db
+export const enableTenantRls = (db: AnyPgEffectDatabase): Effect.Effect<void, StoreError> =>
+  asDatabase(db)
     .transaction((tx) =>
       Effect.gen(function* () {
         for (const spec of WARDED_RLS_SPECS) {
@@ -167,16 +177,26 @@ const runTenantScoped = <A, E>(
   );
 };
 
-const readVersion = (q: Pick<PgQueryable, "execute">, tenantId: string): Effect.Effect<number, StoreError> =>
-  q.execute(sql`SELECT ${tenantVersionSql(tenantId)} AS version`).pipe(
+const readState = (
+  q: Pick<PgQueryable, "execute">,
+  tenantId: string,
+  includeModelId: boolean,
+): Effect.Effect<TenantState, StoreError> =>
+  q.execute(tenantStateSql(tenantId, includeModelId)).pipe(
     Effect.mapError(toStoreError(`Failed to read version for tenant '${tenantId}'`)),
     Effect.flatMap((res) => {
-      const rows = decodeExecutedRowsSync(res, "readVersion");
+      const rows = decodeExecutedRowsSync(res, "readState");
       if (rows instanceof StoreError) return Effect.fail(rows);
-      const version = decodeSafePgVersionSync(rows[0]?.version, "readVersion");
-      return version instanceof StoreError ? Effect.fail(version) : Effect.succeed(version);
+      const state = decodeTenantState(tenantId, rows[0], "readState");
+      return state instanceof StoreError ? Effect.fail(state) : Effect.succeed(state);
     }),
   );
+
+const readVersion = (
+  q: Pick<PgQueryable, "execute">,
+  tenantId: string,
+): Effect.Effect<number, StoreError> =>
+  Effect.map(readState(q, tenantId, false), (state) => state.version);
 
 const tupleColumns = {
   objectType: wardedTuples.objectType,
@@ -290,17 +310,20 @@ const applyBatch = (
 
 /** A batch of several tuples runs in a savepoint; see `mutateTuplesInTx` in `./store.ts`. */
 export const mutateTuplesInTx = (
-  tx: EffectPostgresTransaction<any>,
+  tx: AnyPgEffectTransaction,
   tenantId: string,
   batch: TupleMutationBatch,
 ): Effect.Effect<TupleMutationResult, StoreError | TupleConflictError> =>
   needsSavepoint(batch)
-    ? tx
+    ? asTransaction(tx)
         .transaction((savepoint) => applyBatch(savepoint, tenantId, batch))
         .pipe(Effect.mapError(mapMutationError))
-    : applyBatch(tx, tenantId, batch);
+    : applyBatch(asTransaction(tx), tenantId, batch);
 
-export const makePgStoreRegistry = (db: EffectPostgresDatabase<any>): StoreRegistryShape => ({
+export const makePgStoreRegistry = (database: AnyPgEffectDatabase): StoreRegistryShape =>
+  registryOver(asDatabase(database));
+
+const registryOver = (db: EffectPostgresDatabase<any>): StoreRegistryShape => ({
   createStore: (name, explicitId) => {
     const id = explicitId ?? generateStoreId();
     return db
@@ -378,9 +401,10 @@ export const makePgStoreRegistry = (db: EffectPostgresDatabase<any>): StoreRegis
 });
 
 export const makePgTupleStore = (
-  db: EffectPostgresDatabase<any>,
+  database: AnyPgEffectDatabase,
   options?: PgStoreOptions,
 ): TupleStoreShape => {
+  const db = asDatabase(database);
   const enforceRls = options?.enforceRls ?? false;
 
   return {
@@ -390,7 +414,7 @@ export const makePgTupleStore = (
           Effect.gen(function* () {
             yield* tx.execute(sql.raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
             if (enforceRls) yield* setTransactionTenantContext(tx, tenantId);
-            const version = yield* readVersion(tx, tenantId);
+            const { version, uncommitted } = yield* readState(tx, tenantId, false);
             const tupleRows = yield* tx
               .select({
                 objectType: wardedTuples.objectType,
@@ -405,7 +429,7 @@ export const makePgTupleStore = (
 
             const tuples = rowsToTuplesSync(tenantId, tupleRows);
             if (tuples instanceof StoreError) return yield* Effect.fail(tuples);
-            return { tuples, version };
+            return { tuples, version, ...(uncommitted ? { uncommitted } : {}) };
           }),
         )
         .pipe(
@@ -492,6 +516,15 @@ export const makePgTupleStore = (
         (q) => readVersion(q, tenantId),
       ),
 
+    getState: (tenantId) =>
+      runTenantScoped(
+        db,
+        tenantId,
+        enforceRls,
+        `Failed to read version for tenant '${tenantId}'`,
+        (q) => readState(q, tenantId, false),
+      ),
+
     mutate: (tenantId, batch) =>
       db
         .transaction((tx) =>
@@ -526,9 +559,10 @@ export const makePgTupleStore = (
 };
 
 export const makePgModelStore = (
-  db: EffectPostgresDatabase<any>,
+  database: AnyPgEffectDatabase,
   options?: PgStoreOptions,
 ): ModelStoreShape => {
+  const db = asDatabase(database);
   const enforceRls = options?.enforceRls ?? false;
 
   return {
@@ -649,9 +683,10 @@ export const makePgModelStore = (
 };
 
 export const makePgAssertionsStore = (
-  db: EffectPostgresDatabase<any>,
+  database: AnyPgEffectDatabase,
   options?: PgStoreOptions,
 ): AssertionsStoreShape => {
+  const db = asDatabase(database);
   const enforceRls = options?.enforceRls ?? false;
 
   return {
@@ -716,9 +751,10 @@ const readTupleSets = (
   );
 
 export const makePgBackendFastPath = (
-  db: EffectPostgresDatabase<any>,
+  database: AnyPgEffectDatabase,
   options?: PgStoreOptions,
 ): WardedBackendFastPathShape => {
+  const db = asDatabase(database);
   const enforceRls = options?.enforceRls ?? false;
 
   return {
@@ -748,49 +784,7 @@ export const makePgBackendFastPath = (
         tenantId,
         enforceRls,
         `Failed to read check metadata for tenant '${tenantId}'`,
-        (q) => {
-          const modelExpr = includeModelId
-            ? sql`(SELECT id FROM warded_models WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1)`
-            : sql`NULL::text`;
-          return q
-            .execute(
-              sql`SELECT
-                ${tenantVersionSql(tenantId)} AS version,
-                ${modelExpr} AS latest_model_id`,
-            )
-            .pipe(
-              Effect.flatMap((res) =>
-                Effect.gen(function* () {
-                  const rows = decodeExecutedRowsSync(res, "readVersionAndLatestModelId");
-                  if (rows instanceof StoreError) return yield* Effect.fail(rows);
-                  const row = rows[0];
-                  if (!row) {
-                    return yield* Effect.fail(
-                      new StoreError({
-                        message: `readVersionAndLatestModelId returned no rows for tenant '${tenantId}'`,
-                      }),
-                    );
-                  }
-                  const version = decodeSafePgVersionSync(row.version, "readVersionAndLatestModelId");
-                  if (version instanceof StoreError) return yield* Effect.fail(version);
-                  const latestModelId =
-                    row.latest_model_id === null || row.latest_model_id === undefined
-                      ? undefined
-                      : typeof row.latest_model_id === "string"
-                        ? row.latest_model_id
-                        : yield* Effect.fail(
-                            new StoreError({
-                              message: `Malformed latest_model_id in readVersionAndLatestModelId for tenant '${tenantId}'`,
-                            }),
-                          );
-                  return {
-                    version,
-                    ...(latestModelId !== undefined ? { modelId: latestModelId } : {}),
-                  };
-                }),
-              ),
-            );
-        },
+        (q) => readState(q, tenantId, includeModelId),
       ),
 
     deleteStoreAtomic: (storeId) =>

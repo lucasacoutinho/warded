@@ -270,14 +270,15 @@ const run = async <A>(op: Op<A>): Promise<A> => {
 };
 
 const toCoreStore = ({ tuples, models, fastPath }: WardedStore): CoreStore => {
-  const { getSnapshotIndex, getSnapshotIndexSync } = tuples;
+  const { getSnapshotIndex, getSnapshotIndexSync, getState } = tuples;
   const { readVersionAndLatestModelId, readTupleSets, withSnapshot } = fastPath ?? {};
   return {
     ...(getSnapshotIndexSync ? { getSnapshotIndexSync } : {}),
     ...(models.getModelSync ? { getModelSync: models.getModelSync } : {}),
     ...(getSnapshotIndex ? { getSnapshotIndex: (t) => suspend(getSnapshotIndex(t)) } : {}),
     getModel: (t, id) => suspend(models.getModel(t, id)),
-    getVersion: (t) => suspend(tuples.getVersion(t)),
+    getState: (t) =>
+      getState ? suspend(getState(t)) : suspend(tuples.getVersion(t).then((version) => ({ version }))),
     readTuples: (t) => suspend(tuples.readTuples(t)),
     ...(readVersionAndLatestModelId
       ? { readVersionAndLatestModelId: (t, m) => suspend(readVersionAndLatestModelId(t, m)) }
