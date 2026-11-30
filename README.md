@@ -195,7 +195,7 @@ CREATE INDEX CONCURRENTLY warded_tuples_userset_idx
   WHERE user_raw LIKE '%#%';
 ```
 
-Stop every 0.3.0 instance before you migrate a database to 0.4.0: their reads and writes fail afterwards. Run `ANALYZE warded_tuples` after a bulk import: until Postgres has statistics for a new tenant it may scan that tenant for a bucket read.
+Stop every 0.3.0 instance before you migrate a database to 0.4.0 or later: their reads and writes fail afterwards. Run `ANALYZE warded_tuples` after a bulk import: until Postgres has statistics for a new tenant it may scan that tenant for a bucket read.
 
 A custom store gets the same bounded reads by implementing `fastPath.readTupleSets` and `fastPath.withSnapshot`. A store with neither those nor `getSnapshotIndex` reads the whole tenant for every query.
 
