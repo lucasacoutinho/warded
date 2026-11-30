@@ -45,12 +45,6 @@ export {
   validateModelEffect,
 } from "./dsl.ts";
 
-export {
-  checkStrictEffect,
-  evalCheckScopedEffect,
-  type EffectScopedTupleLookup,
-} from "./eval.ts";
-
 export * as Schema from "../schema.ts";
 export * as Cel from "../cel-builder.ts";
 export * as Dsl from "../dsl.ts";

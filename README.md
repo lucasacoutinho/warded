@@ -176,7 +176,7 @@ Every query reads only the tuples it can reach: point lookups and usersets for a
 
 The migrations add a partial index on usersets (`warded_tuples_userset_idx`). On a large existing table, create it with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` under that name before you deploy, and mark the migration as applied. Run `ANALYZE warded_tuples` after a bulk import: until Postgres has statistics for a new tenant it may scan that tenant for a bucket read.
 
-A custom store gets the same bounded reads by implementing `fastPath.readTupleSets` and `fastPath.withSnapshot`. A store without them keeps reading whole buckets for `check` and the whole tenant for everything else.
+A custom store gets the same bounded reads by implementing `fastPath.readTupleSets` and `fastPath.withSnapshot`. A store with neither those nor `getSnapshotIndex` reads the whole tenant for every query.
 
 ## HTTP server and client (`@lucasacoutinho/warded/http`)
 

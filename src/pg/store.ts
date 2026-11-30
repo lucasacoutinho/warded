@@ -372,37 +372,6 @@ export function makePgTupleStore(
       }
     },
 
-    readTuplesByObjectRelation: (tenantId, object, relation) =>
-      runTenantScoped(
-        db,
-        tenantId,
-        enforceRls,
-        `Failed to read indexed tuples (${formatObjectRef(object)}#${relation}) for tenant '${tenantId}'`,
-        async (q) => {
-          const rows = await q
-            .select({
-              objectType: wardedTuples.objectType,
-              objectId: wardedTuples.objectId,
-              relation: wardedTuples.relation,
-              userRaw: wardedTuples.userRaw,
-              conditionName: wardedTuples.conditionName,
-              conditionContext: wardedTuples.conditionContext,
-            })
-            .from(wardedTuples)
-            .where(
-              and(
-                eq(wardedTuples.tenantId, tenantId),
-                eq(wardedTuples.objectType, object.typeName),
-                eq(wardedTuples.objectId, object.id),
-                eq(wardedTuples.relation, relation),
-              ),
-            );
-          const tuples = rowsToTuplesSync(tenantId, rows);
-          if (tuples instanceof StoreError) throw tuples;
-          return tuples;
-        },
-      ),
-
     readTuplesFiltered: (tenantId, filter, pagination) =>
       runTenantScoped(
         db,

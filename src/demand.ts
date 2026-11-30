@@ -35,11 +35,7 @@ export class DemandTupleIndex extends LazyTupleIndex {
   private readonly buckets = new Map<string, ObjectRelationBucket | undefined>();
   private pending = new Map<string, TupleRead>();
 
-  /** `wholeBucketsOnly` serves stores that can only read a full `(object, relation)` bucket. */
-  constructor(
-    model: AuthModel,
-    private readonly wholeBucketsOnly = false,
-  ) {
+  constructor(model: AuthModel) {
     super();
     this.cm = compileModel(model);
   }
@@ -113,7 +109,7 @@ export class DemandTupleIndex extends LazyTupleIndex {
 
   directBucket(o: ObjectRef, r: string, u: UserRef): ObjectRelationBucket | undefined {
     const at = bucketKey(o, r);
-    if (this.wholeBucketsOnly || this.whole.has(at)) return this.wholeBucket(o, r);
+    if (this.whole.has(at)) return this.wholeBucket(o, r);
     const rel = getCompiledRelation(this.cm, o.typeName, r);
     if (!rel) return undefined;
 

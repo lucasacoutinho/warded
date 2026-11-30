@@ -41,12 +41,7 @@ import type {
   ListObjectsRequest,
   ListUsersRequest,
 } from "./runtime.ts";
-import type {
-  CheckBootstrapResult,
-  TenantSnapshot,
-  TupleRead,
-  TupleReadResult,
-} from "./store.ts";
+import type { TenantSnapshot, TupleRead, TupleReadResult } from "./store.ts";
 import {
   describeRefInput,
   formatObjectRef,
@@ -95,16 +90,6 @@ export interface CoreStore {
   readonly getModel: (tenantId: string, modelId?: string) => Op<ModelRecord | undefined>;
   readonly getVersion: (tenantId: string) => Op<number>;
   readonly readTuples: (tenantId: string) => Op<TenantSnapshot>;
-  readonly readBuckets: (
-    tenantId: string,
-    buckets: readonly { readonly object: ObjectRef; readonly relation: string }[],
-  ) => Op<readonly (readonly Tuple[])[]>;
-  readonly readCheckBootstrap?: (
-    tenantId: string,
-    object: ObjectRef,
-    relation: string,
-    modelId?: string,
-  ) => Op<CheckBootstrapResult>;
   readonly readVersionAndLatestModelId?: (
     tenantId: string,
     includeModelId: boolean,
@@ -336,8 +321,6 @@ interface ReadRequest<A> {
   readonly cachesParts?: boolean | undefined;
   /** `version` is set when cached parts of that version may be used. */
   readonly evaluate: (model: ModelRecord, index: ReadonlyTupleIndex, version?: number) => A;
-  /** Single-bucket path for stores that only read whole `(object, relation)` buckets. */
-  readonly legacyRoot?: { readonly object: ObjectRef; readonly relation: string } | undefined;
 }
 
 interface Answer<A> {
@@ -533,7 +516,7 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
     return settled.ok;
   }
 
-  /* ----------------------- stores without bounded reads ------------------ */
+  /* ------------------- stores without an index or bounded reads ---------- */
 
   function* answerFromFullSnapshot<A>(r: ReadRequest<A>, model: ModelRecord): Op<Answer<A>> {
     if (r.fromCache) {
@@ -544,54 +527,6 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
     const snapshot = yield* store.readTuples(r.tenantId);
     const index = getOrBuildTupleIndex(snapshot.tuples);
     return { value: r.evaluate(model, index), version: snapshot.version, model };
-  }
-
-  function* answerFromBuckets<A>(
-    r: ReadRequest<A>,
-    root: { readonly object: ObjectRef; readonly relation: string },
-  ): Op<Answer<A>> {
-    let model: ModelRecord;
-    let version: number;
-    let boot: CheckBootstrapResult | undefined;
-
-    if (store.readCheckBootstrap) {
-      if (r.fromCache && cache.hasTenant(r.tenantId) && store.readVersionAndLatestModelId) {
-        const meta = yield* store.readVersionAndLatestModelId(r.tenantId, r.modelId === undefined);
-        verifyMinConsistency(meta.version, r.minConsistencyToken);
-        const modelId = r.modelId ?? meta.modelId;
-        const known = modelId !== undefined ? modelCache.get(r.tenantId)?.get(modelId) : undefined;
-        const hit = known && r.fromCache(known, meta.version);
-        if (known && hit !== undefined) return { value: hit, version: meta.version, model: known };
-      }
-      boot = yield* store.readCheckBootstrap(r.tenantId, root.object, root.relation, r.modelId);
-      model = yield* resolveLatestModel(r.tenantId, r.modelId ?? boot.modelId);
-      version = boot.version;
-    } else {
-      model = yield* requireModelRecord(r.tenantId, r.modelId);
-      version = yield* store.getVersion(r.tenantId);
-    }
-    const hit = r.fromCache?.(model, version);
-    if (hit !== undefined) return { value: hit, version, model };
-
-    const index = new DemandTupleIndex(model.model, true);
-    if (boot) index.absorb([{ kind: "bucket", ...root }], [boot.tuples]);
-    let readMore = false;
-    function* read(reads: readonly TupleRead[]): Op<readonly (readonly Tuple[])[]> {
-      assertSignal(r.signal);
-      readMore = true;
-      return yield* store.readBuckets(
-        r.tenantId,
-        reads as readonly { readonly object: ObjectRef; readonly relation: string }[],
-      );
-    }
-    const value = yield* evaluateOnDemand(index, read, (i) => r.evaluate(model, i));
-    if (readMore) {
-      assertSignal(r.signal);
-      if ((yield* store.getVersion(r.tenantId)) !== version) {
-        return yield* answerFromFullSnapshot({ ...r, fromCache: undefined }, model);
-      }
-    }
-    return { value, version, model };
   }
 
   function* answer<A>(request: ReadRequest<A>): Op<Answer<A>> {
@@ -620,8 +555,6 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
       return { value, version, model, index };
     } else if (store.bounded) {
       res = yield* answerBounded(store.bounded, r);
-    } else if (r.legacyRoot) {
-      res = yield* answerFromBuckets(r, r.legacyRoot);
     } else {
       res = yield* answerFromFullSnapshot(r, yield* requireModelRecord(r.tenantId, r.modelId));
     }
@@ -780,7 +713,6 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
       minConsistencyToken: req.minConsistencyToken,
       signal: req.signal,
       mode: "optimistic",
-      legacyRoot: { object: p.object, relation: req.relation },
       fromCache:
         p.cacheable && cache.hasTenant(req.tenantId)
           ? (model, version, index) => {

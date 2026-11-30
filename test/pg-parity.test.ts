@@ -168,7 +168,7 @@ describe("Postgres engines agree with the memory engine", () => {
       ["Effect service on a lifted Postgres store", await effectEngine(pgStore)],
       ["Effect service on the native Postgres store", native.engine],
       ["Promise engine on a custom store without fast paths", promiseEngine(withoutFastPath(pgStore))],
-      ["Effect service on a custom store with a check bootstrap", await effectEngine(withBootstrap(pgStore))],
+      ["Effect service on a custom store without fast paths", await effectEngine(withoutFastPath(pgStore))],
     );
   }, 60_000);
 
@@ -300,20 +300,8 @@ describe("Postgres engines agree with the memory engine", () => {
   });
 });
 
-/** Custom stores that predate the bounded reads keep working through whole buckets. */
+/** A custom store may offer neither an index nor bounded reads. */
 const withoutFastPath = ({ fastPath: _fastPath, ...store }: WardedStore): WardedStore => store;
-
-const withBootstrap = (store: WardedStore): WardedStore => ({
-  ...store,
-  fastPath: {
-    readCheckBootstrap: async (tenantId, object, relation, modelId) => {
-      const version = await store.tuples.getVersion(tenantId);
-      const tuples = await store.tuples.readTuplesByObjectRelation(tenantId, object, relation);
-      const model = modelId === undefined ? await store.models.getModel(tenantId) : undefined;
-      return { version, tuples, ...opt("modelId", model?.id) };
-    },
-  },
-});
 
 const normalize = (t: RawTuple): Tuple => {
   const [typeName, id] = t.object.split(":") as [string, string];

@@ -506,8 +506,7 @@ const toCoreStore = (
   fastPath: WardedBackendFastPathShape | undefined,
 ): CoreStore => {
   const { getSnapshotIndex, getSnapshotIndexSync } = tuples;
-  const { readCheckBootstrap, readVersionAndLatestModelId, readTupleSets, withSnapshot } =
-    fastPath ?? {};
+  const { readVersionAndLatestModelId, readTupleSets, withSnapshot } = fastPath ?? {};
   return {
     ...(getSnapshotIndexSync ? { getSnapshotIndexSync } : {}),
     ...(models.getModelSync ? { getModelSync: models.getModelSync } : {}),
@@ -515,17 +514,6 @@ const toCoreStore = (
     getModel: (t, id) => suspend(models.getModel(t, id)),
     getVersion: (t) => suspend(tuples.getVersion(t)),
     readTuples: (t) => suspend(tuples.readTuples(t)),
-    readBuckets: (t, buckets) =>
-      suspend(
-        Effect.forEach(
-          buckets,
-          (b) => tuples.readTuplesByObjectRelation(t, b.object, b.relation),
-          { concurrency: "unbounded" },
-        ),
-      ),
-    ...(readCheckBootstrap
-      ? { readCheckBootstrap: (t, o, r, id) => suspend(readCheckBootstrap(t, o, r, id)) }
-      : {}),
     ...(readVersionAndLatestModelId
       ? { readVersionAndLatestModelId: (t, m) => suspend(readVersionAndLatestModelId(t, m)) }
       : {}),

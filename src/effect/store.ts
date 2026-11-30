@@ -12,7 +12,6 @@ import {
   parseStrictPageSize,
   parseStrictStartTime,
   type BackendFastPath,
-  type CheckBootstrapResult,
   type ListStoresOptions,
   type PaginationOptions,
   type ReadChangesOptions,
@@ -28,7 +27,6 @@ import type {
   AssertionInput,
   AuthModel,
   ModelRecord,
-  ObjectRef,
   StoreRecord,
   Tuple,
   TupleChange,
@@ -84,12 +82,6 @@ export class StoreRegistry extends Context.Service<StoreRegistry, StoreRegistryS
 ) {}
 
 export interface WardedBackendFastPathShape {
-  readonly readCheckBootstrap?: (
-    tenantId: string,
-    object: ObjectRef,
-    relation: string,
-    modelId?: string,
-  ) => Effect.Effect<CheckBootstrapResult, StoreError>;
   readonly readVersionAndLatestModelId?: (
     tenantId: string,
     includeModelId: boolean,
@@ -123,11 +115,6 @@ export interface TupleStoreShape {
   readonly getSnapshotIndexSync?: (
     tenantId: string,
   ) => { readonly index: ReadonlyTupleIndex; readonly version: number };
-  readonly readTuplesByObjectRelation: (
-    tenantId: string,
-    object: ObjectRef,
-    relation: string,
-  ) => Effect.Effect<readonly Tuple[], StoreError>;
   readonly readTuplesFiltered: (
     tenantId: string,
     filter?: TupleFilter,
@@ -268,11 +255,6 @@ export function liftWardedStore(store: WardedStore): {
     ...(store.tuples.getSnapshotIndexSync
       ? { getSnapshotIndexSync: store.tuples.getSnapshotIndexSync }
       : {}),
-    readTuplesByObjectRelation: (tenantId, object, relation) =>
-      Effect.tryPromise({
-        try: () => store.tuples.readTuplesByObjectRelation(tenantId, object, relation),
-        catch: mapStoreError,
-      }),
     readTuplesFiltered: (tenantId, filter, pagination) =>
       Effect.tryPromise({
         try: () => store.tuples.readTuplesFiltered(tenantId, filter, pagination),
@@ -335,15 +317,6 @@ export function liftWardedStore(store: WardedStore): {
 
   const fastPath: WardedBackendFastPathShape | undefined = store.fastPath
     ? {
-        ...(store.fastPath.readCheckBootstrap
-          ? {
-              readCheckBootstrap: (tenantId, object, relation, modelId) =>
-                Effect.tryPromise({
-                  try: () => store.fastPath!.readCheckBootstrap!(tenantId, object, relation, modelId),
-                  catch: mapStoreError,
-                }),
-            }
-          : {}),
         ...(store.fastPath.readVersionAndLatestModelId
           ? {
               readVersionAndLatestModelId: (tenantId, includeModelId) =>

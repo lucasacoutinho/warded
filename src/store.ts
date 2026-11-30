@@ -117,12 +117,6 @@ export function parseStrictStartTime(startTime?: string): Date | undefined {
   return new Date(ms);
 }
 
-export interface CheckBootstrapResult {
-  readonly version: number;
-  readonly modelId?: string;
-  readonly tuples: readonly Tuple[];
-}
-
 /** One bounded read. Each maps to an index range, never to a scan of the tenant. */
 export type TupleRead =
   /** The tuple of one exact user, a point lookup. */
@@ -173,11 +167,6 @@ export interface TupleStoreBackend {
   readonly getSnapshotIndexSync?: (
     tenantId: string,
   ) => { readonly index: ReadonlyTupleIndex; readonly version: number };
-  readonly readTuplesByObjectRelation: (
-    tenantId: string,
-    object: ObjectRef,
-    relation: string,
-  ) => Promise<readonly Tuple[]>;
   readonly readTuplesFiltered: (
     tenantId: string,
     filter?: TupleFilter,
@@ -220,12 +209,6 @@ export interface AssertionsStoreBackend {
 }
 
 export interface BackendFastPath {
-  readonly readCheckBootstrap?: (
-    tenantId: string,
-    object: ObjectRef,
-    relation: string,
-    modelId?: string,
-  ) => Promise<CheckBootstrapResult>;
   readonly readVersionAndLatestModelId?: (
     tenantId: string,
     includeModelId: boolean,
@@ -359,10 +342,6 @@ export function makeMemoryTupleStore(): TupleStoreBackend {
     getSnapshotIndexSync(tenantId) {
       const bucket = getBucket(tenantId);
       return { index: bucket.readonlyIndex, version: bucket.version };
-    },
-
-    async readTuplesByObjectRelation(tenantId, object, relation) {
-      return [...getBucket(tenantId).index.getTuples(object, relation)];
     },
 
     async readTuplesFiltered(tenantId, filter, pagination) {
