@@ -1,6 +1,6 @@
 // Native Effect v4 Drizzle Postgres adapter for Warded (`@lucasacoutinho/warded/pg/effect`).
 
-import { and, asc, desc, eq, gte, gt, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, sql, type SQL } from "drizzle-orm";
 import type { DrizzlePostgresClient } from "drizzle-orm/postgres/client/effect/core";
 import * as PgDrizzle from "drizzle-orm/postgres/effect";
 import type {
@@ -36,7 +36,7 @@ import {
   type TupleRead,
   type TupleReadResult,
 } from "../store.ts";
-import { formatObjectRef, formatUserRef, type TupleChange } from "../types.ts";
+import { formatObjectRef, formatUserRef } from "../types.ts";
 import {
   wardedAssertions,
   wardedChangelog,
@@ -46,17 +46,21 @@ import {
   wardedTuples,
 } from "./schema.ts";
 import {
+  bumpTenantVersionSql,
   changelogRows,
+  decodeBumpedVersion,
+  decodeChanges,
   decodeExecutedRowsSync,
   decodeSafePgVersionSync,
   decodeTupleReads,
   DEFAULT_MIGRATIONS_FOLDER,
-  HISTORICAL_CHANGELOG_READ_OPTIONS,
   modelRowToRecord,
+  parseChangesToken,
   prepareWriteRowsSync,
+  readChangesSql,
   rowsToTuplesSync,
-  rowToTupleSync,
   storeRowToRecord,
+  tenantVersionSql,
   tupleReadsSql,
   WARDED_RLS_SPECS,
   WARDED_RLS_STATEMENTS,
@@ -69,6 +73,17 @@ export { DEFAULT_MIGRATIONS_FOLDER, WARDED_RLS_STATEMENTS, type PgStoreOptions }
 
 const toStoreError = (message: string) => (cause: unknown) =>
   cause instanceof StoreError ? cause : new StoreError({ message, cause });
+
+const parseChangesTokenEffect = (
+  token?: string,
+): Effect.Effect<readonly number[], WardedValidationError> =>
+  Effect.try({
+    try: () => parseChangesToken(token),
+    catch: (e) =>
+      e instanceof WardedValidationError
+        ? e
+        : new WardedValidationError({ code: 2000, message: String(e) }),
+  });
 
 type PgQueryable = EffectPostgresDatabase<any> | EffectPostgresTransaction<any>;
 type PreservedPgError<E> = Extract<E, TupleConflictError | WardedValidationError>;
@@ -144,6 +159,17 @@ const runTenantScoped = <A, E>(
     }),
   );
 };
+
+const readVersion = (q: PgQueryable, tenantId: string): Effect.Effect<number, StoreError> =>
+  q.execute(sql`SELECT ${tenantVersionSql(tenantId)} AS version`).pipe(
+    Effect.mapError(toStoreError(`Failed to read version for tenant '${tenantId}'`)),
+    Effect.flatMap((res) => {
+      const rows = decodeExecutedRowsSync(res, "readVersion");
+      if (rows instanceof StoreError) return Effect.fail(rows);
+      const version = decodeSafePgVersionSync(rows[0]?.version, "readVersion");
+      return version instanceof StoreError ? Effect.fail(version) : Effect.succeed(version);
+    }),
+  );
 
 export const mutateTuplesInTx = (
   tx: EffectPostgresTransaction<any>,
@@ -225,39 +251,19 @@ export const mutateTuplesInTx = (
     }
 
     if (deletedRows.length === 0 && insertedRows.length === 0) {
-      const current = yield* tx
-        .select({ version: wardedTenants.version })
-        .from(wardedTenants)
-        .where(eq(wardedTenants.tenantId, tenantId));
-      return { version: current[0]?.version ?? 0, changed: false };
+      return { version: yield* readVersion(tx, tenantId), changed: false };
     }
 
-    // Lock the tenant row before the changelog inserts; see `mutateTuplesInTx` in `./store.ts`.
-    const rows = yield* tx
-      .insert(wardedTenants)
-      .values({ tenantId, version: 1 })
-      .onConflictDoUpdate({
-        target: wardedTenants.tenantId,
-        set: {
-          version: sql`${wardedTenants.version} + 1`,
-          updatedAt: sql`now()`,
-        },
-      })
-      .returning({ version: wardedTenants.version });
-
-    const nextVersion = rows[0]?.version;
-    if (nextVersion === undefined) {
-      return yield* Effect.fail(
-        new StoreError({ message: `Failed to bump consistency version for tenant '${tenantId}'` }),
-      );
-    }
+    // Lock the stripe before the changelog inserts; see `mutateTuplesInTx` in `./store.ts`.
+    const bumped = decodeBumpedVersion(tenantId, yield* tx.execute(bumpTenantVersionSql(tenantId)));
+    if (bumped instanceof StoreError) return yield* Effect.fail(bumped);
 
     const logRows = [
-      ...changelogRows(tenantId, "TUPLE_OPERATION_DELETE", deletedRows),
-      ...changelogRows(tenantId, "TUPLE_OPERATION_WRITE", insertedRows),
+      ...changelogRows(tenantId, bumped.stripe, "TUPLE_OPERATION_DELETE", deletedRows),
+      ...changelogRows(tenantId, bumped.stripe, "TUPLE_OPERATION_WRITE", insertedRows),
     ];
     yield* tx.insert(wardedChangelog).values(logRows);
-    return { version: nextVersion, changed: true };
+    return { version: bumped.version, changed: true };
   }).pipe(
     Effect.mapError((err) =>
       err instanceof StoreError || err instanceof TupleConflictError
@@ -356,11 +362,7 @@ export const makePgTupleStore = (
           Effect.gen(function* () {
             yield* tx.execute(sql.raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
             if (enforceRls) yield* setTransactionTenantContext(tx, tenantId);
-            const tenantRows = yield* tx
-              .select({ version: wardedTenants.version })
-              .from(wardedTenants)
-              .where(eq(wardedTenants.tenantId, tenantId));
-
+            const version = yield* readVersion(tx, tenantId);
             const tupleRows = yield* tx
               .select({
                 objectType: wardedTuples.objectType,
@@ -375,10 +377,7 @@ export const makePgTupleStore = (
 
             const tuples = rowsToTuplesSync(tenantId, tupleRows);
             if (tuples instanceof StoreError) return yield* Effect.fail(tuples);
-            return {
-              tuples,
-              version: tenantRows[0]?.version ?? 0,
-            };
+            return { tuples, version };
           }),
         )
         .pipe(
@@ -447,51 +446,12 @@ export const makePgTupleStore = (
         `Failed to read changelog for tenant '${tenantId}'`,
         (q) =>
           Effect.gen(function* () {
-            const conditions: SQL[] = [eq(wardedChangelog.tenantId, tenantId)];
-            if (options?.type) conditions.push(eq(wardedChangelog.objectType, options.type));
-            const startDate = yield* parseStrictStartTimeEffect(options?.startTime);
-            if (startDate !== undefined) {
-              conditions.push(gte(wardedChangelog.createdAt, startDate));
-            }
-            const afterSeq = yield* parseStrictOffsetTokenEffect(options?.continuationToken);
-            if (afterSeq > 0) conditions.push(gt(wardedChangelog.sequence, afterSeq));
-
-            const pageSize = yield* parseStrictPageSizeEffect(options?.pageSize);
-
-            const rows = yield* q
-              .select({
-                sequence: wardedChangelog.sequence,
-                operation: wardedChangelog.operation,
-                objectType: wardedChangelog.objectType,
-                objectId: wardedChangelog.objectId,
-                relation: wardedChangelog.relation,
-                userRaw: wardedChangelog.userRaw,
-                conditionName: wardedChangelog.conditionName,
-                conditionContext: wardedChangelog.conditionContext,
-                createdAt: wardedChangelog.createdAt,
-              })
-              .from(wardedChangelog)
-              .where(and(...conditions))
-              .orderBy(asc(wardedChangelog.sequence))
-              .limit(pageSize + 1);
-
-            const hasMore = rows.length > pageSize;
-            const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
-            const changes: TupleChange[] = [];
-            for (const row of pageRows) {
-              const tuple = rowToTupleSync(tenantId, row, HISTORICAL_CHANGELOG_READ_OPTIONS);
-              if (tuple instanceof StoreError) return yield* Effect.fail(tuple);
-              changes.push({
-                sequence: row.sequence,
-                operation: row.operation,
-                tuple,
-                timestamp: row.createdAt.toISOString(),
-              });
-            }
-            const last = changes[changes.length - 1];
-            return hasMore && last
-              ? { changes, continuationToken: String(last.sequence) }
-              : { changes };
+            const cursor = yield* parseChangesTokenEffect(options?.continuationToken);
+            const limit = yield* parseStrictPageSizeEffect(options?.pageSize);
+            const startTime = yield* parseStrictStartTimeEffect(options?.startTime);
+            const query = readChangesSql(tenantId, cursor, limit, { type: options?.type, startTime });
+            const decoded = decodeChanges(tenantId, cursor, yield* q.execute(query));
+            return decoded instanceof StoreError ? yield* Effect.fail(decoded) : decoded;
           }),
       ),
 
@@ -501,12 +461,7 @@ export const makePgTupleStore = (
         tenantId,
         enforceRls,
         `Failed to read version for tenant '${tenantId}'`,
-        (q) =>
-          q
-            .select({ version: wardedTenants.version })
-            .from(wardedTenants)
-            .where(eq(wardedTenants.tenantId, tenantId))
-            .pipe(Effect.map((rows) => rows[0]?.version ?? 0)),
+        (q) => readVersion(q, tenantId),
       ),
 
     mutate: (tenantId, batch) =>
@@ -532,16 +487,7 @@ export const makePgTupleStore = (
             if (enforceRls) yield* setTransactionTenantContext(tx, tenantId);
             yield* tx.delete(wardedTuples).where(eq(wardedTuples.tenantId, tenantId));
             yield* tx.delete(wardedChangelog).where(eq(wardedChangelog.tenantId, tenantId));
-            yield* tx
-              .insert(wardedTenants)
-              .values({ tenantId, version: 1 })
-              .onConflictDoUpdate({
-                target: wardedTenants.tenantId,
-                set: {
-                  version: sql`${wardedTenants.version} + 1`,
-                  updatedAt: sql`now()`,
-                },
-              });
+            yield* tx.execute(bumpTenantVersionSql(tenantId));
           }),
         )
         .pipe(
@@ -781,7 +727,7 @@ export const makePgBackendFastPath = (
           return q
             .execute(
               sql`SELECT
-                COALESCE((SELECT version FROM warded_tenants WHERE tenant_id = ${tenantId} LIMIT 1), 0)::bigint AS version,
+                ${tenantVersionSql(tenantId)} AS version,
                 ${modelExpr} AS latest_model_id`,
             )
             .pipe(

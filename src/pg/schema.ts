@@ -3,6 +3,7 @@ import {
   bigint,
   bigserial,
   index,
+  integer,
   jsonb,
   pgTable,
   primaryKey,
@@ -22,11 +23,20 @@ export const wardedStores = pgTable(
   (table) => [index("warded_stores_name_idx").on(table.name)],
 );
 
-export const wardedTenants = pgTable("warded_tenants", {
-  tenantId: text("tenant_id").primaryKey(),
-  version: bigint("version", { mode: "number" }).notNull().default(0),
-  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-});
+/**
+ * The version of a tenant is the sum of its stripes. A transaction that changes tuples bumps the
+ * stripe of its connection, so writers on different connections rarely wait for each other.
+ */
+export const wardedTenants = pgTable(
+  "warded_tenants",
+  {
+    tenantId: text("tenant_id").notNull(),
+    stripe: integer("stripe").notNull().default(0),
+    version: bigint("version", { mode: "number" }).notNull().default(0),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ name: "warded_tenants_pk", columns: [table.tenantId, table.stripe] })],
+);
 
 export const wardedModels = pgTable(
   "warded_models",
@@ -76,6 +86,8 @@ export const wardedChangelog = pgTable(
   {
     sequence: bigserial("sequence", { mode: "number" }).primaryKey(),
     tenantId: text("tenant_id").notNull(),
+    /** Stripe whose lock ordered this row: within one, sequence order is commit order. */
+    stripe: integer("stripe").notNull().default(0),
     operation: text("operation").$type<TupleChangeOperation>().notNull(),
     objectType: text("object_type").notNull(),
     objectId: text("object_id").notNull(),
@@ -86,10 +98,15 @@ export const wardedChangelog = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index("warded_changelog_tenant_seq_idx").on(table.tenantId, table.sequence),
-    index("warded_changelog_tenant_type_seq_idx").on(
+    index("warded_changelog_tenant_stripe_seq_idx").on(
+      table.tenantId,
+      table.stripe,
+      table.sequence,
+    ),
+    index("warded_changelog_tenant_type_stripe_seq_idx").on(
       table.tenantId,
       table.objectType,
+      table.stripe,
       table.sequence,
     ),
   ],

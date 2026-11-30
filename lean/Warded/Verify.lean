@@ -3,9 +3,10 @@ import Warded.Spec
 import Warded.Eval
 import Warded.Proofs
 import Warded.Partial
+import Warded.Stripes
 
 /-!
-  Axiom audit for all required LDD obligations (O1–O19).
+  Axiom audit for all required LDD obligations (O1–O20).
   Every theorem below must depend only on Lean's standard foundational axioms:
   `propext`, `Classical.choice`, `Quot.sound` (no `sorryAx`, no custom axioms).
 -/
@@ -57,3 +58,10 @@ import Warded.Partial
 #print axioms Warded.Partial.lookupWindowed_hit
 #print axioms Warded.Partial.lookupWindowed_earlier_miss
 #print axioms Warded.Partial.lookupWindowed_expired_miss
+#print axioms Warded.Stripes.version_eq_length
+#print axioms Warded.Stripes.striped_equal_version_same_history
+#print axioms Warded.Stripes.striped_commit_adds_one
+#print axioms Warded.Stripes.striped_token_covered
+#print axioms Warded.Stripes.late_commit_not_skipped
+#print axioms Warded.Stripes.unread_row_not_skipped
+#print axioms Warded.Stripes.single_position_skips
