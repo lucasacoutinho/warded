@@ -130,7 +130,6 @@ export type {
 export type {
   AssertionsStoreBackend,
   BackendFastPath,
-  CheckBootstrapResult,
   ListStoresOptions,
   ModelStoreBackend,
   PaginationOptions,
@@ -139,6 +138,10 @@ export type {
   TenantSnapshot,
   TupleFilter,
   TupleMutationBatch,
+  TupleMutationResult,
+  TupleRead,
+  TupleReadResult,
+  TupleSetReader,
   TupleStoreBackend,
   WardedStore,
 } from "./store.ts";

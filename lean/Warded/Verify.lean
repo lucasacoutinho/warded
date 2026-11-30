@@ -2,9 +2,10 @@ import Warded.Types
 import Warded.Spec
 import Warded.Eval
 import Warded.Proofs
+import Warded.Partial
 
 /-!
-  Axiom audit for all required LDD obligations (O1–O14).
+  Axiom audit for all required LDD obligations (O1–O19).
   Every theorem below must depend only on Lean's standard foundational axioms:
   `propext`, `Classical.choice`, `Quot.sound` (no `sorryAx`, no custom axioms).
 -/
@@ -29,6 +30,11 @@ import Warded.Proofs
 #print axioms Warded.Proofs.tenant_isolation_listUsers_write
 #print axioms Warded.Proofs.direct_write_grants_and_delete_revokes
 #print axioms Warded.Proofs.invalid_direct_tuple_no_escalation
+#print axioms Warded.Proofs.versioned_commit_increases_iff
+#print axioms Warded.Proofs.versioned_duplicate_write_noop
+#print axioms Warded.Proofs.versioned_missing_delete_noop
+#print axioms Warded.Proofs.versioned_empty_batch_noop
+#print axioms Warded.Proofs.versioned_commit_preserves_validity
 #print axioms Warded.Proofs.versioned_write_strictly_increases
 #print axioms Warded.Proofs.versioned_delete_strictly_increases
 #print axioms Warded.Proofs.versioned_batch_strictly_increases
@@ -44,3 +50,10 @@ import Warded.Proofs
 #print axioms Warded.Proofs.batchCheck_eq_full_map
 #print axioms Warded.Proofs.contextual_check_sound_allowed
 #print axioms Warded.Proofs.contextual_check_tenant_isolated
+#print axioms Warded.Partial.evalFiltered_eq_evalCheck
+#print axioms Warded.Partial.evalPartial_sound
+#print axioms Warded.Partial.timeOp_constant_in_window
+#print axioms Warded.Partial.windowed_verdict_sound
+#print axioms Warded.Partial.lookupWindowed_hit
+#print axioms Warded.Partial.lookupWindowed_earlier_miss
+#print axioms Warded.Partial.lookupWindowed_expired_miss

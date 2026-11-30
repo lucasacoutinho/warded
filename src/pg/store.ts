@@ -15,6 +15,9 @@ import {
   type ModelStoreBackend,
   type StoreRegistryBackend,
   type TupleMutationBatch,
+  type TupleMutationResult,
+  type TupleRead,
+  type TupleReadResult,
   type TupleStoreBackend,
   type WardedStore,
 } from "../store.ts";
@@ -32,9 +35,10 @@ import {
   wardedTuples,
 } from "./schema.ts";
 import {
+  changelogRows,
   decodeExecutedRowsSync,
   decodeSafePgVersionSync,
-  decodeTuplesJsonAggregateSync,
+  decodeTupleReads,
   DEFAULT_MIGRATIONS_FOLDER,
   HISTORICAL_CHANGELOG_READ_OPTIONS,
   modelRowToRecord,
@@ -42,8 +46,10 @@ import {
   rowsToTuplesSync,
   rowToTupleSync,
   storeRowToRecord,
+  tupleReadsSql,
   WARDED_RLS_SPECS,
   type PgStoreOptions,
+  type RawTupleRow,
 } from "./shared.ts";
 
 export type AnyPgAsyncDatabase = PgAsyncDatabase<any, any>;
@@ -123,7 +129,7 @@ export async function mutateTuplesInTx(
   tx: AnyPgAsyncTransaction,
   tenantId: string,
   batch: TupleMutationBatch,
-): Promise<{ readonly version: number }> {
+): Promise<TupleMutationResult> {
   const onDuplicate = batch.onDuplicate ?? "ignore";
   const onMissing = batch.onMissing ?? "ignore";
 
@@ -135,16 +141,7 @@ export async function mutateTuplesInTx(
   }
 
   try {
-    const deletedChangelogRows: {
-      tenantId: string;
-      operation: "TUPLE_OPERATION_DELETE";
-      objectType: string;
-      objectId: string;
-      relation: string;
-      userRaw: string;
-      conditionName: string | null;
-      conditionContext: Readonly<Record<string, unknown>> | null;
-    }[] = [];
+    const deletedRows: RawTupleRow[] = [];
 
     for (const t of batch.deletes ?? []) {
       const deleted = await tx
@@ -177,25 +174,12 @@ export async function mutateTuplesInTx(
         continue;
       }
 
-      const row = deleted[0]!;
-      deletedChangelogRows.push({
-        tenantId,
-        operation: "TUPLE_OPERATION_DELETE",
-        objectType: row.objectType,
-        objectId: row.objectId,
-        relation: row.relation,
-        userRaw: row.userRaw,
-        conditionName: row.conditionName,
-        conditionContext: row.conditionContext,
-      });
+      deletedRows.push(deleted[0]!);
     }
 
-    if (deletedChangelogRows.length > 0) {
-      await tx.insert(wardedChangelog).values(deletedChangelogRows);
-    }
-
+    let insertedRows: readonly RawTupleRow[] = [];
     if (preparedWrites.length > 0) {
-      const inserted = await tx
+      insertedRows = await tx
         .insert(wardedTuples)
         .values(preparedWrites)
         .onConflictDoNothing()
@@ -208,29 +192,25 @@ export async function mutateTuplesInTx(
           conditionContext: wardedTuples.conditionContext,
         });
 
-      if (onDuplicate === "error" && inserted.length < preparedWrites.length) {
+      if (onDuplicate === "error" && insertedRows.length < preparedWrites.length) {
         throw new TupleConflictError({
           kind: "duplicate",
           message: `Cannot write duplicate tuple(s) for tenant '${tenantId}'`,
         });
       }
-
-      if (inserted.length > 0) {
-        await tx.insert(wardedChangelog).values(
-          inserted.map((row) => ({
-            tenantId,
-            operation: "TUPLE_OPERATION_WRITE" as const,
-            objectType: row.objectType,
-            objectId: row.objectId,
-            relation: row.relation,
-            userRaw: row.userRaw,
-            conditionName: row.conditionName,
-            conditionContext: row.conditionContext,
-          })),
-        );
-      }
     }
 
+    if (deletedRows.length === 0 && insertedRows.length === 0) {
+      const current = await tx
+        .select({ version: wardedTenants.version })
+        .from(wardedTenants)
+        .where(eq(wardedTenants.tenantId, tenantId));
+      return { version: current[0]?.version ?? 0, changed: false };
+    }
+
+    // The tenant row lock is held until commit. Taking it before the changelog inserts makes
+    // sequence order equal commit order within a tenant, so a `readChanges` reader that resumes
+    // from a sequence cannot skip a row that commits later with a smaller one.
     const rows = await tx
       .insert(wardedTenants)
       .values({ tenantId, version: 1 })
@@ -249,7 +229,13 @@ export async function mutateTuplesInTx(
         message: `Failed to bump consistency version for tenant '${tenantId}'`,
       });
     }
-    return { version: nextVersion };
+
+    const logRows = [
+      ...changelogRows(tenantId, "TUPLE_OPERATION_DELETE", deletedRows),
+      ...changelogRows(tenantId, "TUPLE_OPERATION_WRITE", insertedRows),
+    ];
+    await tx.insert(wardedChangelog).values(logRows);
+    return { version: nextVersion, changed: true };
   } catch (err) {
     if (err instanceof StoreError || err instanceof TupleConflictError) throw err;
     throw new StoreError({ message: "Failed to mutate Warded tuples in transaction", cause: err });
@@ -385,37 +371,6 @@ export function makePgTupleStore(
         throw new StoreError({ message: `Failed to read tuples for tenant '${tenantId}'`, cause: err });
       }
     },
-
-    readTuplesByObjectRelation: (tenantId, object, relation) =>
-      runTenantScoped(
-        db,
-        tenantId,
-        enforceRls,
-        `Failed to read indexed tuples (${formatObjectRef(object)}#${relation}) for tenant '${tenantId}'`,
-        async (q) => {
-          const rows = await q
-            .select({
-              objectType: wardedTuples.objectType,
-              objectId: wardedTuples.objectId,
-              relation: wardedTuples.relation,
-              userRaw: wardedTuples.userRaw,
-              conditionName: wardedTuples.conditionName,
-              conditionContext: wardedTuples.conditionContext,
-            })
-            .from(wardedTuples)
-            .where(
-              and(
-                eq(wardedTuples.tenantId, tenantId),
-                eq(wardedTuples.objectType, object.typeName),
-                eq(wardedTuples.objectId, object.id),
-                eq(wardedTuples.relation, relation),
-              ),
-            );
-          const tuples = rowsToTuplesSync(tenantId, rows);
-          if (tuples instanceof StoreError) throw tuples;
-          return tuples;
-        },
-      ),
 
     readTuplesFiltered: (tenantId, filter, pagination) =>
       runTenantScoped(
@@ -755,6 +710,23 @@ export function makePgAssertionsStore(
   };
 }
 
+const readTupleSets = async (
+  q: PgQueryable,
+  tenantId: string,
+  reads: readonly TupleRead[],
+  includeModelId: boolean,
+): Promise<TupleReadResult> => {
+  let res: unknown;
+  try {
+    res = await q.execute(tupleReadsSql(tenantId, reads, includeModelId));
+  } catch (cause) {
+    throw new StoreError({ message: `Failed to read tuples for tenant '${tenantId}'`, cause });
+  }
+  const decoded = decodeTupleReads(tenantId, reads, res);
+  if (decoded instanceof StoreError) throw decoded;
+  return decoded;
+};
+
 export function makePgBackendFastPath(
   db: AnyPgAsyncDatabase,
   options?: PgStoreOptions,
@@ -762,59 +734,34 @@ export function makePgBackendFastPath(
   const enforceRls = options?.enforceRls ?? false;
 
   return {
-    readCheckBootstrap: (tenantId, object, relation, modelId) =>
-      runTenantScoped(
-        db,
-        tenantId,
-        enforceRls,
-        `Failed to bootstrap check (${formatObjectRef(object)}#${relation}) for tenant '${tenantId}'`,
-        async (q) => {
-          const modelExpr =
-            modelId === undefined
-              ? sql`(SELECT id FROM warded_models WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1)`
-              : sql`NULL::text`;
-          const res = await q.execute(
-            sql`SELECT
-              COALESCE((SELECT version FROM warded_tenants WHERE tenant_id = ${tenantId} LIMIT 1), 0)::bigint AS version,
-              ${modelExpr} AS latest_model_id,
-              COALESCE(
-                (SELECT json_agg(json_build_array(object_type, object_id, relation, user_raw, condition_name, condition_context))
-                 FROM warded_tuples
-                 WHERE tenant_id = ${tenantId}
-                   AND object_type = ${object.typeName}
-                   AND object_id = ${object.id}
-                   AND relation = ${relation}),
-                '[]'::json
-              ) AS tuples_json`,
-          );
-          const rows = decodeExecutedRowsSync(res, "readCheckBootstrap");
-          if (rows instanceof StoreError) throw rows;
-          const row = rows[0];
-          if (!row) {
-            throw new StoreError({
-              message: `readCheckBootstrap returned no rows for tenant '${tenantId}'`,
-            });
-          }
-          const version = decodeSafePgVersionSync(row.version, "readCheckBootstrap");
-          if (version instanceof StoreError) throw version;
-          let latestModelId: string | undefined;
-          if (row.latest_model_id !== null && row.latest_model_id !== undefined) {
-            if (typeof row.latest_model_id !== "string") {
-              throw new StoreError({
-                message: `Malformed latest_model_id in readCheckBootstrap for tenant '${tenantId}'`,
-              });
-            }
-            latestModelId = row.latest_model_id;
-          }
-          const tuples = decodeTuplesJsonAggregateSync(tenantId, row.tuples_json);
-          if (tuples instanceof StoreError) throw tuples;
-          return {
-            version,
-            ...(latestModelId !== undefined ? { modelId: latestModelId } : {}),
-            tuples,
-          };
-        },
+    readTupleSets: (tenantId, reads, readOptions) =>
+      runTenantScoped(db, tenantId, enforceRls, `Failed to read tuples for tenant '${tenantId}'`, (q) =>
+        readTupleSets(q, tenantId, reads, readOptions?.includeModelId ?? false),
       ),
+
+    async withSnapshot(tenantId, use) {
+      // What `use` throws is the caller's own error and must not be reported as a store failure.
+      let failure: { readonly error: unknown } | undefined;
+      try {
+        return await db.transaction(async (tx) => {
+          await tx.execute(sql.raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"));
+          if (enforceRls) await setTransactionTenantContext(tx, tenantId);
+          try {
+            return await use((reads) => readTupleSets(tx, tenantId, reads, false));
+          } catch (error) {
+            failure = { error };
+            throw error;
+          }
+        });
+      } catch (err) {
+        if (failure) throw failure.error;
+        if (err instanceof StoreError) throw err;
+        throw new StoreError({
+          message: `Failed to read a snapshot of tenant '${tenantId}'`,
+          cause: err,
+        });
+      }
+    },
 
     readVersionAndLatestModelId: (tenantId, includeModelId) =>
       runTenantScoped(
@@ -900,7 +847,7 @@ export interface PgWardedStore extends WardedStore {
     tx: AnyPgAsyncTransaction,
     tenantId: string,
     batch: TupleMutationBatch,
-  ) => Promise<{ readonly version: number }>;
+  ) => Promise<TupleMutationResult>;
 }
 
 export interface PgMakeBaseOptions extends PgStoreOptions {

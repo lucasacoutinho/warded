@@ -8,6 +8,7 @@ export default defineConfig({
     sequence: {
       concurrent: true,
     },
-    testTimeout: 15_000,
+    // The Postgres suites compete for the CPU, so a timeout means a hang rather than a slow machine.
+    testTimeout: 60_000,
   },
 });

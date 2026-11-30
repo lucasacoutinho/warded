@@ -886,18 +886,80 @@ theorem invalid_direct_tuple_no_escalation (m : AuthModel) (t : Tuple) (ts : Lis
 
 /-! ## O12: Consistency token monotonicity & stale-cache rejection -/
 
-theorem versioned_write_strictly_increases (s : VersionedStore) (tenantId : String) (t : Tuple) :
-    s.version < (s.write tenantId t).version := by
-  simp [VersionedStore.write]
+theorem versioned_commit_tuples (s : VersionedStore) (next : List TenantTuple) :
+    (s.commit next).tuples = next := by
+  unfold VersionedStore.commit
+  split
+  · rename_i h; exact h.symm
+  · rfl
 
-theorem versioned_delete_strictly_increases (s : VersionedStore) (tenantId : String) (t : Tuple) :
-    s.version < (s.delete tenantId t).version := by
-  simp [VersionedStore.delete]
+/-- The version is strictly larger exactly when the tuples changed. -/
+theorem versioned_commit_increases_iff (s : VersionedStore) (next : List TenantTuple) :
+    s.version < (s.commit next).version ↔ next ≠ s.tuples := by
+  unfold VersionedStore.commit
+  split <;> simp_all
+
+theorem versioned_commit_noop (s : VersionedStore) : s.commit s.tuples = s := by
+  simp [VersionedStore.commit]
+
+theorem versioned_write_strictly_increases (s : VersionedStore) (tenantId : String) (t : Tuple)
+    (hChanged : writeTenant s.tuples tenantId t ≠ s.tuples) :
+    s.version < (s.write tenantId t).version :=
+  (versioned_commit_increases_iff s _).2 hChanged
+
+/-- Writing a tuple that is already stored leaves the version and the tuples alone. -/
+theorem versioned_duplicate_write_noop (s : VersionedStore) (tenantId : String) (t : Tuple)
+    (hPresent : s.tuples.contains ⟨tenantId, t⟩ = true) :
+    s.write tenantId t = s := by
+  unfold VersionedStore.write
+  have : writeTenant s.tuples tenantId t = s.tuples := by
+    simp only [writeTenant, hPresent, ↓reduceIte]
+  rw [this]
+  exact versioned_commit_noop s
+
+theorem versioned_delete_strictly_increases (s : VersionedStore) (tenantId : String) (t : Tuple)
+    (hChanged : deleteTenant s.tuples tenantId t ≠ s.tuples) :
+    s.version < (s.delete tenantId t).version :=
+  (versioned_commit_increases_iff s _).2 hChanged
+
+/-- Deleting a tuple that is not stored leaves the version and the tuples alone. -/
+theorem versioned_missing_delete_noop (s : VersionedStore) (tenantId : String) (t : Tuple)
+    (hMissing : (⟨tenantId, t⟩ : TenantTuple) ∉ s.tuples) :
+    s.delete tenantId t = s := by
+  unfold VersionedStore.delete
+  have : deleteTenant s.tuples tenantId t = s.tuples := by
+    unfold deleteTenant
+    rw [List.filter_eq_self]
+    intro tt hMem
+    simp only [bne_iff_ne, ne_eq]
+    intro hEq
+    exact hMissing (hEq ▸ hMem)
+  rw [this]
+  exact versioned_commit_noop s
 
 theorem versioned_batch_strictly_increases (s : VersionedStore) (tenantId : String)
-    (writes deletes : List Tuple) :
-    s.version < (s.mutateBatch tenantId writes deletes).version := by
-  simp [VersionedStore.mutateBatch]
+    (writes deletes : List Tuple)
+    (hChanged : mutateBatchTenant s.tuples tenantId writes deletes ≠ s.tuples) :
+    s.version < (s.mutateBatch tenantId writes deletes).version :=
+  (versioned_commit_increases_iff s _).2 hChanged
+
+theorem versioned_empty_batch_noop (s : VersionedStore) (tenantId : String) :
+    s.mutateBatch tenantId [] [] = s :=
+  versioned_commit_noop s
+
+/-- A cached verdict that was valid before a commit is valid after it: either nothing changed, or
+    the version moved and the entry no longer matches. -/
+theorem versioned_commit_preserves_validity (m : AuthModel) (ce : CondEval) (s : VersionedStore)
+    (next : List TenantTuple) (entry : CacheEntry)
+    (hOld : entry.version ≤ s.version)
+    (hValid : CacheEntryValidFor m ce s entry) :
+    CacheEntryValidFor m ce (s.commit next) entry := by
+  unfold VersionedStore.commit
+  split
+  · exact hValid
+  · intro hVer
+    simp only at hVer
+    omega
 
 theorem versioned_cache_no_stale_read (m : AuthModel) (ce : CondEval) (s : VersionedStore)
     (minToken : Nat) (entry : CacheEntry)
@@ -920,12 +982,13 @@ theorem versioned_cache_no_stale_read (m : AuthModel) (ce : CondEval) (s : Versi
 theorem versioned_cache_invalidated_after_delete (s : VersionedStore) (tenantId : String) (t : Tuple)
     (minToken : Nat) (entry : CacheEntry)
     (hOld : entry.version = s.version)
+    (hChanged : deleteTenant s.tuples tenantId t ≠ s.tuples)
     (qTenant : String) (fuel : Nat) (u : UserRef) (o : ObjectRef) (r : String) :
     lookupCachedCheck (s.delete tenantId t) minToken entry qTenant fuel u o r = none := by
-  unfold lookupCachedCheck VersionedStore.delete
-  have hNe : (entry.version == s.version + 1) = false := by
-    rw [hOld]
-    exact beq_false_of_ne (by omega)
+  have hLt := versioned_delete_strictly_increases s tenantId t hChanged
+  unfold lookupCachedCheck
+  have hNe : (entry.version == (s.delete tenantId t).version) = false :=
+    beq_false_of_ne (by omega)
   simp [hNe]
 
 /-! ## O13: Expand direct leaf soundness -/

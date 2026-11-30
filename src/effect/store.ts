@@ -11,20 +11,22 @@ import {
   parseStrictOffsetToken,
   parseStrictPageSize,
   parseStrictStartTime,
-  type CheckBootstrapResult,
+  type BackendFastPath,
   type ListStoresOptions,
   type PaginationOptions,
   type ReadChangesOptions,
   type TenantSnapshot,
   type TupleFilter,
   type TupleMutationBatch,
+  type TupleMutationResult,
+  type TupleRead,
+  type TupleReadResult,
   type WardedStore,
 } from "../store.ts";
 import type {
   AssertionInput,
   AuthModel,
   ModelRecord,
-  ObjectRef,
   StoreRecord,
   Tuple,
   TupleChange,
@@ -80,16 +82,23 @@ export class StoreRegistry extends Context.Service<StoreRegistry, StoreRegistryS
 ) {}
 
 export interface WardedBackendFastPathShape {
-  readonly readCheckBootstrap?: (
-    tenantId: string,
-    object: ObjectRef,
-    relation: string,
-    modelId?: string,
-  ) => Effect.Effect<CheckBootstrapResult, StoreError>;
   readonly readVersionAndLatestModelId?: (
     tenantId: string,
     includeModelId: boolean,
   ) => Effect.Effect<{ readonly version: number; readonly modelId?: string }, StoreError>;
+  /** See `BackendFastPath.readTupleSets`. */
+  readonly readTupleSets?: (
+    tenantId: string,
+    reads: readonly TupleRead[],
+    options?: { readonly includeModelId?: boolean },
+  ) => Effect.Effect<TupleReadResult, StoreError>;
+  /** See `BackendFastPath.withSnapshot`. */
+  readonly withSnapshot?: <A, E>(
+    tenantId: string,
+    use: (
+      read: (reads: readonly TupleRead[]) => Effect.Effect<TupleReadResult, StoreError>,
+    ) => Effect.Effect<A, E>,
+  ) => Effect.Effect<A, E | StoreError>;
   readonly deleteStoreAtomic?: (storeId: string) => Effect.Effect<boolean, StoreError>;
 }
 
@@ -106,11 +115,6 @@ export interface TupleStoreShape {
   readonly getSnapshotIndexSync?: (
     tenantId: string,
   ) => { readonly index: ReadonlyTupleIndex; readonly version: number };
-  readonly readTuplesByObjectRelation: (
-    tenantId: string,
-    object: ObjectRef,
-    relation: string,
-  ) => Effect.Effect<readonly Tuple[], StoreError>;
   readonly readTuplesFiltered: (
     tenantId: string,
     filter?: TupleFilter,
@@ -130,7 +134,7 @@ export interface TupleStoreShape {
   readonly mutate: (
     tenantId: string,
     batch: TupleMutationBatch,
-  ) => Effect.Effect<{ readonly version: number }, StoreError | TupleConflictError>;
+  ) => Effect.Effect<TupleMutationResult, StoreError | TupleConflictError>;
   readonly purgeTenant: (tenantId: string) => Effect.Effect<void, StoreError>;
 }
 
@@ -191,6 +195,26 @@ const mapValidationOrStoreError = (err: unknown): WardedValidationError | StoreE
 const mapConflictOrStoreError = (err: unknown): TupleConflictError | StoreError =>
   err instanceof TupleConflictError ? err : mapStoreError(err);
 
+/** The caller's own failure crosses the Promise store as an `Exit`, so its type survives. */
+const liftSnapshot =
+  (
+    withSnapshot: NonNullable<BackendFastPath["withSnapshot"]>,
+  ): NonNullable<WardedBackendFastPathShape["withSnapshot"]> =>
+  (tenantId, use) =>
+    Effect.flatMap(
+      Effect.tryPromise({
+        try: (signal) =>
+          withSnapshot(tenantId, (read) =>
+            Effect.runPromiseExit(
+              use((reads) => Effect.tryPromise({ try: () => read(reads), catch: mapStoreError })),
+              { signal },
+            ),
+          ),
+        catch: mapStoreError,
+      }),
+      (exit) => exit,
+    );
+
 /**
  * Lift any Promise `WardedStore` (such as `Store.memory()` or `PgStore.make(...)`)
  * into native Effect v4 service shapes.
@@ -231,11 +255,6 @@ export function liftWardedStore(store: WardedStore): {
     ...(store.tuples.getSnapshotIndexSync
       ? { getSnapshotIndexSync: store.tuples.getSnapshotIndexSync }
       : {}),
-    readTuplesByObjectRelation: (tenantId, object, relation) =>
-      Effect.tryPromise({
-        try: () => store.tuples.readTuplesByObjectRelation(tenantId, object, relation),
-        catch: mapStoreError,
-      }),
     readTuplesFiltered: (tenantId, filter, pagination) =>
       Effect.tryPromise({
         try: () => store.tuples.readTuplesFiltered(tenantId, filter, pagination),
@@ -298,15 +317,6 @@ export function liftWardedStore(store: WardedStore): {
 
   const fastPath: WardedBackendFastPathShape | undefined = store.fastPath
     ? {
-        ...(store.fastPath.readCheckBootstrap
-          ? {
-              readCheckBootstrap: (tenantId, object, relation, modelId) =>
-                Effect.tryPromise({
-                  try: () => store.fastPath!.readCheckBootstrap!(tenantId, object, relation, modelId),
-                  catch: mapStoreError,
-                }),
-            }
-          : {}),
         ...(store.fastPath.readVersionAndLatestModelId
           ? {
               readVersionAndLatestModelId: (tenantId, includeModelId) =>
@@ -315,6 +325,18 @@ export function liftWardedStore(store: WardedStore): {
                   catch: mapStoreError,
                 }),
             }
+          : {}),
+        ...(store.fastPath.readTupleSets
+          ? {
+              readTupleSets: (tenantId, reads, options) =>
+                Effect.tryPromise({
+                  try: () => store.fastPath!.readTupleSets!(tenantId, reads, options),
+                  catch: mapStoreError,
+                }),
+            }
+          : {}),
+        ...(store.fastPath.withSnapshot
+          ? { withSnapshot: liftSnapshot(store.fastPath.withSnapshot) }
           : {}),
         ...(store.fastPath.deleteStoreAtomic
           ? {

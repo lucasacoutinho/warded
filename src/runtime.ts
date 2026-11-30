@@ -1,37 +1,20 @@
-import { CheckCache, encodeReachableContextKey } from "./cache.ts";
-import { alwaysSatisfiedCondEval, createConditionEvaluator } from "./cel.ts";
+import {
+  createCore,
+  modelNotFoundError,
+  parseTupleInputs,
+  suspend,
+  validateWritesAgainstModel,
+  type CoreStore,
+  type Op,
+} from "./core.ts";
 import { parseDsl, validateModel } from "./dsl.ts";
 import {
-  AbortedError,
-  ModelParseError,
   ModelValidationError,
   ResolutionTooComplexError,
-  StoreError,
-  TupleConflictError,
   UnauthorizedError,
   WardedValidationError,
 } from "./errors.ts";
-import {
-  checkStrict,
-  checkStrictAsync,
-  checkStrictWithIndex,
-  collectReverseReachableObjects,
-  compileModel,
-  DEFAULT_MAX_DEPTH,
-  evalCheckWithIndex,
-  expandStrict,
-  expandWithIndex,
-  getActiveReachableContextKeys,
-  getCompiledRelation,
-  getOrBuildTupleIndex,
-  listObjectsStrict,
-  listObjectsStrictWithIndex,
-  listUsersStrict,
-  listUsersStrictWithIndex,
-  validateListObjectsInputs,
-  validateTupleAgainstModel,
-  type ReadonlyTupleIndex,
-} from "./eval.ts";
+import { DEFAULT_MAX_DEPTH } from "./eval.ts";
 import {
   normalizeUserFilterInput,
   type ContextFor,
@@ -51,7 +34,6 @@ import {
 } from "./schema.ts";
 import {
   memory as makeMemoryStore,
-  type BackendFastPath,
   type ListStoresOptions,
   type PaginationOptions,
   type ReadChangesOptions,
@@ -62,11 +44,8 @@ import {
   describeRefInput,
   formatObjectRef,
   formatUserRef,
-  isValidRefSegment,
   normalizeObjectRef,
-  normalizeTupleWithReason,
   normalizeUserRef,
-  parseUserFilter,
   type AssertionInput,
   type AssertionResult,
   type AuthModel,
@@ -272,153 +251,47 @@ export interface WardedEngine {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  2. Internal helpers                                                       */
+/*  2. Promise driver for the shared core                                     */
 /* -------------------------------------------------------------------------- */
 
-const assertSignal = (signal?: AbortSignal): void => {
-  if (signal?.aborted) {
-    throw new AbortedError({
-      message: "Authorization operation aborted",
-      cause: signal.reason,
-    });
-  }
-};
-
-const parseTupleInputs = (
-  inputs: readonly TupleInput[] | undefined,
-  errorCode: 2000 | 2027,
-  label: string,
-): Tuple[] => {
-  if (!inputs || inputs.length === 0) return [];
-  const out: Tuple[] = new Array(inputs.length);
-  for (let i = 0; i < inputs.length; i++) {
-    const res = normalizeTupleWithReason(inputs[i]!);
-    if (!res.ok) {
-      throw new WardedValidationError({
-        code: errorCode,
-        message: `Invalid ${label}: ${res.message}`,
-      });
+const run = async <A>(op: Op<A>): Promise<A> => {
+  let step = op.next();
+  while (!step.done) {
+    let value: unknown;
+    try {
+      value = await step.value;
+    } catch (error) {
+      step = op.throw(error);
+      continue;
     }
-    out[i] = res.value;
+    step = op.next(value);
   }
-  return out;
+  return step.value;
 };
 
-const rethrowEvalError = (e: unknown): never => {
-  if (
-    e instanceof WardedValidationError ||
-    e instanceof ResolutionTooComplexError ||
-    e instanceof StoreError ||
-    e instanceof AbortedError ||
-    e instanceof UnauthorizedError ||
-    e instanceof TupleConflictError ||
-    e instanceof ModelParseError ||
-    e instanceof ModelValidationError
-  ) {
-    throw e;
-  }
-  throw new StoreError({
-    message: `Unexpected authorization evaluation error: ${e instanceof Error ? e.message : String(e)}`,
-    cause: e,
-  });
-};
-
-const hasRuntimeContext = (ctx?: Readonly<Record<string, unknown>>): boolean =>
-  ctx !== undefined && Object.keys(ctx).length > 0;
-
-const resolveContextCacheKey = (
-  model: AuthModel,
-  objectType: string,
-  relation: string,
-  context?: Readonly<Record<string, unknown>>,
-  index?: ReadonlyTupleIndex,
-): string | undefined => {
-  const keys = getActiveReachableContextKeys(model, index, objectType, relation);
-  if (keys === undefined) return undefined;
-  return encodeReachableContextKey(keys, context);
-};
-
-interface PreparedCheckRequest {
-  readonly tenantId: string;
-  readonly user: UserRef;
-  readonly object: ObjectRef;
-  readonly relation: string;
-  readonly userRaw: string;
-  readonly objectRaw: string;
-  readonly contextual: readonly Tuple[];
-  readonly context?: Readonly<Record<string, unknown>>;
-  readonly modelId?: string;
-  readonly minConsistencyToken?: number;
-  readonly maxDepth: number;
-  readonly canCacheBase: boolean;
-  readonly signal?: AbortSignal;
-}
-
-const prepareCheckRequest = (req: CheckRequest): PreparedCheckRequest => {
-  assertSignal(req.signal);
-  const user = normalizeUserRef(req.user);
-  const object = normalizeObjectRef(req.object);
-  if (!user || !object || !isValidRefSegment(req.relation)) {
-    throw new WardedValidationError({
-      code: 2000,
-      message: `Invalid check request tuple (${describeRefInput(req.user)}, ${describeRefInput(req.relation)}, ${describeRefInput(req.object)})`,
-    });
-  }
-  if (
-    req.minConsistencyToken !== undefined &&
-    (!Number.isSafeInteger(req.minConsistencyToken) || req.minConsistencyToken < 0)
-  ) {
-    throw new WardedValidationError({
-      code: 2000,
-      message: `Invalid minConsistencyToken '${String(req.minConsistencyToken)}'`,
-    });
-  }
-  const contextual = parseTupleInputs(req.contextualTuples, 2027, "contextual tuple");
-  const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
-  const bypassCache = req.consistency === "HIGHER_CONSISTENCY";
-  const canCacheBase = !bypassCache && contextual.length === 0;
+const toCoreStore = ({ tuples, models, fastPath }: WardedStore): CoreStore => {
+  const { getSnapshotIndex, getSnapshotIndexSync } = tuples;
+  const { readVersionAndLatestModelId, readTupleSets, withSnapshot } = fastPath ?? {};
   return {
-    tenantId: req.tenantId,
-    user,
-    object,
-    relation: req.relation,
-    userRaw: typeof req.user === "string" ? req.user : formatUserRef(user),
-    objectRaw: typeof req.object === "string" ? req.object : formatObjectRef(object),
-    contextual,
-    ...(req.context !== undefined ? { context: req.context } : {}),
-    ...(req.modelId !== undefined ? { modelId: req.modelId } : {}),
-    ...(req.minConsistencyToken !== undefined ? { minConsistencyToken: req.minConsistencyToken } : {}),
-    ...(req.signal !== undefined ? { signal: req.signal } : {}),
-    maxDepth,
-    canCacheBase,
+    ...(getSnapshotIndexSync ? { getSnapshotIndexSync } : {}),
+    ...(models.getModelSync ? { getModelSync: models.getModelSync } : {}),
+    ...(getSnapshotIndex ? { getSnapshotIndex: (t) => suspend(getSnapshotIndex(t)) } : {}),
+    getModel: (t, id) => suspend(models.getModel(t, id)),
+    getVersion: (t) => suspend(tuples.getVersion(t)),
+    readTuples: (t) => suspend(tuples.readTuples(t)),
+    ...(readVersionAndLatestModelId
+      ? { readVersionAndLatestModelId: (t, m) => suspend(readVersionAndLatestModelId(t, m)) }
+      : {}),
+    ...(readTupleSets && withSnapshot
+      ? {
+          bounded: {
+            read: (t) => (reads, options) => suspend(readTupleSets(t, reads, options)),
+            withSnapshot: (t, use) =>
+              suspend(withSnapshot(t, (read) => run(use((reads) => suspend(read(reads)))))),
+          },
+        }
+      : {}),
   };
-};
-
-const verifyMinConsistency = (version: number, minConsistencyToken?: number): void => {
-  if (minConsistencyToken !== undefined && version < minConsistencyToken) {
-    throw new WardedValidationError({
-      code: 2000,
-      message: `Store consistency token (${version}) is behind requested minConsistencyToken (${minConsistencyToken})`,
-    });
-  }
-};
-
-const modelNotFoundError = (tenantId: string, modelId?: string): WardedValidationError =>
-  new WardedValidationError({
-    code: 2000,
-    message: modelId
-      ? `Authorization model '${modelId}' not found for tenant '${tenantId}'`
-      : `No authorization model registered for tenant '${tenantId}'`,
-  });
-
-const validateWritesAgainstModel = (model: AuthModel, writes: readonly Tuple[]): void => {
-  try {
-    for (let i = 0; i < writes.length; i++) {
-      validateTupleAgainstModel(model, writes[i]!, 2000);
-    }
-  } catch (e) {
-    rethrowEvalError(e);
-  }
 };
 
 /* -------------------------------------------------------------------------- */
@@ -431,436 +304,15 @@ export function createEngine(options?: {
 }): WardedEngine {
   const store = options?.store ?? makeMemoryStore();
   const { stores: storeRegistry, tuples: tupleStore, models: modelStore, assertions: assertionsStore } = store;
-  const fastPath: BackendFastPath | undefined = store.fastPath;
+  const fastPath = store.fastPath;
+  const core = createCore(toCoreStore(store), options?.cacheMaxEntries);
+  const { cache, checkSync } = core;
 
-  const cache = new CheckCache(options?.cacheMaxEntries);
-  const immutableModelCache = new Map<string, Map<string, ModelRecord>>();
-  let cachedModelCount = 0;
+  const requireModelRecord = (tenantId: string, modelId?: string): Promise<ModelRecord> =>
+    run(core.requireModelRecord(tenantId, modelId));
 
-  const getCachedModel = (tenantId: string, modelId: string): ModelRecord | undefined =>
-    immutableModelCache.get(tenantId)?.get(modelId);
-
-  const cacheModelRecord = (record: ModelRecord): void => {
-    let tenantMap = immutableModelCache.get(record.tenantId);
-    if (!tenantMap) {
-      tenantMap = new Map();
-      immutableModelCache.set(record.tenantId, tenantMap);
-    }
-    const existed = tenantMap.has(record.id);
-    if (!existed && cachedModelCount >= 2048) {
-      for (const [tid, m] of immutableModelCache) {
-        const oldest = m.keys().next().value;
-        if (oldest !== undefined) {
-          m.delete(oldest);
-          cachedModelCount--;
-          if (m.size === 0) immutableModelCache.delete(tid);
-          break;
-        }
-      }
-    }
-    tenantMap.set(record.id, record);
-    if (!existed) cachedModelCount++;
-  };
-
-  const invalidateTenantModels = (tenantId: string): void => {
-    const tenantMap = immutableModelCache.get(tenantId);
-    if (tenantMap) {
-      cachedModelCount -= tenantMap.size;
-      immutableModelCache.delete(tenantId);
-    }
-  };
-
-  const resolveModelById = async (tenantId: string, modelId: string): Promise<ModelRecord> => {
-    const cached = getCachedModel(tenantId, modelId);
-    if (cached) return cached;
-    const record = await modelStore.getModel(tenantId, modelId);
-    if (!record) throw modelNotFoundError(tenantId, modelId);
-    cacheModelRecord(record);
-    return record;
-  };
-
-  const requireModelRecord = async (tenantId: string, modelId?: string): Promise<ModelRecord> => {
-    if (modelId !== undefined) return resolveModelById(tenantId, modelId);
-    const record = await modelStore.getModel(tenantId, undefined);
-    if (!record) throw modelNotFoundError(tenantId);
-    cacheModelRecord(record);
-    return record;
-  };
-
-  const lookupCachedVerdict = (
-    prepared: PreparedCheckRequest,
-    modelId: string,
-    version: number,
-    contextKey: string | undefined,
-  ): CheckResponse | undefined => {
-    if (!prepared.canCacheBase || contextKey === undefined) return undefined;
-    const hit = cache.lookupRaw(
-      prepared.tenantId,
-      modelId,
-      prepared.userRaw,
-      prepared.objectRaw,
-      prepared.relation,
-      prepared.maxDepth,
-      version,
-      prepared.minConsistencyToken ?? 0,
-      contextKey,
-    );
-    if (!hit) return undefined;
-    return {
-      allowed: hit.allowed,
-      outcome: hit.outcome,
-      consistencyToken: hit.version,
-      cached: true,
-    };
-  };
-
-  const storeCachedVerdict = (
-    prepared: PreparedCheckRequest,
-    modelId: string,
-    version: number,
-    res: { readonly allowed: boolean; readonly outcome: CheckOutcome },
-    contextKey: string | undefined,
-  ): void => {
-    if (!prepared.canCacheBase || contextKey === undefined) return;
-    cache.putRaw(
-      prepared.userRaw,
-      prepared.objectRaw,
-      {
-        tenantId: prepared.tenantId,
-        modelId,
-        user: prepared.user,
-        object: prepared.object,
-        relation: prepared.relation,
-        maxDepth: prepared.maxDepth,
-        version,
-        outcome: res.outcome,
-        allowed: res.allowed,
-      },
-      contextKey,
-    );
-  };
-
-  const finalizeRemoteCheck = async (
-    prepared: PreparedCheckRequest,
-    modelRecord: ModelRecord,
-    indexed: { readonly allowed: boolean; readonly outcome: CheckOutcome },
-    baseVersion: number,
-    readOutsideInitialSnapshot: boolean,
-    contextKey: string | undefined,
-  ): Promise<CheckResponse> => {
-    let finalRes: { readonly allowed: boolean; readonly outcome: CheckOutcome } = indexed;
-    let finalVersion = baseVersion;
-
-    if (readOutsideInitialSnapshot) {
-      assertSignal(prepared.signal);
-      const versionAfter = await tupleStore.getVersion(prepared.tenantId);
-      if (versionAfter !== baseVersion) {
-        const snapshot = await tupleStore.readTuples(prepared.tenantId);
-        try {
-          finalRes = checkStrict(
-            modelRecord.model,
-            snapshot.tuples,
-            prepared.user,
-            prepared.object,
-            prepared.relation,
-            prepared.contextual,
-            prepared.maxDepth,
-            prepared.context,
-          );
-        } catch (e) {
-          throw rethrowEvalError(e);
-        }
-        finalVersion = snapshot.version;
-      }
-    }
-
-    verifyMinConsistency(finalVersion, prepared.minConsistencyToken);
-    storeCachedVerdict(prepared, modelRecord.id, finalVersion, finalRes, contextKey);
-    return {
-      allowed: finalRes.allowed,
-      outcome: finalRes.outcome,
-      consistencyToken: finalVersion,
-      cached: false,
-    };
-  };
-
-  const check = async (req: CheckRequest): Promise<CheckResponse> => {
-    // 1. Zero-yield in-memory fast path (zero ref parsing on cache hit)
-    if (tupleStore.getSnapshotIndexSync && modelStore.getModelSync) {
-      assertSignal(req.signal);
-      const minToken = req.minConsistencyToken;
-      if (minToken !== undefined && (!Number.isSafeInteger(minToken) || minToken < 0)) {
-        throw new WardedValidationError({
-          code: 2000,
-          message: `Invalid minConsistencyToken '${String(minToken)}'`,
-        });
-      }
-      const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
-      const hasContextual = req.contextualTuples !== undefined && req.contextualTuples.length > 0;
-      const canCacheBase = req.consistency !== "HIGHER_CONSISTENCY" && !hasContextual;
-
-      // Ultra-fast string cache hit path when no runtime context is supplied:
-      // only validated requests are ever stored in CheckCache, so a hit proves validity.
-      if (
-        canCacheBase &&
-        req.context === undefined &&
-        typeof req.user === "string" &&
-        typeof req.object === "string"
-      ) {
-        const modelRecord = modelStore.getModelSync(req.tenantId, req.modelId);
-        if (modelRecord) {
-          const { version } = tupleStore.getSnapshotIndexSync(req.tenantId);
-          verifyMinConsistency(version, minToken);
-          const hit = cache.lookupRaw(
-            req.tenantId,
-            modelRecord.id,
-            req.user,
-            req.object,
-            req.relation,
-            maxDepth,
-            version,
-            minToken ?? 0,
-            "",
-          );
-          if (hit) {
-            return {
-              allowed: hit.allowed,
-              outcome: hit.outcome,
-              consistencyToken: hit.version,
-              cached: true,
-            };
-          }
-        }
-      }
-
-      const user = normalizeUserRef(req.user);
-      const object = normalizeObjectRef(req.object);
-      if (!user || !object || !isValidRefSegment(req.relation)) {
-        throw new WardedValidationError({
-          code: 2000,
-          message: `Invalid check request tuple (${describeRefInput(req.user)}, ${describeRefInput(req.relation)}, ${describeRefInput(req.object)})`,
-        });
-      }
-      const contextual = hasContextual
-        ? parseTupleInputs(req.contextualTuples, 2027, "contextual tuple")
-        : [];
-      const modelRecord = modelStore.getModelSync(req.tenantId, req.modelId);
-      if (!modelRecord) throw modelNotFoundError(req.tenantId, req.modelId);
-      const { index, version } = tupleStore.getSnapshotIndexSync(req.tenantId);
-      verifyMinConsistency(version, minToken);
-
-      const contextKey = canCacheBase
-        ? req.context === undefined
-          ? ""
-          : resolveContextCacheKey(modelRecord.model, object.typeName, req.relation, req.context, index)
-        : undefined;
-      let userRaw: string | undefined;
-      let objectRaw: string | undefined;
-
-      if (contextKey !== undefined) {
-        userRaw = typeof req.user === "string" ? req.user : formatUserRef(user);
-        objectRaw = typeof req.object === "string" ? req.object : formatObjectRef(object);
-        const hit = cache.lookupRaw(
-          req.tenantId,
-          modelRecord.id,
-          userRaw,
-          objectRaw,
-          req.relation,
-          maxDepth,
-          version,
-          minToken ?? 0,
-          contextKey,
-        );
-        if (hit) {
-          return {
-            allowed: hit.allowed,
-            outcome: hit.outcome,
-            consistencyToken: hit.version,
-            cached: true,
-          };
-        }
-      }
-
-      try {
-        const res = checkStrictWithIndex(
-          modelRecord.model,
-          index,
-          user,
-          object,
-          req.relation,
-          contextual,
-          maxDepth,
-          req.context,
-        );
-        if (contextKey !== undefined) {
-          cache.putRaw(
-            userRaw!,
-            objectRaw!,
-            {
-              tenantId: req.tenantId,
-              modelId: modelRecord.id,
-              user,
-              object,
-              relation: req.relation,
-              maxDepth,
-              version,
-              outcome: res.outcome,
-              allowed: res.allowed,
-            },
-            contextKey,
-          );
-        }
-        return {
-          allowed: res.allowed,
-          outcome: res.outcome,
-          consistencyToken: version,
-          cached: false,
-        };
-      } catch (e) {
-        throw rethrowEvalError(e);
-      }
-    }
-
-    const prepared = prepareCheckRequest(req);
-
-    // 2. Async snapshot-index fast path
-    if (tupleStore.getSnapshotIndex) {
-      const modelRecord = await requireModelRecord(prepared.tenantId, prepared.modelId);
-      const { index, version } = await tupleStore.getSnapshotIndex(prepared.tenantId);
-      verifyMinConsistency(version, prepared.minConsistencyToken);
-      const contextKey = prepared.canCacheBase
-        ? resolveContextCacheKey(
-            modelRecord.model,
-            prepared.object.typeName,
-            prepared.relation,
-            prepared.context,
-            index,
-          )
-        : undefined;
-      const hit = lookupCachedVerdict(prepared, modelRecord.id, version, contextKey);
-      if (hit) return hit;
-      try {
-        const res = checkStrictWithIndex(
-          modelRecord.model,
-          index,
-          prepared.user,
-          prepared.object,
-          prepared.relation,
-          prepared.contextual,
-          prepared.maxDepth,
-          prepared.context,
-        );
-        storeCachedVerdict(prepared, modelRecord.id, version, res, contextKey);
-        return {
-          allowed: res.allowed,
-          outcome: res.outcome,
-          consistencyToken: version,
-          cached: false,
-        };
-      } catch (e) {
-        throw rethrowEvalError(e);
-      }
-    }
-
-    // 3. Single-roundtrip SQL MVCC bootstrap fast path
-    if (fastPath?.readCheckBootstrap) {
-      if (prepared.canCacheBase && cache.hasTenant(prepared.tenantId) && fastPath.readVersionAndLatestModelId) {
-        const meta = await fastPath.readVersionAndLatestModelId(
-          prepared.tenantId,
-          prepared.modelId === undefined,
-        );
-        verifyMinConsistency(meta.version, prepared.minConsistencyToken);
-        const effectiveModelId = prepared.modelId ?? meta.modelId;
-        if (effectiveModelId !== undefined) {
-          let preContextKey: string | undefined;
-          if (!hasRuntimeContext(prepared.context)) {
-            preContextKey = "";
-          } else {
-            const cachedModel = getCachedModel(prepared.tenantId, effectiveModelId);
-            if (cachedModel) {
-              preContextKey = resolveContextCacheKey(
-                cachedModel.model,
-                prepared.object.typeName,
-                prepared.relation,
-                prepared.context,
-              );
-            }
-          }
-          const hit = lookupCachedVerdict(prepared, effectiveModelId, meta.version, preContextKey);
-          if (hit) return hit;
-        }
-      }
-
-      const boot = await fastPath.readCheckBootstrap(
-        prepared.tenantId,
-        prepared.object,
-        prepared.relation,
-        prepared.modelId,
-      );
-      const effectiveModelId = prepared.modelId ?? boot.modelId;
-      if (!effectiveModelId) throw modelNotFoundError(prepared.tenantId);
-      const modelRecord = await resolveModelById(prepared.tenantId, effectiveModelId);
-
-      const contextKey = prepared.canCacheBase
-        ? resolveContextCacheKey(modelRecord.model, prepared.object.typeName, prepared.relation, prepared.context)
-        : undefined;
-      const hit = lookupCachedVerdict(prepared, modelRecord.id, boot.version, contextKey);
-      if (hit) return hit;
-
-      const indexed = await checkStrictAsync(
-        modelRecord.model,
-        (o, r) => tupleStore.readTuplesByObjectRelation(prepared.tenantId, o, r),
-        prepared.user,
-        prepared.object,
-        prepared.relation,
-        prepared.contextual,
-        prepared.maxDepth,
-        prepared.context,
-        [{ object: prepared.object, relation: prepared.relation, tuples: boot.tuples }],
-        prepared.signal,
-      );
-
-      return finalizeRemoteCheck(
-        prepared,
-        modelRecord,
-        indexed,
-        boot.version,
-        indexed.fetchedBuckets > 1,
-        contextKey,
-      );
-    }
-
-    // 4. Generic remote store fallback
-    const modelRecord = await requireModelRecord(prepared.tenantId, prepared.modelId);
-    const versionBefore = await tupleStore.getVersion(prepared.tenantId);
-    const contextKey = prepared.canCacheBase
-      ? resolveContextCacheKey(modelRecord.model, prepared.object.typeName, prepared.relation, prepared.context)
-      : undefined;
-    const hit = lookupCachedVerdict(prepared, modelRecord.id, versionBefore, contextKey);
-    if (hit) return hit;
-
-    const indexed = await checkStrictAsync(
-      modelRecord.model,
-      (o, r) => tupleStore.readTuplesByObjectRelation(prepared.tenantId, o, r),
-      prepared.user,
-      prepared.object,
-      prepared.relation,
-      prepared.contextual,
-      prepared.maxDepth,
-      prepared.context,
-      undefined,
-      prepared.signal,
-    );
-
-    return finalizeRemoteCheck(
-      prepared,
-      modelRecord,
-      indexed,
-      versionBefore,
-      indexed.fetchedBuckets > 0,
-      contextKey,
-    );
-  };
+  const check = async (req: CheckRequest): Promise<CheckResponse> =>
+    checkSync ? checkSync(req) : run(core.check(req));
 
   const allowed = async (req: CheckRequest): Promise<CheckResponse> => {
     const res = await check(req);
@@ -891,7 +343,7 @@ export function createEngine(options?: {
       });
     }
     const record = await modelStore.writeModel(tenantId, parsed, dsl);
-    cacheModelRecord(record);
+    core.noteLatestModel(record);
     cache.invalidateTenant(tenantId);
     return record;
   };
@@ -905,8 +357,7 @@ export function createEngine(options?: {
       if (fastPath?.deleteStoreAtomic) {
         const existed = await fastPath.deleteStoreAtomic(storeId);
         if (existed) {
-          invalidateTenantModels(storeId);
-          cache.invalidateTenant(storeId);
+          core.forgetTenant(storeId);
         }
         return existed;
       }
@@ -916,8 +367,7 @@ export function createEngine(options?: {
       await modelStore.purgeTenant(storeId);
       await assertionsStore.purgeTenant(storeId);
       const deleted = await storeRegistry.deleteStore(storeId);
-      invalidateTenantModels(storeId);
-      cache.invalidateTenant(storeId);
+      core.forgetTenant(storeId);
       return deleted;
     },
 
@@ -947,13 +397,13 @@ export function createEngine(options?: {
         validateWritesAgainstModel(modelRecord.model, writes);
       }
 
-      const { version } = await tupleStore.mutate(req.tenantId, {
+      const { version, changed } = await tupleStore.mutate(req.tenantId, {
         writes,
         deletes,
         ...(req.onDuplicate !== undefined ? { onDuplicate: req.onDuplicate } : {}),
         ...(req.onMissing !== undefined ? { onMissing: req.onMissing } : {}),
       });
-      cache.invalidateTenant(req.tenantId);
+      if (changed !== false) cache.invalidateTenant(req.tenantId);
       return { consistencyToken: version };
     },
 
@@ -1003,539 +453,15 @@ export function createEngine(options?: {
     allowed,
     assert: allowed,
 
-    async batchCheck(req) {
-      assertSignal(req.signal);
-      if (
-        req.minConsistencyToken !== undefined &&
-        (!Number.isSafeInteger(req.minConsistencyToken) || req.minConsistencyToken < 0)
-      ) {
-        throw new WardedValidationError({
-          code: 2000,
-          message: `Invalid minConsistencyToken '${String(req.minConsistencyToken)}'`,
-        });
-      }
-      if (!Array.isArray(req.checks)) {
-        throw new WardedValidationError({
-          code: 2000,
-          message: "BatchCheck checks must be an array",
-        });
-      }
-      const seenCorrelationIds = new Set<string>();
-      for (let i = 0; i < req.checks.length; i++) {
-        const item = req.checks[i];
-        if (!item || typeof item !== "object") {
-          throw new WardedValidationError({
-            code: 2000,
-            message: `Invalid BatchCheck item at index ${i}: expected object`,
-          });
-        }
-        if (typeof item.correlationId !== "string" || !item.correlationId) {
-          throw new WardedValidationError({
-            code: 2000,
-            message: "BatchCheck correlationId must be a non-empty string",
-          });
-        }
-        if (seenCorrelationIds.has(item.correlationId)) {
-          throw new WardedValidationError({
-            code: 2000,
-            message: `Duplicate BatchCheck correlationId '${item.correlationId}'`,
-          });
-        }
-        seenCorrelationIds.add(item.correlationId);
-      }
-
-      let modelRecord: ModelRecord;
-      let snap: { readonly index: ReturnType<typeof getOrBuildTupleIndex> | Awaited<ReturnType<NonNullable<typeof tupleStore.getSnapshotIndex>>>["index"]; readonly version: number };
-      if (tupleStore.getSnapshotIndexSync && modelStore.getModelSync) {
-        const syncModel = modelStore.getModelSync(req.tenantId, req.modelId);
-        if (!syncModel) throw modelNotFoundError(req.tenantId, req.modelId);
-        modelRecord = syncModel;
-        snap = tupleStore.getSnapshotIndexSync(req.tenantId);
-      } else {
-        modelRecord = await requireModelRecord(req.tenantId, req.modelId);
-        snap = tupleStore.getSnapshotIndex
-          ? await tupleStore.getSnapshotIndex(req.tenantId)
-          : await tupleStore.readTuples(req.tenantId).then((s) => ({
-              index: getOrBuildTupleIndex(s.tuples),
-              version: s.version,
-            }));
-      }
-      verifyMinConsistency(snap.version, req.minConsistencyToken);
-
-      const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
-      const allowCache = req.consistency !== "HIGHER_CONSISTENCY";
-      const minToken = req.minConsistencyToken ?? 0;
-      const results = Object.create(null) as Record<string, BatchCheckSingleResult>;
-
-      let lastMemoUserRaw: string | undefined;
-      let lastMemoContext: Readonly<Record<string, unknown>> | undefined;
-      let sharedMemo: Map<string, "allowed" | "denied"> | undefined;
-
-      for (let i = 0; i < req.checks.length; i++) {
-        const item = req.checks[i]!;
-        assertSignal(req.signal);
-        const user = normalizeUserRef(item.user);
-        const object = normalizeObjectRef(item.object);
-        if (!user || !object || !isValidRefSegment(item.relation)) {
-          results[item.correlationId] = {
-            error: {
-              code: 2000,
-              message: `Invalid tuple (${describeRefInput(item.user)}, ${describeRefInput(item.relation)}, ${describeRefInput(item.object)})`,
-            },
-          };
-          continue;
-        }
-        let contextual: Tuple[];
-        try {
-          contextual =
-            item.contextualTuples && item.contextualTuples.length > 0
-              ? parseTupleInputs(item.contextualTuples, 2027, "contextual tuple")
-              : [];
-        } catch (err) {
-          if (err instanceof WardedValidationError) {
-            results[item.correlationId] = { error: { code: err.code, message: err.message } };
-            continue;
-          }
-          throw err;
-        }
-
-        const userRaw = typeof item.user === "string" ? item.user : formatUserRef(user);
-        const objectRaw = typeof item.object === "string" ? item.object : formatObjectRef(object);
-        const contextKey =
-          allowCache && contextual.length === 0
-            ? resolveContextCacheKey(
-                modelRecord.model,
-                object.typeName,
-                item.relation,
-                item.context,
-                snap.index,
-              )
-            : undefined;
-        if (contextKey !== undefined) {
-          const hit = cache.lookupRaw(
-            req.tenantId,
-            modelRecord.id,
-            userRaw,
-            objectRaw,
-            item.relation,
-            maxDepth,
-            snap.version,
-            minToken,
-            contextKey,
-          );
-          if (hit) {
-            results[item.correlationId] = { allowed: hit.allowed, outcome: hit.outcome };
-            continue;
-          }
-        }
-
-        let itemMemo: Map<string, "allowed" | "denied"> | undefined;
-        if (contextual.length === 0) {
-          if (userRaw !== lastMemoUserRaw || item.context !== lastMemoContext) {
-            lastMemoUserRaw = userRaw;
-            lastMemoContext = item.context;
-            sharedMemo = new Map<string, "allowed" | "denied">();
-          }
-          itemMemo = sharedMemo;
-        }
-
-        try {
-          const res = checkStrictWithIndex(
-            modelRecord.model,
-            snap.index,
-            user,
-            object,
-            item.relation,
-            contextual,
-            maxDepth,
-            item.context,
-            itemMemo,
-          );
-          if (contextKey !== undefined) {
-            cache.putRaw(
-              userRaw,
-              objectRaw,
-              {
-                tenantId: req.tenantId,
-                modelId: modelRecord.id,
-                user,
-                object,
-                relation: item.relation,
-                maxDepth,
-                version: snap.version,
-                outcome: res.outcome,
-                allowed: res.allowed,
-              },
-              contextKey,
-            );
-          }
-          results[item.correlationId] = { allowed: res.allowed, outcome: res.outcome };
-        } catch (err) {
-          if (err instanceof WardedValidationError || err instanceof ResolutionTooComplexError) {
-            results[item.correlationId] = { error: { code: err.code, message: err.message } };
-          } else {
-            throw new StoreError({
-              message: `Unexpected error during batchCheck item '${item.correlationId}'`,
-              cause: err,
-            });
-          }
-        }
-      }
-
-      return { consistencyToken: snap.version, results };
-    },
-
-    async expand(req) {
-      assertSignal(req.signal);
-      const object = normalizeObjectRef(req.object);
-      if (!object || !isValidRefSegment(req.relation)) {
-        throw new WardedValidationError({
-          code: 2000,
-          message: `Invalid expand target (${describeRefInput(req.object)}, ${describeRefInput(req.relation)})`,
-        });
-      }
-      const contextual = parseTupleInputs(req.contextualTuples, 2027, "contextual tuple");
-      const modelRecord = await requireModelRecord(req.tenantId, req.modelId);
-      if (tupleStore.getSnapshotIndex) {
-        const { index, version } = await tupleStore.getSnapshotIndex(req.tenantId);
-        const ctxIndex = contextual.length > 0 ? getOrBuildTupleIndex(contextual) : undefined;
-        try {
-          const tree = expandWithIndex(modelRecord.model, index, ctxIndex, object, req.relation);
-          return { tree, consistencyToken: version };
-        } catch (e) {
-          throw rethrowEvalError(e);
-        }
-      }
-      const snapshot = await tupleStore.readTuples(req.tenantId);
-      const allTuples = contextual.length > 0 ? [...snapshot.tuples, ...contextual] : snapshot.tuples;
-      try {
-        const tree = expandStrict(modelRecord.model, allTuples, object, req.relation);
-        return { tree, consistencyToken: snapshot.version };
-      } catch (e) {
-        throw rethrowEvalError(e);
-      }
-    },
-
-    async listObjects(req) {
-      assertSignal(req.signal);
-      const user = normalizeUserRef(req.user);
-      if (!user) {
-        throw new WardedValidationError({
-          code: 2000,
-          message: `Invalid user reference ${describeRefInput(req.user)}`,
-        });
-      }
-      const contextual =
-        req.contextualTuples && req.contextualTuples.length > 0
-          ? parseTupleInputs(req.contextualTuples, 2027, "contextual tuple")
-          : [];
-      const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
-      const canCacheBase = req.consistency !== "HIGHER_CONSISTENCY" && contextual.length === 0;
-      const userRaw = typeof req.user === "string" ? req.user : formatUserRef(user);
-
-      // 1. Zero-yield in-memory fast path
-      if (tupleStore.getSnapshotIndexSync && modelStore.getModelSync) {
-        const modelRecord = modelStore.getModelSync(req.tenantId, req.modelId);
-        if (!modelRecord) throw modelNotFoundError(req.tenantId, req.modelId);
-        const { index, version } = tupleStore.getSnapshotIndexSync(req.tenantId);
-        const contextKey = canCacheBase
-          ? resolveContextCacheKey(modelRecord.model, req.type, req.relation, req.context, index)
-          : undefined;
-        if (contextKey !== undefined) {
-          const cached = cache.lookupListObjects(
-            req.tenantId,
-            modelRecord.id,
-            userRaw,
-            req.type,
-            req.relation,
-            maxDepth,
-            version,
-            0,
-            contextKey,
-          );
-          if (cached !== undefined) {
-            return { objects: cached.slice(), consistencyToken: version };
-          }
-        }
-        try {
-          const objects = listObjectsStrictWithIndex(
-            modelRecord.model,
-            index,
-            user,
-            req.type,
-            req.relation,
-            contextual,
-            maxDepth,
-            req.context,
-          );
-          if (contextKey !== undefined) {
-            cache.putListObjects(
-              req.tenantId,
-              modelRecord.id,
-              userRaw,
-              req.type,
-              req.relation,
-              maxDepth,
-              version,
-              objects,
-              contextKey,
-            );
-            return { objects: objects.slice(), consistencyToken: version };
-          }
-          return { objects, consistencyToken: version };
-        } catch (e) {
-          throw rethrowEvalError(e);
-        }
-      }
-
-      const modelRecord = await requireModelRecord(req.tenantId, req.modelId);
-      const contextKey = canCacheBase
-        ? resolveContextCacheKey(modelRecord.model, req.type, req.relation, req.context)
-        : undefined;
-      if (tupleStore.getSnapshotIndex) {
-        const { index, version } = await tupleStore.getSnapshotIndex(req.tenantId);
-        if (contextKey !== undefined) {
-          const cached = cache.lookupListObjects(
-            req.tenantId,
-            modelRecord.id,
-            userRaw,
-            req.type,
-            req.relation,
-            maxDepth,
-            version,
-            0,
-            contextKey,
-          );
-          if (cached !== undefined) {
-            return { objects: cached.slice(), consistencyToken: version };
-          }
-        }
-        try {
-          const objects = listObjectsStrictWithIndex(
-            modelRecord.model,
-            index,
-            user,
-            req.type,
-            req.relation,
-            contextual,
-            maxDepth,
-            req.context,
-          );
-          if (contextKey !== undefined) {
-            cache.putListObjects(
-              req.tenantId,
-              modelRecord.id,
-              userRaw,
-              req.type,
-              req.relation,
-              maxDepth,
-              version,
-              objects,
-              contextKey,
-            );
-            return { objects: objects.slice(), consistencyToken: version };
-          }
-          return { objects, consistencyToken: version };
-        } catch (e) {
-          throw rethrowEvalError(e);
-        }
-      }
-      const snapshot = await tupleStore.readTuples(req.tenantId);
-      if (contextKey !== undefined) {
-        const cached = cache.lookupListObjects(
-          req.tenantId,
-          modelRecord.id,
-          userRaw,
-          req.type,
-          req.relation,
-          maxDepth,
-          snapshot.version,
-          0,
-          contextKey,
-        );
-        if (cached !== undefined) {
-          return { objects: cached.slice(), consistencyToken: snapshot.version };
-        }
-      }
-      try {
-        const objects = listObjectsStrict(
-          modelRecord.model,
-          snapshot.tuples,
-          user,
-          req.type,
-          req.relation,
-          contextual,
-          maxDepth,
-          req.context,
-        );
-        if (contextKey !== undefined) {
-          cache.putListObjects(
-            req.tenantId,
-            modelRecord.id,
-            userRaw,
-            req.type,
-            req.relation,
-            maxDepth,
-            snapshot.version,
-            objects,
-            contextKey,
-          );
-          return { objects: objects.slice(), consistencyToken: snapshot.version };
-        }
-        return { objects, consistencyToken: snapshot.version };
-      } catch (e) {
-        throw rethrowEvalError(e);
-      }
-    },
-
-    streamListObjects(req) {
-      return {
-        async *[Symbol.asyncIterator]() {
-          assertSignal(req.signal);
-          const user = normalizeUserRef(req.user);
-          if (!user) {
-            throw new WardedValidationError({
-              code: 2000,
-              message: `Invalid user reference ${describeRefInput(req.user)}`,
-            });
-          }
-          const contextual = parseTupleInputs(req.contextualTuples, 2027, "contextual tuple");
-          const modelRecord = await requireModelRecord(req.tenantId, req.modelId);
-          const maxDepth = req.maxDepth ?? DEFAULT_MAX_DEPTH;
-          try {
-            validateListObjectsInputs(modelRecord.model, user, req.type, req.relation, contextual);
-          } catch (e) {
-            throw rethrowEvalError(e);
-          }
-          const snapIndex = tupleStore.getSnapshotIndexSync
-            ? tupleStore.getSnapshotIndexSync(req.tenantId).index
-            : tupleStore.getSnapshotIndex
-              ? (await tupleStore.getSnapshotIndex(req.tenantId)).index
-              : getOrBuildTupleIndex((await tupleStore.readTuples(req.tenantId)).tuples);
-          const ctxIndex = contextual.length > 0 ? getOrBuildTupleIndex(contextual) : undefined;
-          const cm = compileModel(modelRecord.model);
-          const targetRel = getCompiledRelation(cm, req.type, req.relation)!;
-          let evalCond = alwaysSatisfiedCondEval;
-          let getLastError: () => string | undefined = () => undefined;
-          if (targetRel.hasConditions) {
-            const ce = createConditionEvaluator(modelRecord.model, req.context);
-            evalCond = ce.evalCond;
-            getLastError = ce.getLastError;
-          }
-          const candidates = collectReverseReachableObjects(
-            modelRecord.model,
-            snapIndex,
-            ctxIndex,
-            user,
-            req.type,
-            req.relation,
-          );
-          const sharedMemo = new Map<string, "allowed" | "denied">();
-
-          for (let i = 0; i < candidates.length; i++) {
-            assertSignal(req.signal);
-            const obj = candidates[i]!;
-            let outcome: CheckOutcome;
-            try {
-              outcome = evalCheckWithIndex(
-                modelRecord.model,
-                snapIndex,
-                ctxIndex,
-                evalCond,
-                maxDepth,
-                user,
-                obj,
-                req.relation,
-                undefined,
-                sharedMemo,
-              );
-            } catch (e) {
-              throw rethrowEvalError(e);
-            }
-            if (outcome === "depthExceeded") {
-              throw new ResolutionTooComplexError({
-                code: 2002,
-                maxDepth,
-                message: `Resolution exceeded max depth (${maxDepth})`,
-              });
-            }
-            if (outcome === "conditionError") {
-              throw new WardedValidationError({
-                code: 2000,
-                message: getLastError() ?? "Condition evaluation failed",
-              });
-            }
-            if (outcome === "allowed") {
-              yield obj;
-            }
-          }
-        },
-      };
-    },
-
-    async listUsers(req) {
-      assertSignal(req.signal);
-      const object = normalizeObjectRef(req.object);
-      if (!object) {
-        throw new WardedValidationError({
-          code: 2000,
-          message: `Invalid object reference ${describeRefInput(req.object)}`,
-        });
-      }
-      if (!Array.isArray(req.filters)) {
-        throw new WardedValidationError({
-          code: 2021,
-          message: "Invalid user filters: expected array",
-        });
-      }
-      const filters: UserFilter[] = [];
-      for (const raw of req.filters) {
-        const parsed = parseUserFilter(raw);
-        if (!parsed) {
-          throw new WardedValidationError({
-            code: 2021,
-            message: `Invalid user filter ${describeRefInput(raw)}`,
-          });
-        }
-        filters.push(parsed);
-      }
-      const contextual = parseTupleInputs(req.contextualTuples, 2027, "contextual tuple");
-      const modelRecord = await requireModelRecord(req.tenantId, req.modelId);
-      if (tupleStore.getSnapshotIndex) {
-        const { index, version } = await tupleStore.getSnapshotIndex(req.tenantId);
-        try {
-          const users = listUsersStrictWithIndex(
-            modelRecord.model,
-            index,
-            object,
-            req.relation,
-            filters,
-            contextual,
-            req.maxDepth ?? DEFAULT_MAX_DEPTH,
-            req.context,
-          );
-          return { users, consistencyToken: version };
-        } catch (e) {
-          throw rethrowEvalError(e);
-        }
-      }
-      const snapshot = await tupleStore.readTuples(req.tenantId);
-      try {
-        const users = listUsersStrict(
-          modelRecord.model,
-          snapshot.tuples,
-          object,
-          req.relation,
-          filters,
-          contextual,
-          req.maxDepth ?? DEFAULT_MAX_DEPTH,
-          req.context,
-        );
-        return { users, consistencyToken: snapshot.version };
-      } catch (e) {
-        throw rethrowEvalError(e);
-      }
-    },
+    batchCheck: (req) => run(core.batchCheck(req)),
+    expand: (req) => run(core.expand(req)),
+    listObjects: (req) => run(core.listObjects(req)),
+    streamListObjects: (req) => ({
+      async *[Symbol.asyncIterator]() {
+        yield* await run(core.streamObjects(req));
+      },
+    }),
+    listUsers: (req) => run(core.listUsers(req)),
 
     async writeAssertions(req) {
       const modelRecord = await requireModelRecord(req.tenantId, req.modelId);
