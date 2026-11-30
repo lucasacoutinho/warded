@@ -220,6 +220,9 @@ describe("migration from 0.3.0", () => {
         INSERT INTO warded_changelog (tenant_id, operation, object_type, object_id, relation, user_raw)
           VALUES ('t', 'TUPLE_OPERATION_WRITE', 'profile', 'old1', 'follower', 'user:a'),
                  ('t', 'TUPLE_OPERATION_WRITE', 'profile', 'old2', 'follower', 'user:a');
+        -- Built ahead of the migration, as the README suggests for large tables.
+        CREATE INDEX warded_tuples_userset_idx ON warded_tuples (tenant_id, object_type, object_id, relation)
+          WHERE user_raw LIKE '%#%';
       `);
       await store.migrate();
       expect(await store.tuples.getVersion("t")).toBe(41);
