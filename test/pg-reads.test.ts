@@ -343,7 +343,7 @@ describe("Postgres reads stay on the reachable part of the graph", () => {
         await pg.exec(`
           BEGIN;
           DELETE FROM warded_tuples WHERE tenant_id = '${tenantId}' AND user_raw = 'user:ann';
-          UPDATE warded_tenants SET version = version + 1 WHERE tenant_id = '${tenantId}';
+          UPDATE warded_tenants SET stripe_version = stripe_version + 1 WHERE tenant_id = '${tenantId}';
           COMMIT;
         `);
       };

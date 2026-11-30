@@ -208,13 +208,15 @@ describe("warded/pg (pure-Promise Drizzle Postgres adapter)", () => {
 });
 
 describe("changelog order (#4)", () => {
-  /** Fails when a changelog row is inserted before the tenant row is locked and bumped. */
-  const REQUIRE_LOCKED_TENANT = `
+  /** Records the version of the row's own stripe, which is bumped and locked first. */
+  const NOTE_STRIPE_VERSION = `
     CREATE TABLE seen_versions (sequence bigint, version bigint);
     CREATE FUNCTION note_version() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
       INSERT INTO seen_versions
-        VALUES (NEW.sequence, (SELECT version FROM warded_tenants WHERE tenant_id = NEW.tenant_id));
+        VALUES (NEW.sequence, (
+          SELECT stripe_version FROM warded_tenants WHERE tenant_id = NEW.tenant_id AND stripe = NEW.stripe
+        ));
       RETURN NEW;
     END $$;
     CREATE TRIGGER note_version BEFORE INSERT ON warded_changelog
@@ -227,11 +229,11 @@ describe("changelog order (#4)", () => {
       (r) => Number(r.version),
     );
 
-  test("the Promise store takes sequence numbers under the tenant lock", async () => {
+  test("the Promise store takes sequence numbers under the stripe's lock", async () => {
     const pglite = new PGlite();
     const store = await PgStore.make({ pglite, migrate: true });
     try {
-      await pglite.exec(REQUIRE_LOCKED_TENANT);
+      await pglite.exec(NOTE_STRIPE_VERSION);
       await store.tuples.mutate("t", { writes: [first] });
       await store.tuples.mutate("t", { writes: [second], deletes: [first] });
       expect(await seen(pglite)).toEqual([1, 2, 2]);
@@ -247,11 +249,11 @@ describe("changelog order (#4)", () => {
     }
   });
 
-  test("the Effect store takes sequence numbers under the tenant lock", async () => {
+  test("the Effect store takes sequence numbers under the stripe's lock", async () => {
     const pglite = new PGlite();
     const program = Effect.gen(function* () {
       yield* migrateWarded();
-      yield* Effect.promise(() => pglite.exec(REQUIRE_LOCKED_TENANT));
+      yield* Effect.promise(() => pglite.exec(NOTE_STRIPE_VERSION));
       const db = yield* PgDrizzle.makeWithDefaults();
       yield* db.transaction((tx) => mutateTuplesInTx(tx, "t", { writes: [first] }));
       yield* db.transaction((tx) =>

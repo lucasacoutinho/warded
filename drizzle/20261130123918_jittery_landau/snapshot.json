@@ -1,0 +1,348 @@
+{
+  "type": "diff",
+  "version": "10",
+  "dialect": "postgres",
+  "id": "59ef1208-e32d-4c30-9c39-273db4677d60",
+  "prevIds": [
+    "83d9bb2c-1b56-4c30-959a-559c9acb9a0d"
+  ],
+  "footprints": [
+    {
+      "statementType": "rename_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "warded_tenants",
+        "version"
+      ],
+      "writes": [
+        "s|col|public.warded_tenants.version",
+        "n|col|public.warded_tenants.version",
+        "s|col|public.warded_tenants.stripe_version",
+        "n|col|public.warded_tenants.stripe_version"
+      ],
+      "reads": [
+        "n|tbl|public.warded_tenants",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "drop_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_changelog",
+        "warded_changelog_tenant_seq_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_changelog_tenant_seq_idx",
+        "n|idx|public.warded_changelog_tenant_seq_idx",
+        "e|idx|public.warded_changelog_tenant_seq_idx",
+        "n|rel|public.warded_changelog_tenant_seq_idx"
+      ],
+      "reads": [
+        "e|tbl|public.warded_changelog",
+        "n|sch|public",
+        "e|col|public.warded_changelog.tenant_id",
+        "e|col|public.warded_changelog.sequence"
+      ],
+      "sharedWrites": []
+    },
+    {
+      "statementType": "drop_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_changelog",
+        "warded_changelog_tenant_type_seq_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_changelog_tenant_type_seq_idx",
+        "n|idx|public.warded_changelog_tenant_type_seq_idx",
+        "e|idx|public.warded_changelog_tenant_type_seq_idx",
+        "n|rel|public.warded_changelog_tenant_type_seq_idx"
+      ],
+      "reads": [
+        "e|tbl|public.warded_changelog",
+        "n|sch|public",
+        "e|col|public.warded_changelog.tenant_id",
+        "e|col|public.warded_changelog.object_type",
+        "e|col|public.warded_changelog.sequence"
+      ],
+      "sharedWrites": []
+    },
+    {
+      "statementType": "drop_pk",
+      "statementTarget": [
+        "table",
+        "public",
+        "warded_tenants"
+      ],
+      "writes": [
+        "s|pk|public.warded_tenants",
+        "n|pk|public.warded_tenants",
+        "e|pk|public.warded_tenants",
+        "n|con|public.warded_tenants.warded_tenants_pkey",
+        "n|rel|public.warded_tenants_pkey"
+      ],
+      "reads": [
+        "n|tbl|public.warded_tenants",
+        "n|sch|public",
+        "e|col|public.warded_tenants.tenant_id"
+      ],
+      "sharedWrites": [
+        "e|uniqueness|public.warded_tenants.tenant_id"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "warded_changelog",
+        "stripe"
+      ],
+      "writes": [
+        "s|col|public.warded_changelog.stripe",
+        "n|col|public.warded_changelog.stripe",
+        "e|col|public.warded_changelog.stripe"
+      ],
+      "reads": [
+        "n|tbl|public.warded_changelog",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "warded_tenants",
+        "stripe"
+      ],
+      "writes": [
+        "s|col|public.warded_tenants.stripe",
+        "n|col|public.warded_tenants.stripe",
+        "e|col|public.warded_tenants.stripe"
+      ],
+      "reads": [
+        "n|tbl|public.warded_tenants",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_pk",
+      "statementTarget": [
+        "table",
+        "public",
+        "warded_tenants"
+      ],
+      "writes": [
+        "s|pk|public.warded_tenants",
+        "n|pk|public.warded_tenants",
+        "e|pk|public.warded_tenants",
+        "n|con|public.warded_tenants.warded_tenants_pk",
+        "n|rel|public.warded_tenants_pk"
+      ],
+      "reads": [
+        "n|tbl|public.warded_tenants",
+        "n|sch|public",
+        "n|col|public.warded_tenants.tenant_id",
+        "n|col|public.warded_tenants.stripe"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_changelog",
+        "warded_changelog_tenant_stripe_seq_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_changelog_tenant_stripe_seq_idx",
+        "n|idx|public.warded_changelog_tenant_stripe_seq_idx",
+        "e|idx|public.warded_changelog_tenant_stripe_seq_idx",
+        "n|rel|public.warded_changelog_tenant_stripe_seq_idx"
+      ],
+      "reads": [
+        "n|tbl|public.warded_changelog",
+        "n|sch|public",
+        "n|col|public.warded_changelog.tenant_id",
+        "n|col|public.warded_changelog.stripe",
+        "n|col|public.warded_changelog.sequence"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_changelog",
+        "warded_changelog_tenant_type_stripe_seq_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_changelog_tenant_type_stripe_seq_idx",
+        "n|idx|public.warded_changelog_tenant_type_stripe_seq_idx",
+        "e|idx|public.warded_changelog_tenant_type_stripe_seq_idx",
+        "n|rel|public.warded_changelog_tenant_type_stripe_seq_idx"
+      ],
+      "reads": [
+        "n|tbl|public.warded_changelog",
+        "n|sch|public",
+        "n|col|public.warded_changelog.tenant_id",
+        "n|col|public.warded_changelog.object_type",
+        "n|col|public.warded_changelog.stripe",
+        "n|col|public.warded_changelog.sequence"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "rename",
+      "key": "columns\u0000[\"public\",\"warded_tenants\",\"version\"]",
+      "set": {
+        "name": "stripe_version"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "warded_changelog",
+        "name": "stripe",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "warded_tenants",
+        "name": "stripe",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "0",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "warded_changelog",
+        "name": "warded_changelog_tenant_stripe_seq_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "tenant_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "stripe",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "sequence",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "warded_changelog",
+        "name": "warded_changelog_tenant_type_stripe_seq_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "tenant_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "object_type",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "stripe",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "sequence",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "warded_tenants",
+        "name": "warded_tenants_pk",
+        "columns": [
+          "tenant_id",
+          "stripe"
+        ],
+        "nameExplicit": true,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "drop",
+      "key": "indexes\u0000[\"public\",\"warded_changelog_tenant_seq_idx\"]"
+    },
+    {
+      "op": "drop",
+      "key": "indexes\u0000[\"public\",\"warded_changelog_tenant_type_seq_idx\"]"
+    },
+    {
+      "op": "drop",
+      "key": "pks\u0000[\"public\",\"warded_tenants\",\"warded_tenants_pkey\"]"
+    }
+  ]
+}

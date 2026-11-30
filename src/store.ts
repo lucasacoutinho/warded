@@ -172,6 +172,10 @@ export interface TupleStoreBackend {
     filter?: TupleFilter,
     pagination?: PaginationOptions,
   ) => Promise<{ readonly tuples: readonly Tuple[]; readonly continuationToken?: string }>;
+  /**
+   * The next page of the changelog. The token is always the position after that page, also at the
+   * end, so a reader resumes from it later. Read until `changes` is empty.
+   */
   readonly readChanges: (
     tenantId: string,
     options?: ReadChangesOptions,
@@ -375,11 +379,9 @@ export function makeMemoryTupleStore(): TupleStoreBackend {
         if (startMs !== undefined && Date.parse(c.timestamp) < startMs) return false;
         return true;
       });
-      const slice = filtered.slice(0, pageSize);
-      const last = slice[slice.length - 1];
-      return slice.length < filtered.length && last
-        ? { changes: slice, continuationToken: String(last.sequence) }
-        : { changes: slice };
+      const changes = filtered.slice(0, pageSize);
+      const position = changes.at(-1)?.sequence ?? afterSeq;
+      return { changes, ...(position > 0 ? { continuationToken: String(position) } : {}) };
     },
 
     async getVersion(tenantId) {

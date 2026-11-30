@@ -1,6 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import { fileURLToPath } from "node:url";
-import { StoreError, TupleConflictError } from "../errors.ts";
+import { StoreError, TupleConflictError, WardedValidationError } from "../errors.ts";
 import type { TupleRead, TupleReadResult } from "../store.ts";
 import {
   formatObjectRef,
@@ -11,6 +11,7 @@ import {
   type ObjectRef,
   type StoreRecord,
   type Tuple,
+  type TupleChange,
   type TupleChangeOperation,
 } from "../types.ts";
 
@@ -184,13 +185,57 @@ export const prepareWriteRowsSync = (
   return dedupedRows;
 };
 
+/** Counters a tenant's version is spread over. Raising it is safe; lowering it would hide changes. */
+export const TENANT_STRIPES = 32;
+
+/**
+ * Sum of the stripes. Each one only grows and later snapshots see every earlier commit, so two
+ * snapshots with the same sum saw the same tuples (Lean O12, `striped_equal_version_same_history`).
+ */
+export const tenantVersionSql = (tenantId: string): SQL =>
+  sql`(SELECT COALESCE(sum(stripe_version), 0)::bigint FROM warded_tenants WHERE tenant_id = ${tenantId})`;
+
+/**
+ * Bump the stripe of this connection and return it with the new version. The row lock lasts until
+ * commit. A transaction keeps its backend, so it always locks the same stripe of a tenant.
+ */
+export const bumpTenantVersionSql = (tenantId: string): SQL => sql`
+  WITH bumped AS (
+    INSERT INTO warded_tenants (tenant_id, stripe, stripe_version)
+    VALUES (${tenantId}, abs(pg_backend_pid()) % ${sql.raw(String(TENANT_STRIPES))}, 1)
+    ON CONFLICT (tenant_id, stripe)
+    DO UPDATE SET stripe_version = warded_tenants.stripe_version + 1, updated_at = now()
+    RETURNING stripe, stripe_version
+  )
+  SELECT b.stripe, (b.stripe_version + COALESCE((
+    SELECT sum(t.stripe_version) FROM warded_tenants t
+    WHERE t.tenant_id = ${tenantId} AND t.stripe <> b.stripe
+  ), 0))::bigint AS version
+  FROM bumped b`;
+
+export const decodeBumpedVersion = (
+  tenantId: string,
+  res: unknown,
+): { readonly stripe: number; readonly version: number } | StoreError => {
+  const rows = decodeExecutedRowsSync(res, "bumpTenantVersion");
+  if (rows instanceof StoreError) return rows;
+  const row = rows[0];
+  if (!row || typeof row.stripe !== "number") {
+    return new StoreError({ message: `Failed to bump consistency version for tenant '${tenantId}'` });
+  }
+  const version = decodeSafePgVersionSync(row.version, "bumpTenantVersion");
+  return version instanceof StoreError ? version : { stripe: row.stripe, version };
+};
+
 export const changelogRows = <Op extends TupleChangeOperation>(
   tenantId: string,
+  stripe: number,
   operation: Op,
   rows: readonly RawTupleRow[],
 ) =>
   rows.map((row) => ({
     tenantId,
+    stripe,
     operation,
     objectType: row.objectType,
     objectId: row.objectId,
@@ -307,7 +352,7 @@ export const tupleReadsSql = (
   const arms: SQL[] = [
     sql`SELECT
       -1 AS read_index,
-      COALESCE((SELECT version FROM warded_tenants WHERE tenant_id = ${tenantId} LIMIT 1), 0)::bigint AS version,
+      ${tenantVersionSql(tenantId)} AS version,
       ${modelExpr} AS latest_model_id,
       NULL::text AS object_type, NULL::text AS object_id, NULL::text AS relation,
       NULL::text AS user_raw, NULL::text AS condition_name, NULL::jsonb AS condition_context`,
@@ -390,6 +435,142 @@ export const tupleReadsSql = (
   return sql.join(arms, sql.raw(" UNION ALL "));
 };
 
+/** Tuple columns of a raw result row. Drivers return `jsonb` as a value or as text. */
+const decodeTupleColumns = (row: Readonly<Record<string, unknown>>): RawTupleRow | undefined => {
+  let context: unknown = row.condition_context;
+  if (typeof context === "string") {
+    try {
+      context = JSON.parse(context) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+  if (
+    typeof row.object_type !== "string" ||
+    typeof row.object_id !== "string" ||
+    typeof row.relation !== "string" ||
+    typeof row.user_raw !== "string" ||
+    (row.condition_name !== null && typeof row.condition_name !== "string") ||
+    (context !== null && (typeof context !== "object" || Array.isArray(context)))
+  ) {
+    return undefined;
+  }
+  return {
+    objectType: row.object_type,
+    objectId: row.object_id,
+    relation: row.relation,
+    userRaw: row.user_raw,
+    conditionName: row.condition_name,
+    conditionContext: context as Readonly<Record<string, unknown>> | null,
+  };
+};
+
+/* -------------------------------------------------------------------------- */
+/*  Changelog                                                                 */
+/* -------------------------------------------------------------------------- */
+
+const CHANGES_TOKEN_RE = /^\d{1,16}(?:\.\d{1,2}-\d{1,16}){0,32}$/;
+
+/**
+ * Last sequence read in each stripe. The token `120.3-145` means 145 in stripe 3 and 120 in every
+ * other one, so a plain sequence number is a token as well.
+ */
+export const parseChangesToken = (token?: string): number[] => {
+  if (token === undefined || token === "") return new Array<number>(TENANT_STRIPES).fill(0);
+  const invalid = () =>
+    new WardedValidationError({
+      code: 2000,
+      message: `Invalid continuation token '${token.slice(0, 64)}'`,
+    });
+  if (!CHANGES_TOKEN_RE.test(token)) throw invalid();
+  const [base, ...entries] = token.split(".");
+  const cursor = new Array<number>(TENANT_STRIPES).fill(Number(base));
+  for (const entry of entries) {
+    const [stripe, sequence] = entry.split("-").map(Number) as [number, number];
+    if (stripe >= TENANT_STRIPES) throw invalid();
+    cursor[stripe] = sequence;
+  }
+  if (!cursor.every(Number.isSafeInteger)) throw invalid();
+  return cursor;
+};
+
+export const formatChangesToken = (cursor: readonly number[]): string => {
+  const base = Math.min(...cursor);
+  return cursor.reduce((out, seq, stripe) => (seq > base ? `${out}.${stripe}-${seq}` : out), String(base));
+};
+
+/**
+ * The next changes after `cursor`, oldest first. Sequence order is commit order only within a
+ * stripe, so each stripe resumes from its own position. Across stripes the order still follows
+ * cause: a change made after another one committed has the larger sequence, and two changes of the
+ * same tuple never run at the same time.
+ */
+export const readChangesSql = (
+  tenantId: string,
+  cursor: readonly number[],
+  limit: number,
+  filter: { readonly type?: string | undefined; readonly startTime?: Date | undefined },
+): SQL => {
+  const conditions: SQL[] = [
+    sql`l.tenant_id = ${tenantId}`,
+    sql`l.stripe = c.stripe`,
+    sql`l.sequence > c.after`,
+  ];
+  if (filter.type !== undefined) conditions.push(sql`l.object_type = ${filter.type}`);
+  if (filter.startTime !== undefined) {
+    conditions.push(sql`l.created_at >= ${filter.startTime.toISOString()}::timestamptz`);
+  }
+  return sql`
+    SELECT l.*
+    FROM (
+      SELECT (e.ord - 1)::int AS stripe, e.after::bigint AS after
+      FROM jsonb_array_elements_text(${JSON.stringify(cursor)}::text::jsonb) WITH ORDINALITY AS e(after, ord)
+    ) c
+    CROSS JOIN LATERAL (
+      SELECT l.sequence, l.stripe, l.operation, l.object_type, l.object_id, l.relation, l.user_raw,
+        l.condition_name, l.condition_context,
+        floor(extract(epoch FROM l.created_at) * 1000)::bigint AS created_ms
+      FROM warded_changelog l
+      WHERE ${sql.join(conditions, sql.raw(" AND "))}
+      ORDER BY l.sequence
+      LIMIT ${sql.raw(String(limit))}
+    ) l
+    ORDER BY l.sequence
+    LIMIT ${sql.raw(String(limit))}`;
+};
+
+export const decodeChanges = (
+  tenantId: string,
+  cursor: readonly number[],
+  res: unknown,
+): { readonly changes: readonly TupleChange[]; readonly continuationToken?: string } | StoreError => {
+  const rows = decodeExecutedRowsSync(res, "readChanges");
+  if (rows instanceof StoreError) return rows;
+  const next = [...cursor];
+  const changes: TupleChange[] = [];
+  for (const row of rows) {
+    const raw = decodeTupleColumns(row);
+    const sequence = decodeSafePgVersionSync(row.sequence, "readChanges");
+    const createdMs = decodeSafePgVersionSync(row.created_ms, "readChanges");
+    const { operation, stripe } = row;
+    if (sequence instanceof StoreError) return sequence;
+    if (createdMs instanceof StoreError) return createdMs;
+    if (
+      raw === undefined ||
+      typeof stripe !== "number" ||
+      (operation !== "TUPLE_OPERATION_WRITE" && operation !== "TUPLE_OPERATION_DELETE")
+    ) {
+      return new StoreError({ message: `Malformed changelog row for tenant '${tenantId}'` });
+    }
+    const tuple = rowToTupleSync(tenantId, raw, HISTORICAL_CHANGELOG_READ_OPTIONS);
+    if (tuple instanceof StoreError) return tuple;
+    changes.push({ sequence, operation, tuple, timestamp: new Date(createdMs).toISOString() });
+    next[stripe] = sequence;
+  }
+  const seen = next.some((n) => n > 0);
+  return { changes, ...(seen ? { continuationToken: formatChangesToken(next) } : {}) };
+};
+
 export const decodeTupleReads = (
   tenantId: string,
   reads: readonly TupleRead[],
@@ -419,38 +600,13 @@ export const decodeTupleReads = (
       continue;
     }
     const bucket = typeof at === "number" ? tuples[at] : undefined;
-    let context: unknown = row.condition_context;
-    if (typeof context === "string") {
-      try {
-        context = JSON.parse(context) as unknown;
-      } catch (cause) {
-        return new StoreError({
-          message: `Corrupt condition_context in readTupleSets for tenant '${tenantId}'`,
-          cause,
-        });
-      }
-    }
-    if (
-      bucket === undefined ||
-      typeof row.object_type !== "string" ||
-      typeof row.object_id !== "string" ||
-      typeof row.relation !== "string" ||
-      typeof row.user_raw !== "string" ||
-      (row.condition_name !== null && typeof row.condition_name !== "string") ||
-      (context !== null && (typeof context !== "object" || Array.isArray(context)))
-    ) {
+    const raw = decodeTupleColumns(row);
+    if (bucket === undefined || raw === undefined) {
       return new StoreError({
         message: `Malformed row [${n}] in readTupleSets for tenant '${tenantId}'`,
       });
     }
-    const tuple = rowToTupleSync(tenantId, {
-      objectType: row.object_type,
-      objectId: row.object_id,
-      relation: row.relation,
-      userRaw: row.user_raw,
-      conditionName: row.condition_name,
-      conditionContext: context as Readonly<Record<string, unknown>> | null,
-    });
+    const tuple = rowToTupleSync(tenantId, raw);
     if (tuple instanceof StoreError) return tuple;
     bucket.push(tuple);
   }
