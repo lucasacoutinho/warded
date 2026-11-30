@@ -1,13 +1,17 @@
+import { sql, type SQL } from "drizzle-orm";
 import { fileURLToPath } from "node:url";
 import { StoreError, TupleConflictError } from "../errors.ts";
+import type { TupleRead, TupleReadResult } from "../store.ts";
 import {
   formatObjectRef,
   formatUserRef,
   freezeTupleImmutable,
   parseUserRef,
   type ModelRecord,
+  type ObjectRef,
   type StoreRecord,
   type Tuple,
+  type TupleChangeOperation,
 } from "../types.ts";
 
 export interface PgStoreOptions {
@@ -180,6 +184,22 @@ export const prepareWriteRowsSync = (
   return dedupedRows;
 };
 
+export const changelogRows = <Op extends TupleChangeOperation>(
+  tenantId: string,
+  operation: Op,
+  rows: readonly RawTupleRow[],
+) =>
+  rows.map((row) => ({
+    tenantId,
+    operation,
+    objectType: row.objectType,
+    objectId: row.objectId,
+    relation: row.relation,
+    userRaw: row.userRaw,
+    conditionName: row.conditionName,
+    conditionContext: row.conditionContext,
+  }));
+
 export const decodeExecutedRowsSync = (
   res: unknown,
   operation: string,
@@ -224,58 +244,6 @@ export const decodeSafePgVersionSync = (raw: unknown, operation: string): number
   });
 };
 
-export const decodeTuplesJsonAggregateSync = (
-  tenantId: string,
-  rawJson: unknown,
-): readonly Tuple[] | StoreError => {
-  let decoded: unknown = rawJson;
-  if (typeof rawJson === "string") {
-    try {
-      decoded = JSON.parse(rawJson) as unknown;
-    } catch (cause) {
-      return new StoreError({
-        message: `Corrupt tuples_json aggregate for tenant '${tenantId}'`,
-        cause,
-      });
-    }
-  }
-  if (!Array.isArray(decoded)) {
-    return new StoreError({
-      message: `Expected array in tuples_json aggregate for tenant '${tenantId}'`,
-    });
-  }
-
-  const tuples: Tuple[] = [];
-  for (let i = 0; i < decoded.length; i++) {
-    const entry = decoded[i];
-    if (
-      !Array.isArray(entry) ||
-      entry.length < 6 ||
-      typeof entry[0] !== "string" ||
-      typeof entry[1] !== "string" ||
-      typeof entry[2] !== "string" ||
-      typeof entry[3] !== "string" ||
-      (entry[4] !== null && typeof entry[4] !== "string") ||
-      (entry[5] !== null && (typeof entry[5] !== "object" || Array.isArray(entry[5])))
-    ) {
-      return new StoreError({
-        message: `Malformed tuple row [${i}] in tuples_json aggregate for tenant '${tenantId}'`,
-      });
-    }
-    const parsed = rowToTupleSync(tenantId, {
-      objectType: entry[0],
-      objectId: entry[1],
-      relation: entry[2],
-      userRaw: entry[3],
-      conditionName: entry[4],
-      conditionContext: entry[5] as Readonly<Record<string, unknown>> | null,
-    });
-    if (parsed instanceof StoreError) return parsed;
-    tuples.push(parsed);
-  }
-  return tuples;
-};
-
 export const storeRowToRecord = (row: {
   readonly id: string;
   readonly name: string;
@@ -301,3 +269,193 @@ export const modelRowToRecord = (row: {
   ...(row.dsl !== null ? { dsl: row.dsl } : {}),
   createdAt: row.createdAt.toISOString(),
 });
+
+const TUPLE_COLUMNS = sql.raw(
+  "t.object_type, t.object_id, t.relation, t.user_raw, t.condition_name, t.condition_context",
+);
+
+const USERSET_PREDICATE = sql.raw("t.user_raw LIKE '%#%'");
+
+/**
+ * Reads of one kind that go out as one plain arm each. Planning such an arm costs about half of the
+ * set form below, which pays off from the third read on.
+ */
+const MAX_PLAIN_ARMS = 2;
+
+/** SQL for the values of one read: a parameter, or a field of the row it is expanded from. */
+interface ReadValues {
+  readonly text: (position: number) => SQL;
+  readonly json: (position: number) => SQL;
+}
+
+/**
+ * One statement that answers every read, so the rows and the tenant version come from a single
+ * MVCC snapshot even at READ COMMITTED. The first row carries the version and the latest model id;
+ * each other row carries the position of the read it answers.
+ *
+ * The set form is a lateral subquery behind `OFFSET 0`. That keeps the planner on one index probe
+ * per read instead of a join order that scans the tenant.
+ */
+export const tupleReadsSql = (
+  tenantId: string,
+  reads: readonly TupleRead[],
+  includeModelId: boolean,
+): SQL => {
+  const modelExpr = includeModelId
+    ? sql`(SELECT id FROM warded_models WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1)`
+    : sql`NULL::text`;
+  const arms: SQL[] = [
+    sql`SELECT
+      -1 AS read_index,
+      COALESCE((SELECT version FROM warded_tenants WHERE tenant_id = ${tenantId} LIMIT 1), 0)::bigint AS version,
+      ${modelExpr} AS latest_model_id,
+      NULL::text AS object_type, NULL::text AS object_id, NULL::text AS relation,
+      NULL::text AS user_raw, NULL::text AS condition_name, NULL::jsonb AS condition_context`,
+  ];
+
+  /** `toRows` lists the values of one read after its position, which is value 0. */
+  const arm = <K extends TupleRead["kind"]>(
+    kind: K,
+    toRows: (read: Extract<TupleRead, { readonly kind: K }>) => readonly (readonly unknown[])[],
+    where: (values: ReadValues) => SQL,
+    limit?: SQL,
+  ): void => {
+    const rows: (readonly unknown[])[] = [];
+    for (let i = 0; i < reads.length; i++) {
+      const read = reads[i]!;
+      if (read.kind !== kind) continue;
+      for (const row of toRows(read as Extract<TupleRead, { readonly kind: K }>)) {
+        rows.push([i, ...row]);
+      }
+    }
+    if (rows.length === 0) return;
+    if (rows.length <= MAX_PLAIN_ARMS) {
+      for (const row of rows) {
+        const values: ReadValues = {
+          text: (n) => sql`${row[n]}`,
+          json: (n) => sql`${JSON.stringify(row[n])}::text::jsonb`,
+        };
+        arms.push(sql`(SELECT ${sql.raw(String(row[0]))}, NULL::bigint, NULL::text, ${TUPLE_COLUMNS}
+          FROM warded_tuples t
+          WHERE t.tenant_id = ${tenantId} AND ${where(values)} ${limit ?? sql.empty()})`);
+      }
+      return;
+    }
+    const fields: ReadValues = {
+      text: (n) => sql.raw(`(r.v->>${n})`),
+      json: (n) => sql.raw(`(r.v->${n})`),
+    };
+    arms.push(sql`SELECT (r.v->>0)::int, NULL::bigint, NULL::text, ${TUPLE_COLUMNS}
+      FROM jsonb_array_elements(${JSON.stringify(rows)}::text::jsonb) AS r(v)
+      CROSS JOIN LATERAL (
+        SELECT ${TUPLE_COLUMNS} FROM warded_tuples t
+        WHERE t.tenant_id = ${tenantId} AND ${where(fields)} ${limit ?? sql.raw("OFFSET 0")}
+      ) t`);
+  };
+
+  const onObject = (v: ReadValues) => sql`t.object_type = ${v.text(1)} AND t.object_id = ${v.text(2)}`;
+  const onRelation = (v: ReadValues) => sql`${onObject(v)} AND t.relation = ${v.text(3)}`;
+  const bucketOf = (r: { readonly object: ObjectRef; readonly relation: string }) => [
+    r.object.typeName,
+    r.object.id,
+    r.relation,
+  ];
+  const one = sql.raw("LIMIT 1");
+
+  arm(
+    "tuple",
+    (r) => [[...bucketOf(r), r.user]],
+    (v) => sql`${onRelation(v)} AND t.user_raw = ${v.text(4)}`,
+  );
+  arm("usersets", (r) => [bucketOf(r)], (v) => sql`${onRelation(v)} AND ${USERSET_PREDICATE}`);
+  arm("bucket", (r) => [bucketOf(r)], onRelation);
+  arm(
+    "user",
+    (r) => [[r.user, r.on.map((p) => [p.objectType, p.relation])]],
+    (v) => sql`t.user_raw = ${v.text(1)} AND (t.object_type, t.relation) IN (
+      SELECT p.v->>0, p.v->>1 FROM jsonb_array_elements(${v.json(2)}) AS p(v)
+    )`,
+  );
+  arm("mentions", (r) => [[r.object.typeName, r.object.id]], onObject, one);
+  arm(
+    "mentions",
+    (r) => {
+      const ref = formatObjectRef(r.object);
+      return [[ref], ...r.usersetRelations.map((relation) => [`${ref}#${relation}`])];
+    },
+    (v) => sql`t.user_raw = ${v.text(1)}`,
+    one,
+  );
+
+  return sql.join(arms, sql.raw(" UNION ALL "));
+};
+
+export const decodeTupleReads = (
+  tenantId: string,
+  reads: readonly TupleRead[],
+  res: unknown,
+): TupleReadResult | StoreError => {
+  const rows = decodeExecutedRowsSync(res, "readTupleSets");
+  if (rows instanceof StoreError) return rows;
+  const tuples: Tuple[][] = reads.map(() => []);
+  let version: number | undefined;
+  let modelId: string | undefined;
+
+  for (let n = 0; n < rows.length; n++) {
+    const row = rows[n]!;
+    const at = row.read_index;
+    if (at === -1) {
+      const decoded = decodeSafePgVersionSync(row.version, "readTupleSets");
+      if (decoded instanceof StoreError) return decoded;
+      version = decoded;
+      if (row.latest_model_id !== null && row.latest_model_id !== undefined) {
+        if (typeof row.latest_model_id !== "string") {
+          return new StoreError({
+            message: `Malformed latest_model_id in readTupleSets for tenant '${tenantId}'`,
+          });
+        }
+        modelId = row.latest_model_id;
+      }
+      continue;
+    }
+    const bucket = typeof at === "number" ? tuples[at] : undefined;
+    let context: unknown = row.condition_context;
+    if (typeof context === "string") {
+      try {
+        context = JSON.parse(context) as unknown;
+      } catch (cause) {
+        return new StoreError({
+          message: `Corrupt condition_context in readTupleSets for tenant '${tenantId}'`,
+          cause,
+        });
+      }
+    }
+    if (
+      bucket === undefined ||
+      typeof row.object_type !== "string" ||
+      typeof row.object_id !== "string" ||
+      typeof row.relation !== "string" ||
+      typeof row.user_raw !== "string" ||
+      (row.condition_name !== null && typeof row.condition_name !== "string") ||
+      (context !== null && (typeof context !== "object" || Array.isArray(context)))
+    ) {
+      return new StoreError({
+        message: `Malformed row [${n}] in readTupleSets for tenant '${tenantId}'`,
+      });
+    }
+    const tuple = rowToTupleSync(tenantId, {
+      objectType: row.object_type,
+      objectId: row.object_id,
+      relation: row.relation,
+      userRaw: row.user_raw,
+      conditionName: row.condition_name,
+      conditionContext: context as Readonly<Record<string, unknown>> | null,
+    });
+    if (tuple instanceof StoreError) return tuple;
+    bucket.push(tuple);
+  }
+  if (version === undefined) {
+    return new StoreError({ message: `readTupleSets returned no version for tenant '${tenantId}'` });
+  }
+  return { version, ...(modelId !== undefined ? { modelId } : {}), tuples };
+};

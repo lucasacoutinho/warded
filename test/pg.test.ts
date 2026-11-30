@@ -207,6 +207,107 @@ describe("warded/pg (pure-Promise Drizzle Postgres adapter)", () => {
   });
 });
 
+describe("changelog order (#4)", () => {
+  /** Fails when a changelog row is inserted before the tenant row is locked and bumped. */
+  const REQUIRE_LOCKED_TENANT = `
+    CREATE TABLE seen_versions (sequence bigint, version bigint);
+    CREATE FUNCTION note_version() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      INSERT INTO seen_versions
+        VALUES (NEW.sequence, (SELECT version FROM warded_tenants WHERE tenant_id = NEW.tenant_id));
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER note_version BEFORE INSERT ON warded_changelog
+      FOR EACH ROW EXECUTE FUNCTION note_version();
+  `;
+  const first = parseTupleForTest("user:a", "viewer", "document:d");
+  const second = parseTupleForTest("user:b", "viewer", "document:d");
+  const seen = async (pglite: PGlite) =>
+    (await pglite.query<{ version: number }>("SELECT version FROM seen_versions ORDER BY sequence")).rows.map(
+      (r) => Number(r.version),
+    );
+
+  test("the Promise store takes sequence numbers under the tenant lock", async () => {
+    const pglite = new PGlite();
+    const store = await PgStore.make({ pglite, migrate: true });
+    try {
+      await pglite.exec(REQUIRE_LOCKED_TENANT);
+      await store.tuples.mutate("t", { writes: [first] });
+      await store.tuples.mutate("t", { writes: [second], deletes: [first] });
+      expect(await seen(pglite)).toEqual([1, 2, 2]);
+      const { changes } = await store.tuples.readChanges("t");
+      expect(changes.map((c) => c.operation)).toEqual([
+        "TUPLE_OPERATION_WRITE",
+        "TUPLE_OPERATION_DELETE",
+        "TUPLE_OPERATION_WRITE",
+      ]);
+    } finally {
+      await store.dispose?.();
+      await pglite.close();
+    }
+  });
+
+  test("the Effect store takes sequence numbers under the tenant lock", async () => {
+    const pglite = new PGlite();
+    const program = Effect.gen(function* () {
+      yield* migrateWarded();
+      yield* Effect.promise(() => pglite.exec(REQUIRE_LOCKED_TENANT));
+      const db = yield* PgDrizzle.makeWithDefaults();
+      yield* db.transaction((tx) => mutateTuplesInTx(tx, "t", { writes: [first] }));
+      yield* db.transaction((tx) =>
+        mutateTuplesInTx(tx, "t", { writes: [second], deletes: [first] }),
+      );
+    });
+    await Effect.runPromise(
+      program.pipe(Effect.provide(DrizzlePostgresClient.layer(pglite)), Effect.scoped),
+    );
+    expect(await seen(pglite)).toEqual([1, 2, 2]);
+    await pglite.close();
+  });
+});
+
+describe("bounded reads under row-level security", () => {
+  test("every read path sets the tenant before it reads", async () => {
+    const pglite = new PGlite();
+    const store = await PgStore.make({ pglite, migrate: true, enforceRls: true, enableRls: true });
+    const engine = WardedRuntime.engine({ store });
+    try {
+      for (const tenantId of ["tenant_a", "tenant_b"]) {
+        await engine.writeAuthorizationModel(tenantId, DOC_MODEL);
+      }
+      await engine.write({
+        tenantId: "tenant_a",
+        writes: [
+          { user: "user:alice", relation: "owner", object: "organization:acme" },
+          { user: "organization:acme", relation: "org", object: "document:roadmap" },
+        ],
+      });
+      // PGlite connects as a superuser, which bypasses policies, so drop to a plain role.
+      await pglite.exec(`
+        CREATE ROLE plain NOSUPERUSER NOBYPASSRLS;
+        GRANT SELECT ON ALL TABLES IN SCHEMA public TO plain;
+        SET ROLE plain;
+      `);
+      const q = { user: "user:alice", relation: "viewer" };
+      for (const [tenantId, allowed] of [["tenant_a", true], ["tenant_b", false]] as const) {
+        const object = "document:roadmap";
+        const consistency = "HIGHER_CONSISTENCY" as const;
+        expect((await engine.check({ tenantId, ...q, object, consistency })).allowed).toBe(allowed);
+        const batch = await engine.batchCheck({ tenantId, checks: [{ correlationId: "a", ...q, object }] });
+        expect(batch.results.a).toMatchObject({ allowed });
+        const list = await engine.listObjects({ tenantId, ...q, type: "document" });
+        expect(list.objects.map(Tuple.formatObject)).toEqual(allowed ? [object] : []);
+        const users = await engine.listUsers({ tenantId, object, relation: "viewer", filters: ["user"] });
+        expect(users.users.map(Tuple.formatUser)).toEqual(allowed ? ["user:alice"] : []);
+      }
+    } finally {
+      await pglite.exec("RESET ROLE");
+      await engine.dispose();
+      await pglite.close();
+    }
+  });
+});
+
 describe("warded/pg/effect (Drizzle v1.0.0 RC + Effect v4 + PGlite)", () => {
   test("runs Drizzle migrations, persists conditional tuples, versioned models, changelog, assertions, pagination, and atomic rollback", async () => {
     const pglite = new PGlite();

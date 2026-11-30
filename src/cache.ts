@@ -1,5 +1,31 @@
 import { formatObjectRef, formatUserRef, type CheckOutcome, type ObjectRef, type UserRef } from "./types.ts";
 
+/**
+ * Instants, in nanoseconds, at which a cached result holds: `from <= now < until`. An earlier clock
+ * misses too, so a node whose clock lags cannot extend a grant (Lean O19).
+ */
+export interface ClockWindow {
+  readonly from: bigint;
+  readonly until?: bigint;
+}
+
+/**
+ * Cache identity of a request context. `clock` is set when one key is covered by a window instead
+ * of being part of `key`.
+ */
+export interface ContextCacheKey {
+  readonly key: string;
+  readonly clock?: { readonly param: string; readonly now: bigint };
+}
+
+export const NO_CONTEXT_KEY: ContextCacheKey = { key: "" };
+
+const inWindow = (window: ClockWindow | undefined, clock: ContextCacheKey["clock"]): boolean =>
+  window === undefined ||
+  (clock !== undefined &&
+    window.from <= clock.now &&
+    (window.until === undefined || clock.now < window.until));
+
 export interface CheckCacheEntry {
   readonly tenantId: string;
   readonly modelId: string;
@@ -10,10 +36,12 @@ export interface CheckCacheEntry {
   readonly version: number;
   readonly outcome: CheckOutcome;
   readonly allowed: boolean;
+  readonly window?: ClockWindow;
 }
 
 export interface ListObjectsCacheEntry {
   readonly version: number;
+  readonly window?: ClockWindow;
   readonly objects: readonly ObjectRef[];
 }
 
@@ -175,6 +203,7 @@ const encodeListKey = (
  *
  * A cached verdict is returned ONLY when:
  *   entry.version >= minToken && entry.version === currentStoreVersion
+ * and, for an entry with a time window, only when the request clock lies inside it.
  */
 export class CheckCache {
   private readonly byTenant = new Map<string, Map<string, CheckCacheEntry>>();
@@ -202,6 +231,7 @@ export class CheckCache {
     currentVersion: number,
     minToken = 0,
     contextKey = "",
+    clock?: ContextCacheKey["clock"],
   ): CheckCacheEntry | undefined {
     const tMap = this.byTenant.get(tenantId);
     if (!tMap) return undefined;
@@ -213,7 +243,7 @@ export class CheckCache {
       this.totalEntries--;
       return undefined;
     }
-    return entry;
+    return inWindow(entry.window, clock) ? entry : undefined;
   }
 
   putRaw(userRaw: string, objectRaw: string, entry: CheckCacheEntry, contextKey = ""): void {
@@ -249,6 +279,7 @@ export class CheckCache {
     currentVersion: number,
     minToken = 0,
     contextKey = "",
+    clock?: ContextCacheKey["clock"],
   ): readonly ObjectRef[] | undefined {
     const tMap = this.listByTenant.get(tenantId);
     if (!tMap) return undefined;
@@ -260,7 +291,7 @@ export class CheckCache {
       this.totalListEntries--;
       return undefined;
     }
-    return entry.objects;
+    return inWindow(entry.window, clock) ? entry.objects : undefined;
   }
 
   putListObjects(
@@ -273,6 +304,7 @@ export class CheckCache {
     version: number,
     objects: readonly ObjectRef[],
     contextKey = "",
+    window?: ClockWindow,
   ): void {
     let tMap = this.listByTenant.get(tenantId);
     if (!tMap) {
@@ -292,7 +324,7 @@ export class CheckCache {
         }
       }
     }
-    tMap.set(key, { version, objects });
+    tMap.set(key, { version, objects, ...(window !== undefined ? { window } : {}) });
     if (!existed) this.totalListEntries++;
   }
 

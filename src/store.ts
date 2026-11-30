@@ -49,6 +49,16 @@ export interface TupleMutationBatch {
   readonly onMissing?: "ignore" | "error";
 }
 
+export interface TupleMutationResult {
+  /** Tenant version after the batch. */
+  readonly version: number;
+  /**
+   * `false` when the batch inserted and deleted no rows, so the version did not move and every
+   * cached verdict is still valid. A store that does not report it is treated as changed.
+   */
+  readonly changed?: boolean;
+}
+
 export const DEFAULT_PAGE_SIZE = 50;
 export const MAX_PAGE_SIZE = 1000;
 
@@ -113,6 +123,39 @@ export interface CheckBootstrapResult {
   readonly tuples: readonly Tuple[];
 }
 
+/** One bounded read. Each maps to an index range, never to a scan of the tenant. */
+export type TupleRead =
+  /** The tuple of one exact user, a point lookup. */
+  | { readonly kind: "tuple"; readonly object: ObjectRef; readonly relation: string; readonly user: string }
+  /** The tuples of `(object, relation)` whose user is a userset. */
+  | { readonly kind: "usersets"; readonly object: ObjectRef; readonly relation: string }
+  /** Every tuple of `(object, relation)`. */
+  | { readonly kind: "bucket"; readonly object: ObjectRef; readonly relation: string }
+  /** The tuples of one user on the given relations, a reverse read. */
+  | {
+      readonly kind: "user";
+      readonly user: string;
+      readonly on: readonly { readonly objectType: string; readonly relation: string }[];
+    }
+  /** At least one tuple that mentions `object`, if there is any. */
+  | {
+      readonly kind: "mentions";
+      readonly object: ObjectRef;
+      /** Relations to look for as `object#relation`. */
+      readonly usersetRelations: readonly string[];
+    };
+
+export interface TupleReadResult {
+  /** Tenant version the reads were made at. */
+  readonly version: number;
+  /** Latest model id, when it was asked for and the tenant has a model. */
+  readonly modelId?: string;
+  /** Tuples found by each read, in request order. */
+  readonly tuples: readonly (readonly Tuple[])[];
+}
+
+export type TupleSetReader = (reads: readonly TupleRead[]) => Promise<TupleReadResult>;
+
 export interface StoreRegistryBackend {
   readonly createStore: (name: string, id?: string) => Promise<StoreRecord>;
   readonly getStore: (storeId: string) => Promise<StoreRecord | undefined>;
@@ -148,7 +191,7 @@ export interface TupleStoreBackend {
   readonly mutate: (
     tenantId: string,
     batch: TupleMutationBatch,
-  ) => Promise<{ readonly version: number }>;
+  ) => Promise<TupleMutationResult>;
   readonly purgeTenant: (tenantId: string) => Promise<void>;
 }
 
@@ -187,6 +230,25 @@ export interface BackendFastPath {
     tenantId: string,
     includeModelId: boolean,
   ) => Promise<{ readonly version: number; readonly modelId?: string }>;
+  /**
+   * Answer every read and the tenant version from one consistent view. Two calls that return the
+   * same version must have seen the same tuples.
+   *
+   * A store that provides both this and `withSnapshot` is never asked for a whole tenant.
+   */
+  readonly readTupleSets?: (
+    tenantId: string,
+    reads: readonly TupleRead[],
+    options?: { readonly includeModelId?: boolean },
+  ) => Promise<TupleReadResult>;
+  /**
+   * Run `use` with a reader pinned to one snapshot. `use` makes no other call to the store, so a
+   * pool with a single connection is enough.
+   */
+  readonly withSnapshot?: <A>(
+    tenantId: string,
+    use: (read: TupleSetReader) => Promise<A>,
+  ) => Promise<A>;
   readonly deleteStoreAtomic?: (storeId: string) => Promise<boolean>;
 }
 
@@ -366,20 +428,20 @@ export function makeMemoryTupleStore(): TupleStoreBackend {
               message: `Cannot write duplicate tuple (${formatUserRef(t.user)}, ${t.relation}, ${formatObjectRef(t.object)})`,
             });
           }
-        } else {
-          bucket.byKey.set(key, t);
-          bucket.index.add(t);
-          bucket.changes.push(
-            Object.freeze({
-              sequence: bucket.nextSeq++,
-              operation: "TUPLE_OPERATION_WRITE" as const,
-              tuple: t,
-              timestamp: new Date().toISOString(),
-            }),
-          );
+          return { version: bucket.version, changed: false };
         }
+        bucket.byKey.set(key, t);
+        bucket.index.add(t);
+        bucket.changes.push(
+          Object.freeze({
+            sequence: bucket.nextSeq++,
+            operation: "TUPLE_OPERATION_WRITE" as const,
+            tuple: t,
+            timestamp: new Date().toISOString(),
+          }),
+        );
         bucket.version += 1;
-        return { version: bucket.version };
+        return { version: bucket.version, changed: true };
       }
 
       if (writes.length === 0 && deletes.length === 1) {
@@ -393,20 +455,20 @@ export function makeMemoryTupleStore(): TupleStoreBackend {
               message: `Cannot delete missing tuple (${formatUserRef(t.user)}, ${t.relation}, ${formatObjectRef(t.object)})`,
             });
           }
-        } else {
-          bucket.byKey.delete(key);
-          bucket.index.remove(existing);
-          bucket.changes.push(
-            Object.freeze({
-              sequence: bucket.nextSeq++,
-              operation: "TUPLE_OPERATION_DELETE" as const,
-              tuple: existing,
-              timestamp: new Date().toISOString(),
-            }),
-          );
+          return { version: bucket.version, changed: false };
         }
+        bucket.byKey.delete(key);
+        bucket.index.remove(existing);
+        bucket.changes.push(
+          Object.freeze({
+            sequence: bucket.nextSeq++,
+            operation: "TUPLE_OPERATION_DELETE" as const,
+            tuple: existing,
+            timestamp: new Date().toISOString(),
+          }),
+        );
         bucket.version += 1;
-        return { version: bucket.version };
+        return { version: bucket.version, changed: true };
       }
 
       const toDelete: { key: string; existing: Tuple }[] = [];
@@ -452,6 +514,10 @@ export function makeMemoryTupleStore(): TupleStoreBackend {
         toWrite.push({ key, tuple: t });
       }
 
+      if (toDelete.length === 0 && toWrite.length === 0) {
+        return { version: bucket.version, changed: false };
+      }
+
       const now = new Date().toISOString();
       let seq = bucket.nextSeq;
 
@@ -485,7 +551,7 @@ export function makeMemoryTupleStore(): TupleStoreBackend {
 
       bucket.nextSeq = seq;
       bucket.version += 1;
-      return { version: bucket.version };
+      return { version: bucket.version, changed: true };
     },
 
     async purgeTenant(tenantId) {

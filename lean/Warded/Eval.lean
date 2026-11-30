@@ -237,15 +237,20 @@ structure VersionedStore where
 def VersionedStore.empty : VersionedStore :=
   { version := 0, tuples := [] }
 
+/-- Commit a candidate tuple list. A batch that changes nothing keeps the version, so cached
+    verdicts stay usable; any other batch moves to the next version. -/
+def VersionedStore.commit (s : VersionedStore) (next : List TenantTuple) : VersionedStore :=
+  if next = s.tuples then s else { version := s.version + 1, tuples := next }
+
 def VersionedStore.write (s : VersionedStore) (tenantId : String) (t : Tuple) : VersionedStore :=
-  { version := s.version + 1, tuples := writeTenant s.tuples tenantId t }
+  s.commit (writeTenant s.tuples tenantId t)
 
 def VersionedStore.delete (s : VersionedStore) (tenantId : String) (t : Tuple) : VersionedStore :=
-  { version := s.version + 1, tuples := deleteTenant s.tuples tenantId t }
+  s.commit (deleteTenant s.tuples tenantId t)
 
 def VersionedStore.mutateBatch (s : VersionedStore) (tenantId : String)
     (writes deletes : List Tuple) : VersionedStore :=
-  { version := s.version + 1, tuples := mutateBatchTenant s.tuples tenantId writes deletes }
+  s.commit (mutateBatchTenant s.tuples tenantId writes deletes)
 
 def VersionedStore.purge (s : VersionedStore) (tenantId : String) : VersionedStore :=
   { version := s.version + 1, tuples := purgeTenant s.tuples tenantId }

@@ -1,0 +1,80 @@
+{
+  "type": "diff",
+  "version": "10",
+  "dialect": "postgres",
+  "id": "83d9bb2c-1b56-4c30-959a-559c9acb9a0d",
+  "prevIds": [
+    "9e04adfc-ad5f-400f-baf1-91776fefde18"
+  ],
+  "footprints": [
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "warded_tuples",
+        "warded_tuples_userset_idx"
+      ],
+      "writes": [
+        "s|idx|public.warded_tuples_userset_idx",
+        "n|idx|public.warded_tuples_userset_idx",
+        "e|idx|public.warded_tuples_userset_idx",
+        "n|rel|public.warded_tuples_userset_idx"
+      ],
+      "reads": [
+        "n|tbl|public.warded_tuples",
+        "n|sch|public",
+        "n|col|public.warded_tuples.tenant_id",
+        "n|col|public.warded_tuples.object_type",
+        "n|col|public.warded_tuples.object_id",
+        "n|col|public.warded_tuples.relation"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "warded_tuples",
+        "name": "warded_tuples_userset_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "tenant_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "object_type",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "object_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "relation",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": "\"user_raw\" LIKE '%#%'",
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    }
+  ]
+}

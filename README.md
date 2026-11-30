@@ -172,6 +172,12 @@ await store.db.transaction(async (tx) => {
 
 Call `await store.enableRls()`, pass `enforceRls: true`, and connect as a non-superuser role (`NOBYPASSRLS`) to enforce Postgres Row-Level Security across tenants. Import the Drizzle table definitions from `@lucasacoutinho/warded/pg/schema`.
 
+Every query reads only the tuples it can reach: point lookups and usersets for a subject, whole buckets for tuplesets, and reverse lookups by user for `listObjects`. One statement fetches everything a resolution level needs and returns the tenant version with it. `check`, `batchCheck`, and `expand` start over when the version moves between two statements and finish in one `REPEATABLE READ` transaction if it keeps moving. `listObjects`, `streamListObjects`, and `listUsers` always use one such transaction, which holds a connection for its duration.
+
+The migrations add a partial index on usersets (`warded_tuples_userset_idx`). On a large existing table, create it with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` under that name before you deploy, and mark the migration as applied. Run `ANALYZE warded_tuples` after a bulk import: until Postgres has statistics for a new tenant it may scan that tenant for a bucket read.
+
+A custom store gets the same bounded reads by implementing `fastPath.readTupleSets` and `fastPath.withSnapshot`. A store without them keeps reading whole buckets for `check` and the whole tenant for everything else.
+
 ## HTTP server and client (`@lucasacoutinho/warded/http`)
 
 `@lucasacoutinho/warded/http` exposes a Web Fetch handler for OpenFGA 1.1 REST endpoints, `/openapi.json`, `/health`, NDJSON `streamed-list-objects`, constant-time pre-shared bearer keys, and Web Crypto (`crypto.subtle`) OIDC discovery and JWKS JWT verification. It has no extra dependencies.
@@ -359,7 +365,9 @@ Fixed caps keep graph resolution and CEL evaluation bounded:
 
 - **Fail-closed exclusion (`but not`).** If the subtracted branch hits a cycle, depth limit, or condition error, access is never granted.
 - **Type-restriction enforcement.** Stored tuples that violate a relation's `directRestrictions` (for example after a schema contraction) cannot grant access.
-- **No stale cache reads after revocation.** Each tenant write or delete bumps a monotonic consistency token; cached check entries are returned only when their token matches the current store version.
+- **No stale cache reads after revocation.** Each write or delete that changes the tenant bumps a monotonic consistency token; cached check entries are returned only when their token matches the current store version. A duplicate write, a missing delete, or an empty batch leaves the token and the cache alone.
+- **Time-limited grants stay cached until their deadline.** When a condition only orders one request timestamp against deadlines (`now < expires_at`, also with an added or subtracted duration), a cached verdict holds from the time it was evaluated until the first deadline it met, including deadlines under `but not`. A clock outside that window, including an earlier one, is a miss. Any other use of the timestamp (`==`, accessors, macros), or two such timestamps in one request, keeps the exact value in the cache key.
+- **One tenant, one writer at a time.** A write that changes tuples locks the tenant's row until its transaction commits, and it invalidates every cached verdict of that tenant. Writers in one tenant therefore share the throughput of one commit at a time: about 150 to 235 writes per second on a server with 5 ms commits, for any number of writers, against about 2,500 for 32 tenants. Keep transactions that write tuples short. If an app has independent domains, give each its own tenant. See [`docs/proposals/narrower-versions.md`](https://github.com/lucasacoutinho/warded/blob/main/docs/proposals/narrower-versions.md).
 - **Tuple context precedence.** When a persisted tuple condition context and a runtime request context define the same parameter name, the persisted tuple value wins.
 - **Strict CEL sandbox.** Null-prototype maps with own-property lookups, finite IEEE-754 arithmetic, exact nanosecond `bigint` timestamps and durations, 0-arg UTC-only timestamp accessors, and private symbol-branded temporal and IP values.
 
@@ -373,9 +381,9 @@ Fixed caps keep graph resolution and CEL evaluation bounded:
 
 ## Conformance and formal verification
 
-Warded's evaluation semantics, 5-valued exclusion safety, `Check`/`ListObjects`/`ListUsers` equivalence, multi-tenant non-interference, type-restriction non-escalation, indexed lookup equivalence, store purge isolation, and consistency-token cache safety are proved in Lean 4 under [`lean/Warded/`](https://github.com/lucasacoutinho/warded/tree/main/lean/Warded) (35 theorems, zero `sorry`, standard Lean axioms only; audited by [`lean/Warded/Verify.lean`](https://github.com/lucasacoutinho/warded/blob/main/lean/Warded/Verify.lean) and documented in [`docs/LDD-SPEC.md`](https://github.com/lucasacoutinho/warded/blob/main/docs/LDD-SPEC.md)).
+Warded's evaluation semantics, 5-valued exclusion safety, `Check`/`ListObjects`/`ListUsers` equivalence, multi-tenant non-interference, type-restriction non-escalation, indexed lookup equivalence, store purge isolation, consistency-token cache safety, demand-loaded evaluation, and cached time windows are proved in Lean 4 under [`lean/Warded/`](https://github.com/lucasacoutinho/warded/tree/main/lean/Warded) (47 theorems, zero `sorry`, standard Lean axioms only; audited by [`lean/Warded/Verify.lean`](https://github.com/lucasacoutinho/warded/blob/main/lean/Warded/Verify.lean) and documented in [`docs/LDD-SPEC.md`](https://github.com/lucasacoutinho/warded/blob/main/docs/LDD-SPEC.md)).
 
-The TypeScript suite runs 226 tests across 12 files, including all 153 official OpenFGA 1.1 graph conformance suites, all 34 official ABAC/CEL conformance suites, differential tests comparing the TypeScript evaluator against the compiled Lean 4 `warded-oracle` binary, PGlite + Postgres RLS tests, Web Crypto OIDC/JWKS HTTP tests, Better Auth E2E tests, MCP authorization and server tests, and a static audit confirming zero `effect` imports outside `/effect` subpaths.
+The TypeScript suite runs 245 tests across 15 files, including all 153 official OpenFGA 1.1 graph conformance suites, all 34 official ABAC/CEL conformance suites, differential tests comparing the TypeScript evaluator against the compiled Lean 4 `warded-oracle` binary, parity tests that run the same fixtures through both engines on memory, Postgres, and custom stores, PGlite + Postgres RLS tests, Web Crypto OIDC/JWKS HTTP tests, Better Auth E2E tests, MCP authorization and server tests, and a static audit confirming zero `effect` imports outside `/effect` subpaths.
 
 ## Development
 
@@ -383,9 +391,10 @@ The TypeScript suite runs 226 tests across 12 files, including all 153 official 
 pnpm install
 pnpm typecheck    # tsgo across src/ and test/
 pnpm build        # dist/
-pnpm test         # 226 tests (conformance, Lean oracle, PGlite + RLS, HTTP, Better Auth, MCP, CLI)
+pnpm test         # 245 tests (conformance, Lean oracle, PGlite + RLS, HTTP, Better Auth, MCP, CLI)
 pnpm lean:verify  # rebuild Lean proofs and audit axioms
 pnpm bench        # microbenchmarks (memory + PGlite)
+WARDED_BENCH_PG_URL=postgres://... node scripts/bench-pg-writes.mts  # concurrent writers on a real server
 ```
 
 A full collaborative Notes example using Alchemy, Effect v4, Better Auth organizations, Foldkit, and Warded lives in [`examples/cloudflare-domain-better-auth`](https://github.com/lucasacoutinho/warded/tree/main/examples/cloudflare-domain-better-auth).

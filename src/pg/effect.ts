@@ -28,7 +28,14 @@ import {
   type WardedBackendFastPathShape,
 } from "../effect/index.ts";
 import { StoreError, TupleConflictError, WardedValidationError } from "../errors.ts";
-import { generateModelId, generateStoreId, type TupleMutationBatch } from "../store.ts";
+import {
+  generateModelId,
+  generateStoreId,
+  type TupleMutationBatch,
+  type TupleMutationResult,
+  type TupleRead,
+  type TupleReadResult,
+} from "../store.ts";
 import { formatObjectRef, formatUserRef, type TupleChange } from "../types.ts";
 import {
   wardedAssertions,
@@ -39,9 +46,10 @@ import {
   wardedTuples,
 } from "./schema.ts";
 import {
+  changelogRows,
   decodeExecutedRowsSync,
   decodeSafePgVersionSync,
-  decodeTuplesJsonAggregateSync,
+  decodeTupleReads,
   DEFAULT_MIGRATIONS_FOLDER,
   HISTORICAL_CHANGELOG_READ_OPTIONS,
   modelRowToRecord,
@@ -49,9 +57,11 @@ import {
   rowsToTuplesSync,
   rowToTupleSync,
   storeRowToRecord,
+  tupleReadsSql,
   WARDED_RLS_SPECS,
   WARDED_RLS_STATEMENTS,
   type PgStoreOptions,
+  type RawTupleRow,
 } from "./shared.ts";
 
 export type PgClientService = DrizzlePostgresClient.DrizzlePostgresClient;
@@ -139,7 +149,7 @@ export const mutateTuplesInTx = (
   tx: EffectPostgresTransaction<any>,
   tenantId: string,
   batch: TupleMutationBatch,
-): Effect.Effect<{ readonly version: number }, StoreError | TupleConflictError> =>
+): Effect.Effect<TupleMutationResult, StoreError | TupleConflictError> =>
   Effect.gen(function* () {
     const onDuplicate = batch.onDuplicate ?? "ignore";
     const onMissing = batch.onMissing ?? "ignore";
@@ -151,16 +161,7 @@ export const mutateTuplesInTx = (
       return yield* Effect.fail(preparedWrites);
     }
 
-    const deletedChangelogRows: {
-      tenantId: string;
-      operation: "TUPLE_OPERATION_DELETE";
-      objectType: string;
-      objectId: string;
-      relation: string;
-      userRaw: string;
-      conditionName: string | null;
-      conditionContext: Readonly<Record<string, unknown>> | null;
-    }[] = [];
+    const deletedRows: RawTupleRow[] = [];
 
     for (const t of batch.deletes ?? []) {
       const deleted = yield* tx
@@ -195,25 +196,12 @@ export const mutateTuplesInTx = (
         continue;
       }
 
-      const row = deleted[0]!;
-      deletedChangelogRows.push({
-        tenantId,
-        operation: "TUPLE_OPERATION_DELETE",
-        objectType: row.objectType,
-        objectId: row.objectId,
-        relation: row.relation,
-        userRaw: row.userRaw,
-        conditionName: row.conditionName,
-        conditionContext: row.conditionContext,
-      });
+      deletedRows.push(deleted[0]!);
     }
 
-    if (deletedChangelogRows.length > 0) {
-      yield* tx.insert(wardedChangelog).values(deletedChangelogRows);
-    }
-
+    let insertedRows: readonly RawTupleRow[] = [];
     if (preparedWrites.length > 0) {
-      const inserted = yield* tx
+      insertedRows = yield* tx
         .insert(wardedTuples)
         .values(preparedWrites)
         .onConflictDoNothing()
@@ -226,7 +214,7 @@ export const mutateTuplesInTx = (
           conditionContext: wardedTuples.conditionContext,
         });
 
-      if (onDuplicate === "error" && inserted.length < preparedWrites.length) {
+      if (onDuplicate === "error" && insertedRows.length < preparedWrites.length) {
         return yield* Effect.fail(
           new TupleConflictError({
             kind: "duplicate",
@@ -234,23 +222,17 @@ export const mutateTuplesInTx = (
           }),
         );
       }
-
-      if (inserted.length > 0) {
-        yield* tx.insert(wardedChangelog).values(
-          inserted.map((row) => ({
-            tenantId,
-            operation: "TUPLE_OPERATION_WRITE" as const,
-            objectType: row.objectType,
-            objectId: row.objectId,
-            relation: row.relation,
-            userRaw: row.userRaw,
-            conditionName: row.conditionName,
-            conditionContext: row.conditionContext,
-          })),
-        );
-      }
     }
 
+    if (deletedRows.length === 0 && insertedRows.length === 0) {
+      const current = yield* tx
+        .select({ version: wardedTenants.version })
+        .from(wardedTenants)
+        .where(eq(wardedTenants.tenantId, tenantId));
+      return { version: current[0]?.version ?? 0, changed: false };
+    }
+
+    // Lock the tenant row before the changelog inserts; see `mutateTuplesInTx` in `./store.ts`.
     const rows = yield* tx
       .insert(wardedTenants)
       .values({ tenantId, version: 1 })
@@ -269,7 +251,13 @@ export const mutateTuplesInTx = (
         new StoreError({ message: `Failed to bump consistency version for tenant '${tenantId}'` }),
       );
     }
-    return { version: nextVersion };
+
+    const logRows = [
+      ...changelogRows(tenantId, "TUPLE_OPERATION_DELETE", deletedRows),
+      ...changelogRows(tenantId, "TUPLE_OPERATION_WRITE", insertedRows),
+    ];
+    yield* tx.insert(wardedChangelog).values(logRows);
+    return { version: nextVersion, changed: true };
   }).pipe(
     Effect.mapError((err) =>
       err instanceof StoreError || err instanceof TupleConflictError
@@ -772,6 +760,20 @@ export const makePgAssertionsStore = (
   };
 };
 
+const readTupleSets = (
+  q: PgQueryable,
+  tenantId: string,
+  reads: readonly TupleRead[],
+  includeModelId: boolean,
+): Effect.Effect<TupleReadResult, StoreError> =>
+  q.execute(tupleReadsSql(tenantId, reads, includeModelId)).pipe(
+    Effect.mapError(toStoreError(`Failed to read tuples for tenant '${tenantId}'`)),
+    Effect.flatMap((res) => {
+      const decoded = decodeTupleReads(tenantId, reads, res);
+      return decoded instanceof StoreError ? Effect.fail(decoded) : Effect.succeed(decoded);
+    }),
+  );
+
 export const makePgBackendFastPath = (
   db: EffectPostgresDatabase<any>,
   options?: PgStoreOptions,
@@ -779,69 +781,25 @@ export const makePgBackendFastPath = (
   const enforceRls = options?.enforceRls ?? false;
 
   return {
-    readCheckBootstrap: (tenantId, object, relation, modelId) =>
-      runTenantScoped(
-        db,
-        tenantId,
-        enforceRls,
-        `Failed to bootstrap check (${formatObjectRef(object)}#${relation}) for tenant '${tenantId}'`,
-        (q) => {
-          const modelExpr =
-            modelId === undefined
-              ? sql`(SELECT id FROM warded_models WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1)`
-              : sql`NULL::text`;
-          return q
-            .execute(
-              sql`SELECT
-                COALESCE((SELECT version FROM warded_tenants WHERE tenant_id = ${tenantId} LIMIT 1), 0)::bigint AS version,
-                ${modelExpr} AS latest_model_id,
-                COALESCE(
-                  (SELECT json_agg(json_build_array(object_type, object_id, relation, user_raw, condition_name, condition_context))
-                   FROM warded_tuples
-                   WHERE tenant_id = ${tenantId}
-                     AND object_type = ${object.typeName}
-                     AND object_id = ${object.id}
-                     AND relation = ${relation}),
-                  '[]'::json
-                ) AS tuples_json`,
-            )
-            .pipe(
-              Effect.flatMap((res) =>
-                Effect.gen(function* () {
-                  const rows = decodeExecutedRowsSync(res, "readCheckBootstrap");
-                  if (rows instanceof StoreError) return yield* Effect.fail(rows);
-                  const row = rows[0];
-                  if (!row) {
-                    return yield* Effect.fail(
-                      new StoreError({
-                        message: `readCheckBootstrap returned no rows for tenant '${tenantId}'`,
-                      }),
-                    );
-                  }
-                  const version = decodeSafePgVersionSync(row.version, "readCheckBootstrap");
-                  if (version instanceof StoreError) return yield* Effect.fail(version);
-                  const latestModelId =
-                    row.latest_model_id === null || row.latest_model_id === undefined
-                      ? undefined
-                      : typeof row.latest_model_id === "string"
-                        ? row.latest_model_id
-                        : yield* Effect.fail(
-                            new StoreError({
-                              message: `Malformed latest_model_id in readCheckBootstrap for tenant '${tenantId}'`,
-                            }),
-                          );
-                  const tuples = decodeTuplesJsonAggregateSync(tenantId, row.tuples_json);
-                  if (tuples instanceof StoreError) return yield* Effect.fail(tuples);
-                  return {
-                    version,
-                    ...(latestModelId !== undefined ? { modelId: latestModelId } : {}),
-                    tuples,
-                  };
-                }),
-              ),
-            );
-        },
+    readTupleSets: (tenantId, reads, readOptions) =>
+      runTenantScoped(db, tenantId, enforceRls, `Failed to read tuples for tenant '${tenantId}'`, (q) =>
+        readTupleSets(q, tenantId, reads, readOptions?.includeModelId ?? false),
       ),
+
+    // What `use` fails with is the caller's own error, so it leaves the transaction as a value.
+    withSnapshot: (tenantId, use) =>
+      db
+        .transaction((tx) =>
+          Effect.gen(function* () {
+            yield* tx.execute(sql.raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"));
+            if (enforceRls) yield* setTransactionTenantContext(tx, tenantId);
+            return yield* Effect.exit(use((reads) => readTupleSets(tx, tenantId, reads, false)));
+          }),
+        )
+        .pipe(
+          Effect.mapError(toStoreError(`Failed to read a snapshot of tenant '${tenantId}'`)),
+          Effect.flatMap((exit) => exit),
+        ),
 
     readVersionAndLatestModelId: (tenantId, includeModelId) =>
       runTenantScoped(

@@ -1,4 +1,9 @@
-import { alwaysSatisfiedCondEval, createConditionEvaluator } from "./cel.ts";
+import {
+  alwaysSatisfiedCondEval,
+  createConditionEvaluator,
+  getClockParams,
+  type ClockTracker,
+} from "./cel.ts";
 import { AbortedError, ResolutionTooComplexError, WardedValidationError } from "./errors.ts";
 import {
   formatObjectRef,
@@ -98,6 +103,9 @@ interface ReverseTargetPlan {
   readonly cone: ReadonlySet<CompiledRelation>;
   readonly computedOnlyToTarget: ReadonlySet<CompiledRelation>;
   readonly ttuTargetEdgesByRel: ReadonlyMap<string, readonly { readonly ownerType: string; readonly tupleset: string; readonly ownerRel: string; readonly ownerCompiled: CompiledRelation }[]>;
+  /** Reverse-read scopes, by restriction shape (seeds) and by `type#relation` (TTU parents). */
+  readonly seedScopes: Map<string, ReverseScope>;
+  readonly ttuScopes: Map<string, ReverseScope>;
 }
 
 export interface CompiledModel {
@@ -129,7 +137,7 @@ const userRestrictionKey = (u: UserRef, condName?: string): string => {
   return `u:${u.object.typeName}#${u.relation}\0${cond}`;
 };
 
-const userRestrictionShapeKey = (u: UserRef): string => {
+export const userRestrictionShapeKey = (u: UserRef): string => {
   if (u.kind === "direct") return `d:${u.ref.typeName}`;
   if (u.kind === "wildcard") return `w:${u.typeName}`;
   return `u:${u.object.typeName}#${u.relation}`;
@@ -580,7 +588,8 @@ export const isValidTtuTarget = (
 
 const BUCKET_INDEX_THRESHOLD = 4;
 
-interface ObjectRelationBucket {
+/** @internal */
+export interface ObjectRelationBucket {
   readonly all: Tuple[];
   byExactUser: Map<string, Tuple | Tuple[]> | undefined;
   wildcardsByType: Map<string, Tuple | Tuple[]> | undefined;
@@ -717,22 +726,88 @@ const resolveInternalIndex = (index: ReadonlyTupleIndex): TupleIndex | undefined
   return INTERNAL_INDEX_MAP.get(index);
 };
 
-const lookupInternalBucket = (
-  index: ReadonlyTupleIndex,
-  o: ObjectRef,
-  r: string,
-): ObjectRelationBucket | undefined => {
-  const buckets = READONLY_INDEX_BUCKETS.get(index);
-  if (buckets) {
-    return buckets.get(`${o.typeName}:${o.id}#${r}`);
-  }
-  const tuples = index.getTuples(o, r);
+/** @internal */
+export const bucketFromTuples = (tuples: readonly Tuple[]): ObjectRelationBucket | undefined => {
   if (tuples.length === 0) return undefined;
   const bucket = createBucket();
   for (let i = 0; i < tuples.length; i++) {
     addTupleToBucket(bucket, tuples[i]!);
   }
   return bucket;
+};
+
+/** The `(objectType, relation)` pairs a reverse read by user is limited to. */
+export interface ReverseScope {
+  readonly key: string;
+  readonly pairs: readonly { readonly objectType: string; readonly relation: string }[];
+}
+
+/**
+ * Index that holds only part of a tenant. A lookup it cannot answer returns nothing and is recorded
+ * as a pending read, so a result is valid only when no read is pending after the evaluation
+ * (Lean O18, `evalPartial_sound`).
+ *
+ * @internal
+ */
+export abstract class LazyTupleIndex implements ReadonlyTupleIndex {
+  readonly size = 0;
+  /** Tuples that can match subject `u` on `(o, r)`, plus the usersets. Never valid for a tupleset. */
+  abstract directBucket(o: ObjectRef, r: string, u: UserRef): ObjectRelationBucket | undefined;
+  /** Every tuple of `(o, r)`. */
+  abstract wholeBucket(o: ObjectRef, r: string): ObjectRelationBucket | undefined;
+  abstract getTuples(o: ObjectRef, r: string): readonly Tuple[];
+  abstract tuplesOfUser(uKey: string, scope: ReverseScope): readonly Tuple[];
+  /** Whether a stored tuple of the tenant mentions `ref`. */
+  abstract objectExists(ref: ObjectRef): boolean;
+  /** Whether a tuple read so far mentions `ref`. */
+  abstract hasObject(ref: ObjectRef): boolean;
+  abstract readonly pendingCount: number;
+  /** Stop the current evaluation early when a read is pending. */
+  abstract checkpoint(): void;
+  getByUserKey(): readonly Tuple[] {
+    return EMPTY_TUPLES;
+  }
+  getObjectsOfType(): readonly ObjectRef[] {
+    return [];
+  }
+}
+
+/** Bucket for the direct (`this`) part of a relation, as seen by subject `u`. */
+const lookupDirectBucket = (
+  index: ReadonlyTupleIndex,
+  o: ObjectRef,
+  r: string,
+  u: UserRef,
+): ObjectRelationBucket | undefined => {
+  const buckets = READONLY_INDEX_BUCKETS.get(index);
+  if (buckets) return buckets.get(`${o.typeName}:${o.id}#${r}`);
+  return index instanceof LazyTupleIndex
+    ? index.directBucket(o, r, u)
+    : bucketFromTuples(index.getTuples(o, r));
+};
+
+/** Whole bucket, used for tuplesets: filtering one by subject would lose parents. */
+const lookupWholeBucket = (
+  index: ReadonlyTupleIndex,
+  o: ObjectRef,
+  r: string,
+): ObjectRelationBucket | undefined => {
+  const buckets = READONLY_INDEX_BUCKETS.get(index);
+  if (buckets) return buckets.get(`${o.typeName}:${o.id}#${r}`);
+  return index instanceof LazyTupleIndex
+    ? index.wholeBucket(o, r)
+    : bucketFromTuples(index.getTuples(o, r));
+};
+
+/**
+ * A side that is waiting for reads looks denied. Evaluating the other side anyway lets both sides'
+ * reads go out together; the outcome of such a run is discarded.
+ */
+const pendingReads = (index: ReadonlyTupleIndex): number =>
+  index instanceof LazyTupleIndex ? index.pendingCount : 0;
+
+const checkpointReads = (index: ReadonlyTupleIndex): void => {
+  if (index instanceof LazyTupleIndex) index.checkpoint();
 };
 
 const buildForwardTupleIndex = (ts: readonly Tuple[]): ReadonlyTupleIndex => {
@@ -921,63 +996,105 @@ const getConditionParamKeys = (condDef: ConditionDef): readonly string[] => {
   return keys;
 };
 
+/** Request context keys a verdict can depend on. */
+export interface ContextPlan {
+  readonly keys: readonly string[];
+  /**
+   * Keys that every reachable condition only orders against a deadline, so a cached verdict can
+   * carry a validity window instead of the exact value.
+   */
+  readonly clockKeys: readonly string[];
+}
+
+const EMPTY_CONTEXT_PLAN: ContextPlan = { keys: EMPTY_STRING_LIST, clockKeys: EMPTY_STRING_LIST };
+const conditionPlanCache = new WeakMap<ConditionDef, ContextPlan>();
+const relationPlanCache = new WeakMap<CompiledRelation, ContextPlan>();
+
+const makeContextPlan = (keys: readonly string[], conds: readonly ConditionDef[]): ContextPlan => {
+  if (keys.length === 0) return EMPTY_CONTEXT_PLAN;
+  const clockKeys = keys.filter((k) =>
+    conds.every((c) => !Object.hasOwn(c.parameters, k) || getClockParams(c).has(k)),
+  );
+  return { keys, clockKeys };
+};
+
+const findConditionDefs = (model: AuthModel, names: readonly string[]): ConditionDef[] => {
+  const out: ConditionDef[] = [];
+  for (let i = 0; i < names.length; i++) {
+    const def =
+      model.conditions && Object.hasOwn(model.conditions, names[i]!)
+        ? model.conditions[names[i]!]
+        : undefined;
+    if (def) out.push(def);
+  }
+  return out;
+};
+
 /**
- * Resolve the exact set of runtime context keys that can actually be read when
- * evaluating `(objectType, relation)` against `index` (with no contextual tuples).
- * Returns `undefined` when an inline `$expression` condition is active (dynamic keys)
- * or when `(objectType, relation)` is not defined in `model`.
+ * Resolve the runtime context keys that can be read when evaluating `(objectType, relation)`
+ * against `index` (with no contextual tuples). Returns `undefined` when an inline `$expression`
+ * condition is active (dynamic keys) or when `(objectType, relation)` is not defined in `model`.
  */
+export const getActiveContextPlan = (
+  model: AuthModel,
+  index: ReadonlyTupleIndex | undefined,
+  objectType: string,
+  relation: string,
+): ContextPlan | undefined => {
+  const cm = compileModel(model);
+  const rel = getCompiledRelation(cm, objectType, relation);
+  if (!rel) return undefined;
+  if (!rel.hasConditions) return EMPTY_CONTEXT_PLAN;
+
+  const fullPlan = (): ContextPlan => {
+    let plan = relationPlanCache.get(rel);
+    if (!plan) {
+      plan = makeContextPlan(
+        rel.reachableContextKeys,
+        findConditionDefs(model, rel.reachableConditionNames),
+      );
+      relationPlanCache.set(rel, plan);
+    }
+    return plan;
+  };
+
+  const internal = index ? resolveInternalIndex(index) : undefined;
+  if (!internal) return rel.hasDynamicConditions ? undefined : fullPlan();
+  if (internal.activeConditionTypeCount === 0) return EMPTY_CONTEXT_PLAN;
+
+  const condNames = rel.reachableConditionNames;
+  const active: string[] = [];
+  for (let i = 0; i < condNames.length; i++) {
+    const cn = condNames[i]!;
+    if (!internal.hasCondition(cn)) continue;
+    if (cn === "$expression") return undefined;
+    active.push(cn);
+  }
+  if (active.length === 0) return EMPTY_CONTEXT_PLAN;
+  if (active.length === condNames.length && !rel.hasDynamicConditions) return fullPlan();
+
+  const defs = findConditionDefs(model, active);
+  if (defs.length === 0) return EMPTY_CONTEXT_PLAN;
+  if (defs.length === 1) {
+    const def = defs[0]!;
+    let plan = conditionPlanCache.get(def);
+    if (!plan) {
+      plan = makeContextPlan(getConditionParamKeys(def), defs);
+      conditionPlanCache.set(def, plan);
+    }
+    return plan;
+  }
+  const keySet = new Set<string>();
+  for (const def of defs) for (const k of getConditionParamKeys(def)) keySet.add(k);
+  return makeContextPlan(Array.from(keySet).sort(), defs);
+};
+
 export const getActiveReachableContextKeys = (
   model: AuthModel,
   index: ReadonlyTupleIndex | undefined,
   objectType: string,
   relation: string,
-): readonly string[] | undefined => {
-  const cm = compileModel(model);
-  const rel = getCompiledRelation(cm, objectType, relation);
-  if (!rel) return undefined;
-  if (!rel.hasConditions) return EMPTY_STRING_LIST;
-
-  const internal = index ? resolveInternalIndex(index) : undefined;
-  if (!internal) {
-    return rel.hasDynamicConditions ? undefined : rel.reachableContextKeys;
-  }
-  if (internal.activeConditionTypeCount === 0) return EMPTY_STRING_LIST;
-
-  const condNames = rel.reachableConditionNames;
-  let activeCount = 0;
-  let singleActiveName: string | undefined;
-  for (let i = 0; i < condNames.length; i++) {
-    const cn = condNames[i]!;
-    if (!internal.hasCondition(cn)) continue;
-    if (cn === "$expression") return undefined;
-    activeCount++;
-    singleActiveName = cn;
-  }
-  if (activeCount === 0) return EMPTY_STRING_LIST;
-  if (activeCount === condNames.length && !rel.hasDynamicConditions) {
-    return rel.reachableContextKeys;
-  }
-  if (activeCount === 1) {
-    const condDef =
-      model.conditions && Object.hasOwn(model.conditions, singleActiveName!)
-        ? model.conditions[singleActiveName!]
-        : undefined;
-    return condDef ? getConditionParamKeys(condDef) : EMPTY_STRING_LIST;
-  }
-  const keySet = new Set<string>();
-  for (let i = 0; i < condNames.length; i++) {
-    const cn = condNames[i]!;
-    if (!internal.hasCondition(cn)) continue;
-    const condDef =
-      model.conditions && Object.hasOwn(model.conditions, cn) ? model.conditions[cn] : undefined;
-    if (condDef) {
-      const ks = getConditionParamKeys(condDef);
-      for (let j = 0; j < ks.length; j++) keySet.add(ks[j]!);
-    }
-  }
-  return keySet.size === 0 ? EMPTY_STRING_LIST : Array.from(keySet).sort();
-};
+): readonly string[] | undefined => getActiveContextPlan(model, index, objectType, relation)?.keys;
 
 export const EMPTY_TUPLES: readonly Tuple[] = [];
 
@@ -1250,8 +1367,8 @@ const evalExprFast = (
 ): CheckOutcome => {
   switch (e.kind) {
     case "this": {
-      const b1 = lookupInternalBucket(index, o, r);
-      const b2 = ctxIndex ? lookupInternalBucket(ctxIndex, o, r) : undefined;
+      const b1 = lookupDirectBucket(index, o, r, u);
+      const b2 = ctxIndex ? lookupDirectBucket(ctxIndex, o, r, u) : undefined;
       let acc = evalDirectFromBucket(rel, ce, u, getUKey, b1);
       if (acc === "allowed") return "allowed";
       if (b2) {
@@ -1274,8 +1391,8 @@ const evalExprFast = (
     case "ttu": {
       const tsRel = getCompiledRelation(cm, o.typeName, e.tupleset);
       if (!tsRel) return "denied";
-      const b1 = lookupInternalBucket(index, o, e.tupleset);
-      const b2 = ctxIndex ? lookupInternalBucket(ctxIndex, o, e.tupleset) : undefined;
+      const b1 = lookupWholeBucket(index, o, e.tupleset);
+      const b2 = ctxIndex ? lookupWholeBucket(ctxIndex, o, e.tupleset) : undefined;
       if (!b1 && !b2) return "denied";
       const nextFuel = remFuel - 1;
       const step = (oNext: ObjectRef, rNext: string) => walk(nextFuel, oNext, rNext);
@@ -1293,14 +1410,16 @@ const evalExprFast = (
       return outcomeOr(lhs, rhs);
     }
     case "intersection": {
+      const pending = pendingReads(index);
       const lhs = evalExprFast(cm, index, ctxIndex, ce, u, getUKey, o, r, rel, remFuel, walk, e.lhs);
-      if (lhs === "denied") return "denied";
+      if (lhs === "denied" && pendingReads(index) === pending) return "denied";
       const rhs = evalExprFast(cm, index, ctxIndex, ce, u, getUKey, o, r, rel, remFuel, walk, e.rhs);
       return outcomeAnd(lhs, rhs);
     }
     case "exclusion": {
+      const pending = pendingReads(index);
       const base = evalExprFast(cm, index, ctxIndex, ce, u, getUKey, o, r, rel, remFuel, walk, e.base);
-      if (base === "denied") return "denied";
+      if (base === "denied" && pendingReads(index) === pending) return "denied";
       const sub = evalExprFast(cm, index, ctxIndex, ce, u, getUKey, o, r, rel, remFuel, walk, e.subtract);
       return outcomeExclude(base, sub);
     }
@@ -1340,8 +1459,8 @@ const evalCheckCompiled = (
     }
 
     if (rootRel.def.rewrite.kind === "this") {
-      const b1 = lookupInternalBucket(index, o, r);
-      const b2 = ctxIndex ? lookupInternalBucket(ctxIndex, o, r) : undefined;
+      const b1 = lookupDirectBucket(index, o, r, u);
+      const b2 = ctxIndex ? lookupDirectBucket(ctxIndex, o, r, u) : undefined;
       let acc = evalDirectFromBucket(rootRel, ce, u, getUKey, b1);
       if (acc !== "allowed" && b2) {
         acc = outcomeOr(acc, evalDirectFromBucket(rootRel, ce, u, getUKey, b2));
@@ -1452,8 +1571,8 @@ const evalCheckCompiled = (
   const rootKey = sharedMemo && rootAcyclic ? `${o.typeName}:${o.id}#${r}` : undefined;
 
   if (rootRel!.def.rewrite.kind === "this") {
-    const b1 = lookupInternalBucket(index, o, r);
-    const b2 = ctxIndex ? lookupInternalBucket(ctxIndex, o, r) : undefined;
+    const b1 = lookupDirectBucket(index, o, r, u);
+    const b2 = ctxIndex ? lookupDirectBucket(ctxIndex, o, r, u) : undefined;
     let acc = evalDirectFromBucket(rootRel!, ce, u, getUKey, b1);
     if (acc !== "allowed" && b2) {
       acc = outcomeOr(acc, evalDirectFromBucket(rootRel!, ce, u, getUKey, b2));
@@ -1943,9 +2062,60 @@ const getReverseTargetPlan = (
     if (filtered) ttuTargetEdgesByRel.set(relName, filtered);
   }
 
-  const plan: ReverseTargetPlan = { cone, computedOnlyToTarget, ttuTargetEdgesByRel };
+  const plan: ReverseTargetPlan = {
+    cone,
+    computedOnlyToTarget,
+    ttuTargetEdgesByRel,
+    seedScopes: new Map(),
+    ttuScopes: new Map(),
+  };
   cm.reverseTargetPlans.set(planKey, plan);
   return plan;
+};
+
+const makeReverseScope = (pairs: ReverseScope["pairs"]): ReverseScope => ({
+  key: pairs.map((p) => `${p.objectType}#${p.relation}`).join(","),
+  pairs,
+});
+
+const seedScopeFor = (cm: CompiledModel, plan: ReverseTargetPlan, shape: string): ReverseScope => {
+  let scope = plan.seedScopes.get(shape);
+  if (!scope) {
+    const pairs: { objectType: string; relation: string }[] = [];
+    for (const [objectType, rels] of cm.relations) {
+      for (const [relation, rel] of rels) {
+        if (plan.cone.has(rel) && rel.allowedShapes.has(shape)) pairs.push({ objectType, relation });
+      }
+    }
+    scope = makeReverseScope(pairs);
+    plan.seedScopes.set(shape, scope);
+  }
+  return scope;
+};
+
+const ttuScopeFor = (
+  cm: CompiledModel,
+  plan: ReverseTargetPlan,
+  parentType: string,
+  parentRel: string,
+): ReverseScope => {
+  const key = `${parentType}#${parentRel}`;
+  let scope = plan.ttuScopes.get(key);
+  if (!scope) {
+    const pairs = new Map<string, { objectType: string; relation: string }>();
+    for (const edge of plan.ttuTargetEdgesByRel.get(parentRel) ?? []) {
+      const tsRel = getCompiledRelation(cm, edge.ownerType, edge.tupleset);
+      if (tsRel?.allowedShapes.has(`d:${parentType}`)) {
+        pairs.set(`${edge.ownerType}#${edge.tupleset}`, {
+          objectType: edge.ownerType,
+          relation: edge.tupleset,
+        });
+      }
+    }
+    scope = makeReverseScope([...pairs.values()]);
+    plan.ttuScopes.set(key, scope);
+  }
+  return scope;
 };
 
 export const collectReverseReachableObjects = (
@@ -1995,6 +2165,7 @@ export const collectReverseReachableObjects = (
   const visitUserTuples = (
     idx: ReadonlyTupleIndex,
     uKey: string,
+    getScope: () => ReverseScope,
     fn: (t: Tuple) => void,
   ): void => {
     if (idx instanceof TupleIndex) {
@@ -2007,7 +2178,8 @@ export const collectReverseReachableObjects = (
       }
       return;
     }
-    const list = idx.getByUserKey(uKey);
+    const list =
+      idx instanceof LazyTupleIndex ? idx.tuplesOfUser(uKey, getScope()) : idx.getByUserKey(uKey);
     for (let i = 0; i < list.length; i++) fn(list[i]!);
   };
 
@@ -2018,16 +2190,22 @@ export const collectReverseReachableObjects = (
     }
   };
 
-  const seedFromUserKey = (uKey: string): void => {
-    visitUserTuples(baseIndex, uKey, handleSeedTuple);
-    if (extraIndex) visitUserTuples(extraIndex, uKey, handleSeedTuple);
+  const seedFromUserKey = (uKey: string, getShape: () => string): void => {
+    const getScope = () => seedScopeFor(cm, plan, getShape());
+    visitUserTuples(baseIndex, uKey, getScope, handleSeedTuple);
+    if (extraIndex) visitUserTuples(extraIndex, uKey, getScope, handleSeedTuple);
   };
 
-  seedFromUserKey(formatUserRef(u));
+  seedFromUserKey(formatUserRef(u), () => userRestrictionShapeKey(u));
   if (u.kind === "direct") {
-    seedFromUserKey(`${u.ref.typeName}:*`);
+    seedFromUserKey(`${u.ref.typeName}:*`, () => `w:${u.ref.typeName}`);
   } else if (u.kind === "userset") {
-    if (baseIndex.hasObject(u.object) || extraIndex?.hasObject(u.object)) {
+    if (
+      extraIndex?.hasObject(u.object) ||
+      (baseIndex instanceof LazyTupleIndex
+        ? baseIndex.objectExists(u.object)
+        : baseIndex.hasObject(u.object))
+    ) {
       enqueue(u.object, u.relation);
     }
   }
@@ -2045,7 +2223,7 @@ export const collectReverseReachableObjects = (
 
     if (cur.rel.hasUsersetConsumers) {
       const usersetKey = `${cur.o.typeName}:${cur.o.id}#${cur.r}`;
-      seedFromUserKey(usersetKey);
+      seedFromUserKey(usersetKey, () => `u:${cur.o.typeName}#${cur.r}`);
     }
 
     if (cur.rel.hasTtuConsumers) {
@@ -2069,8 +2247,9 @@ export const collectReverseReachableObjects = (
             enqueue(t.object, edge.ownerRel, edge.ownerCompiled);
           }
         };
-        visitUserTuples(baseIndex, curObjStr, handleTtuTuple);
-        if (extraIndex) visitUserTuples(extraIndex, curObjStr, handleTtuTuple);
+        const getScope = () => ttuScopeFor(cm, plan, cur.o.typeName, cur.r);
+        visitUserTuples(baseIndex, curObjStr, getScope, handleTtuTuple);
+        if (extraIndex) visitUserTuples(extraIndex, curObjStr, getScope, handleTtuTuple);
       }
     }
   }
@@ -2160,9 +2339,9 @@ const expandExpr = (
             }
           }
         };
-        pushTargets(bucketDirectObjects(lookupInternalBucket(index, o, e.tupleset)));
+        pushTargets(bucketDirectObjects(lookupWholeBucket(index, o, e.tupleset)));
         if (ctxIndex) {
-          pushTargets(bucketDirectObjects(lookupInternalBucket(ctxIndex, o, e.tupleset)));
+          pushTargets(bucketDirectObjects(lookupWholeBucket(ctxIndex, o, e.tupleset)));
         }
       }
       return { kind: "ttu", tupleset: e.tupleset, computedUserset: e.computedUserset, targets };
@@ -2470,6 +2649,7 @@ export const checkStrictWithIndex = (
   maxDepth: number = DEFAULT_MAX_DEPTH,
   context?: Readonly<Record<string, unknown>>,
   sharedMemo?: Map<string, "allowed" | "denied">,
+  clock?: ClockTracker,
 ): { readonly allowed: boolean; readonly outcome: CheckOutcome } => {
   const cm = compileModel(m);
   const rootRel = validateCheckInputsCompiled(cm, m, u, o, r, contextualTuples);
@@ -2477,7 +2657,7 @@ export const checkStrictWithIndex = (
   let evalCond: CondEval = alwaysSatisfiedCondEval;
   let getLastError: () => string | undefined = noCondError;
   if (rootRel.hasConditions) {
-    const ce = createConditionEvaluator(m, context);
+    const ce = createConditionEvaluator(m, context, clock);
     evalCond = ce.evalCond;
     getLastError = ce.getLastError;
   }
@@ -2694,7 +2874,8 @@ export const validateListObjectsInputs = (
   validateContextualTuples(m, contextualTuples, 2000);
 };
 
-export const listObjectsStrictWithIndex = (
+/** Yield each allowed object as its check finishes. Throws on the first indeterminate check. */
+export function* streamObjectsStrictWithIndex(
   m: AuthModel,
   index: ReadonlyTupleIndex,
   u: UserRef,
@@ -2703,7 +2884,8 @@ export const listObjectsStrictWithIndex = (
   contextualTuples: readonly Tuple[] = [],
   maxDepth: number = DEFAULT_MAX_DEPTH,
   context?: Readonly<Record<string, unknown>>,
-): ObjectRef[] => {
+  clock?: ClockTracker,
+): Generator<ObjectRef, void, undefined> {
   validateListObjectsInputs(m, u, targetType, r, contextualTuples);
   const cm = compileModel(m);
   const targetRel = getCompiledRelation(cm, targetType, r)!;
@@ -2711,13 +2893,13 @@ export const listObjectsStrictWithIndex = (
   let evalCond: CondEval = alwaysSatisfiedCondEval;
   let getLastError: () => string | undefined = noCondError;
   if (targetRel.hasConditions) {
-    const ce = createConditionEvaluator(m, context);
+    const ce = createConditionEvaluator(m, context, clock);
     evalCond = ce.evalCond;
     getLastError = ce.getLastError;
   }
   const candidates = collectReverseReachableObjects(m, index, ctxIndex, u, targetType, r);
+  checkpointReads(index);
   const sharedMemo = new Map<string, "allowed" | "denied">();
-  const result: ObjectRef[] = [];
   for (let i = 0; i < candidates.length; i++) {
     const obj = candidates[i]!;
     const outcome = evalCheckWithIndex(
@@ -2733,10 +2915,13 @@ export const listObjectsStrictWithIndex = (
       sharedMemo,
     );
     raiseIndeterminateError(outcome, maxDepth, getLastError);
-    if (outcome === "allowed") result.push(obj);
+    if (outcome === "allowed") yield obj;
   }
-  return result;
-};
+}
+
+export const listObjectsStrictWithIndex = (
+  ...args: Parameters<typeof streamObjectsStrictWithIndex>
+): ObjectRef[] => Array.from(streamObjectsStrictWithIndex(...args));
 
 export const listObjectsStrict = (
   m: AuthModel,
@@ -2899,7 +3084,12 @@ const walkReachableForListUsers = (
   rootRel: string,
   filter: UserFilter,
   maxDepth: number,
-): { readonly concreteUsers: ObjectRef[]; readonly conditionError: boolean } => {
+): {
+  readonly concreteUsers: ObjectRef[];
+  /** Objects whose `#filter.relation` userset can match: a visited node or a userset tuple. */
+  readonly usersetObjects: ObjectRef[];
+  readonly conditionError: boolean;
+} => {
   const baseIndex = resolveInternalIndex(index) ?? index;
   const extraIndex = ctxIndex ? (resolveInternalIndex(ctxIndex) ?? ctxIndex) : undefined;
   const found: ObjectRef[] = [];
@@ -2914,7 +3104,13 @@ const walkReachableForListUsers = (
     }
   };
 
+  const usersetObjects: ObjectRef[] = [];
+  const addUserset = (o: ObjectRef, r: string): void => {
+    if (filter.relation === r && filter.typeName === o.typeName) usersetObjects.push(o);
+  };
+
   const walkNode = (o: ObjectRef, r: string, remaining: number, checkErrors: boolean): void => {
+    addUserset(o, r);
     if (remaining <= 0) return;
     const key = `${o.typeName}:${o.id}#${r}:${checkErrors ? "1" : "0"}`;
     const prevRem = bestRemaining.get(key);
@@ -3006,14 +3202,14 @@ const walkReachableForListUsers = (
           if (!tsRel) return;
           scanTtu(
             tsRel,
-            bucketDirectObjects(lookupInternalBucket(baseIndex, o, e.tupleset)),
+            bucketDirectObjects(lookupWholeBucket(baseIndex, o, e.tupleset)),
             e.computedUserset,
             propagateErr,
           );
           if (extraIndex) {
             scanTtu(
               tsRel,
-              bucketDirectObjects(lookupInternalBucket(extraIndex, o, e.tupleset)),
+              bucketDirectObjects(lookupWholeBucket(extraIndex, o, e.tupleset)),
               e.computedUserset,
               propagateErr,
             );
@@ -3036,22 +3232,23 @@ const walkReachableForListUsers = (
   };
 
   walkNode(rootObj, rootRel, maxDepth, true);
-  return { concreteUsers: found, conditionError };
+  return { concreteUsers: found, usersetObjects, conditionError };
 };
 
-const makeFreshWildcardProbe = (
+/** An object that no tuple in reach mentions. */
+const makeFreshProbe = (
   index: ReadonlyTupleIndex,
   ctxIndex: ReadonlyTupleIndex | undefined,
   typeName: string,
-): UserRef => {
-  let id = "__warded_probe_wildcard";
+): ObjectRef => {
+  let id = "__warded_probe";
   while (
     index.hasObject({ typeName, id }) ||
     (ctxIndex !== undefined && ctxIndex.hasObject({ typeName, id }))
   ) {
     id += "_x";
   }
-  return { kind: "direct", ref: { typeName, id } };
+  return { typeName, id };
 };
 
 const validateListUsersInputs = (
@@ -3129,15 +3326,17 @@ export const listUsersStrictWithIndex = (
   for (let fi = 0; fi < filters.length; fi++) {
     const filter = filters[fi]!;
     const walked = walkReachableForListUsers(cm, baseIndex, ctxIndex, evalCond, o, r, filter, maxDepth);
+    checkpointReads(baseIndex);
     if (walked.conditionError) {
       raiseIndeterminateError("conditionError", maxDepth, getLastError);
     }
 
     if (filter.relation !== undefined) {
+      // Any userset outside the walk evaluates like a fresh one, so one probe stands for all of
+      // them and surfaces the same indeterminate outcome without listing the tenant's objects.
       const objCandidates = dedupeObjectRefs([
-        ...(o.typeName === filter.typeName ? [o] : []),
-        ...baseIndex.getObjectsOfType(filter.typeName),
-        ...(ctxIndex ? ctxIndex.getObjectsOfType(filter.typeName) : []),
+        ...walked.usersetObjects,
+        makeFreshProbe(baseIndex, ctxIndex, filter.typeName),
       ]);
       for (let i = 0; i < objCandidates.length; i++) {
         const usersetRef: UserRef = {
@@ -3150,7 +3349,10 @@ export const listUsersStrictWithIndex = (
         if (outcome === "allowed") addUnique(usersetRef);
       }
     } else {
-      const probe = makeFreshWildcardProbe(baseIndex, ctxIndex, filter.typeName);
+      const probe: UserRef = {
+        kind: "direct",
+        ref: makeFreshProbe(baseIndex, ctxIndex, filter.typeName),
+      };
       const probeOutcome = evalCheckWithIndex(m, baseIndex, ctxIndex, evalCond, maxDepth, probe, o, r);
       raiseIndeterminateError(probeOutcome, maxDepth, getLastError);
       if (probeOutcome === "allowed") {

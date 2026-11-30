@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   bigint,
   bigserial,
@@ -63,6 +64,10 @@ export const wardedTuples = pgTable(
       ],
     }),
     index("warded_tuples_tenant_user_idx").on(table.tenantId, table.userRaw),
+    // `#` is rejected inside ids, so it identifies a userset.
+    index("warded_tuples_userset_idx")
+      .on(table.tenantId, table.objectType, table.objectId, table.relation)
+      .where(sql`${table.userRaw} LIKE '%#%'`),
   ],
 );
 

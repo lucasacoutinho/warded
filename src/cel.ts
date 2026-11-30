@@ -1555,6 +1555,8 @@ export function validateCelExpression(
 interface EvalBudget {
   steps: number;
   regexWork: number;
+  /** Set while the evaluation should record deadlines (see `ClockTracker`). */
+  clock?: ClockTrace;
 }
 
 function chargeWork(budget: EvalBudget, cost: number): void {
@@ -1967,6 +1969,7 @@ function evalBinaryExpr(
   }
   const l = evalCelAst(ast.lhs, env, budget, nextDepth);
   const r = evalCelAst(ast.rhs, env, budget, nextDepth);
+  if (budget.clock !== undefined) budget.clock.observe(ast, l, r, env);
   switch (ast.op) {
     case "==": return celEqual(l, r, budget);
     case "!=": return !celEqual(l, r, budget);
@@ -2433,12 +2436,177 @@ export function parseConditionParamTypeString(
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/*  Time windows (Lean O19): how long a condition keeps its outcome           */
+/* -------------------------------------------------------------------------- */
+
+type CelBinary = Extract<CelAst, { readonly kind: "binary" }>;
+
+interface ClockComparison {
+  readonly param: string;
+  readonly side: "lhs" | "rhs";
+}
+
+interface ClockAnalysis {
+  /** Timestamp parameters whose every use is an ordering against something that ignores them. */
+  readonly params: ReadonlySet<string>;
+  readonly comparisons: ReadonlyMap<CelAst, readonly ClockComparison[]>;
+}
+
+const ORDERING_OPS = new Set(["<", "<=", ">", ">="]);
+
+const mentions = (ast: CelAst, name: string): boolean => {
+  if (ast.kind === "ident") return ast.name === name;
+  let found = false;
+  forEachCelChild(ast, (child) => {
+    found ||= mentions(child, name);
+  });
+  return found;
+};
+
+/** `name`, `name + e`, `e + name` or `name - e`, where `e` ignores `name`. */
+const isShiftedClock = (ast: CelAst, name: string): boolean => {
+  const isClock = (e: CelAst): boolean => e.kind === "ident" && e.name === name;
+  if (isClock(ast)) return true;
+  if (ast.kind !== "binary") return false;
+  if (ast.op === "+" && isClock(ast.rhs)) return !mentions(ast.lhs, name);
+  return (ast.op === "+" || ast.op === "-") && isClock(ast.lhs) && !mentions(ast.rhs, name);
+};
+
+const analyzeClockParams = (
+  ast: CelAst,
+  paramNames: readonly string[],
+  paramTypes: readonly ConditionParamType[],
+): ClockAnalysis => {
+  const params = new Set<string>();
+  const comparisons = new Map<CelAst, ClockComparison[]>();
+
+  for (let i = 0; i < paramNames.length; i++) {
+    const name = paramNames[i]!;
+    if (paramTypes[i]!.typeName.toLowerCase() !== "timestamp") continue;
+    const found: [CelBinary, ClockComparison][] = [];
+    const supported = (node: CelAst): boolean => {
+      if (!mentions(node, name)) return true;
+      if (node.kind === "binary" && ORDERING_OPS.has(node.op)) {
+        const inLhs = mentions(node.lhs, name);
+        const inRhs = mentions(node.rhs, name);
+        if (inLhs && inRhs) return false;
+        if (!isShiftedClock(inLhs ? node.lhs : node.rhs, name)) return false;
+        found.push([node, { param: name, side: inLhs ? "lhs" : "rhs" }]);
+        return true;
+      }
+      if (node.kind === "binary" && (node.op === "&&" || node.op === "||")) {
+        return supported(node.lhs) && supported(node.rhs);
+      }
+      if (node.kind === "unary" && node.op === "!") return supported(node.expr);
+      if (node.kind === "ternary") {
+        return supported(node.cond) && supported(node.whenTrue) && supported(node.whenFalse);
+      }
+      return false;
+    };
+    if (!supported(ast)) continue;
+    params.add(name);
+    for (const [node, comparison] of found) {
+      const list = comparisons.get(node);
+      if (list) list.push(comparison);
+      else comparisons.set(node, [comparison]);
+    }
+  }
+  return { params, comparisons };
+};
+
+const flipOrdering = (op: string): string =>
+  op === "<" ? ">" : op === "<=" ? ">=" : op === ">" ? "<" : "<=";
+
+/** First instant after `now` at which `now op deadline` changes (mirrors `TimeOp.until`). */
+const orderingChangesAt = (op: string, now: bigint, deadline: bigint): bigint | undefined => {
+  if (op === "<" || op === ">=") return now < deadline ? deadline : undefined;
+  return now <= deadline ? deadline + 1n : undefined;
+};
+
+/**
+ * Collects, per request timestamp parameter, the first later instant at which any condition
+ * evaluated so far could change its outcome.
+ */
+export class ClockTracker {
+  private readonly deadlines = new Map<string, bigint>();
+  /** A condition failed, so its outcome may not depend on time in the way the analysis assumes. */
+  failed = false;
+
+  /** Exclusive end of the window for `param`, or `undefined` when no deadline was met. */
+  until(param: string): bigint | undefined {
+    return this.deadlines.get(param);
+  }
+
+  limit(param: string, at: bigint): void {
+    const prev = this.deadlines.get(param);
+    if (prev === undefined || at < prev) this.deadlines.set(param, at);
+  }
+}
+
+class ClockTrace {
+  /** Parameters taken from the request. A value persisted on the tuple does not move. */
+  readonly fromRequest = new Set<string>();
+
+  constructor(
+    private readonly analysis: ClockAnalysis,
+    private readonly tracker: ClockTracker,
+  ) {}
+
+  observe(ast: CelBinary, l: CelValue, r: CelValue, env: Readonly<Record<string, CelValue>>): void {
+    const comparisons = this.analysis.comparisons.get(ast);
+    if (comparisons === undefined) return;
+    for (const { param, side } of comparisons) {
+      if (!this.fromRequest.has(param)) continue;
+      const clock = env[param];
+      const shifted = side === "lhs" ? l : r;
+      const other = side === "lhs" ? r : l;
+      if (!isCelTimestamp(clock)) continue;
+      const isTime = isCelTimestamp(shifted) && isCelTimestamp(other);
+      const isSpan = isCelDuration(shifted) && isCelDuration(other);
+      // Other operand types fail the comparison whatever the time is.
+      if (!isTime && !isSpan) continue;
+      const shiftedNs = (shifted as CelTimestamp | CelDuration).ns;
+      const offset = shiftedNs - clock.ns;
+      const op = side === "lhs" ? ast.op : flipOrdering(ast.op);
+      const at = orderingChangesAt(op, clock.ns, (other as CelTimestamp | CelDuration).ns - offset);
+      if (at !== undefined) this.tracker.limit(param, at);
+      // Past this point the shifted operand leaves its range and the condition fails instead.
+      this.tracker.limit(param, (isTime ? MAX_TIMESTAMP_NS : MAX_DURATION_NS) - offset + 1n);
+    }
+  }
+}
+
+/** Request timestamp as nanoseconds, or `undefined` when it is not a valid timestamp. */
+export const parseClockNs = (raw: unknown): bigint | undefined => {
+  try {
+    return (
+      coerceParamValue("clock", raw, { typeName: "timestamp" }, { steps: 0, regexWork: 0 }) as CelTimestamp
+    ).ns;
+  } catch {
+    return undefined;
+  }
+};
+
+/** Timestamp parameters of `condDef` that a cached verdict may cover with a window. */
+export const getClockParams = (condDef: ConditionDef): ReadonlySet<string> => {
+  try {
+    return getClockAnalysis(getCompiledCondition(condDef)).params;
+  } catch {
+    return new Set();
+  }
+};
+
 interface CompiledCondition {
   readonly paramNames: readonly string[];
   readonly paramTypes: readonly ConditionParamType[];
   readonly paramCacheKeys: readonly string[];
   readonly ast: CelAst;
+  clock?: ClockAnalysis;
 }
+
+const getClockAnalysis = (compiled: CompiledCondition): ClockAnalysis =>
+  (compiled.clock ??= analyzeClockParams(compiled.ast, compiled.paramNames, compiled.paramTypes));
 
 const formatParamTypeKey = (pt: ConditionParamType): string => {
   const base = pt.typeName.toLowerCase();
@@ -2486,10 +2654,19 @@ function evalCompiledConditionDirect(
   fallbackContext: Readonly<Record<string, unknown>> | undefined,
   onError: (msg: string) => void,
   fallbackCache?: Map<string, CachedCoercedParam>,
+  clock?: ClockTracker,
 ): CondOutcome {
   try {
     const compiled = getCompiledCondition(condDef);
     const budget: EvalBudget = { steps: 0, regexWork: 0 };
+    let trace: ClockTrace | undefined;
+    if (clock !== undefined) {
+      const analysis = getClockAnalysis(compiled);
+      if (analysis.params.size > 0) {
+        trace = new ClockTrace(analysis, clock);
+        budget.clock = trace;
+      }
+    }
     const env = Object.create(null) as Record<string, CelValue>;
     const names = compiled.paramNames;
     const types = compiled.paramTypes;
@@ -2507,6 +2684,7 @@ function evalCompiledConditionDirect(
         Object.hasOwn(fallbackContext, paramName) &&
         fallbackContext[paramName] !== undefined
       ) {
+        if (trace !== undefined) trace.fromRequest.add(paramName);
         if (fallbackCache !== undefined) {
           const ck = cacheKeys[i]!;
           const cached = fallbackCache.get(ck);
@@ -2624,6 +2802,7 @@ export const alwaysSatisfiedCondEval: CondEval = () => "satisfied";
 export function createConditionEvaluator(
   model: AuthModel,
   requestContext?: Readonly<Record<string, unknown>>,
+  clock?: ClockTracker,
 ): { readonly evalCond: CondEval; readonly getLastError: () => string | undefined } {
   let lastError: string | undefined;
   let evalCount = 0;
@@ -2655,7 +2834,7 @@ export function createConditionEvaluator(
     if (evalCount === 2 && requestContext !== undefined) {
       fallbackCache = new Map();
     }
-    return evalCompiledConditionDirect(
+    const outcome = evalCompiledConditionDirect(
       condDef,
       cond.context,
       requestContext,
@@ -2663,7 +2842,10 @@ export function createConditionEvaluator(
         lastError ??= msg;
       },
       fallbackCache,
+      clock,
     );
+    if (clock !== undefined && outcome === "error") clock.failed = true;
+    return outcome;
   };
 
   return {
