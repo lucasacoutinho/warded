@@ -32,7 +32,8 @@ export const wardedTenants = pgTable(
   {
     tenantId: text("tenant_id").notNull(),
     stripe: integer("stripe").notNull().default(0),
-    version: bigint("version", { mode: "number" }).notNull().default(0),
+    // Not "version", which 0.3.0 read as the whole: its queries must fail rather than use one part.
+    stripeVersion: bigint("stripe_version", { mode: "number" }).notNull().default(0),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [primaryKey({ name: "warded_tenants_pk", columns: [table.tenantId, table.stripe] })],

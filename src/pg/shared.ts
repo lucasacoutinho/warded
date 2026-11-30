@@ -193,7 +193,7 @@ export const TENANT_STRIPES = 32;
  * snapshots with the same sum saw the same tuples (Lean O12, `striped_equal_version_same_history`).
  */
 export const tenantVersionSql = (tenantId: string): SQL =>
-  sql`(SELECT COALESCE(sum(version), 0)::bigint FROM warded_tenants WHERE tenant_id = ${tenantId})`;
+  sql`(SELECT COALESCE(sum(stripe_version), 0)::bigint FROM warded_tenants WHERE tenant_id = ${tenantId})`;
 
 /**
  * Bump the stripe of this connection and return it with the new version. The row lock lasts until
@@ -201,14 +201,14 @@ export const tenantVersionSql = (tenantId: string): SQL =>
  */
 export const bumpTenantVersionSql = (tenantId: string): SQL => sql`
   WITH bumped AS (
-    INSERT INTO warded_tenants (tenant_id, stripe, version)
+    INSERT INTO warded_tenants (tenant_id, stripe, stripe_version)
     VALUES (${tenantId}, abs(pg_backend_pid()) % ${sql.raw(String(TENANT_STRIPES))}, 1)
     ON CONFLICT (tenant_id, stripe)
-    DO UPDATE SET version = warded_tenants.version + 1, updated_at = now()
-    RETURNING stripe, version
+    DO UPDATE SET stripe_version = warded_tenants.stripe_version + 1, updated_at = now()
+    RETURNING stripe, stripe_version
   )
-  SELECT b.stripe, (b.version + COALESCE((
-    SELECT sum(t.version) FROM warded_tenants t
+  SELECT b.stripe, (b.stripe_version + COALESCE((
+    SELECT sum(t.stripe_version) FROM warded_tenants t
     WHERE t.tenant_id = ${tenantId} AND t.stripe <> b.stripe
   ), 0))::bigint AS version
   FROM bumped b`;

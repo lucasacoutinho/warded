@@ -76,7 +76,7 @@ describe("striped tenant versions (#4)", () => {
     forEachStore(async (s) => {
       expect((await s.mutate("t", [follows("a")])).version, s.name).toBe(1);
       // Commits made by other connections, in stripes this one does not use.
-      await s.exec(`INSERT INTO warded_tenants (tenant_id, stripe, version) VALUES ('t', 0, 5), ('t', 31, 7), ('u', 3, 99)`);
+      await s.exec(`INSERT INTO warded_tenants (tenant_id, stripe, stripe_version) VALUES ('t', 0, 5), ('t', 31, 7), ('u', 3, 99)`);
       expect(await s.version("t"), s.name).toBe(13);
       expect((await s.mutate("t", [follows("b")])).version, s.name).toBe(14);
       expect((await s.mutate("t", [follows("b")])).version, s.name).toBe(14);
@@ -101,7 +101,7 @@ describe("striped tenant versions (#4)", () => {
     await pglite.exec(`
       BEGIN;
       DELETE FROM warded_tuples WHERE tenant_id = 't';
-      INSERT INTO warded_tenants (tenant_id, stripe, version) VALUES ('t', 0, 1);
+      INSERT INTO warded_tenants (tenant_id, stripe, stripe_version) VALUES ('t', 0, 1);
       COMMIT;
     `);
     expect(await check()).toMatchObject({ allowed: false, cached: false });
@@ -226,6 +226,16 @@ describe("migration from 0.3.0", () => {
       expect(await store.tuples.getVersion("u")).toBe(7);
       const { version } = await store.tuples.mutate("t", { writes: [follows("b", "new1")] });
       expect(version).toBe(42);
+      // A 0.3.0 instance that is still running fails instead of trusting one stripe as the version.
+      await expect(
+        pglite.query("SELECT version FROM warded_tenants WHERE tenant_id = 't' LIMIT 1"),
+      ).rejects.toThrow(/version/);
+      await expect(
+        pglite.query(`
+          INSERT INTO warded_tenants (tenant_id, version) VALUES ('t', 1)
+          ON CONFLICT (tenant_id) DO UPDATE SET version = warded_tenants.version + 1
+        `),
+      ).rejects.toThrow();
       const names = (page: Page) => page.changes.map((c) => c.tuple.object.id);
       expect(names(await store.tuples.readChanges("t"))).toEqual(["old1", "old2", "new1"]);
       // A 0.3.0 reader stored the last sequence it saw.

@@ -1,3 +1,4 @@
+ALTER TABLE "warded_tenants" RENAME COLUMN "version" TO "stripe_version";--> statement-breakpoint
 DROP INDEX "warded_changelog_tenant_seq_idx";--> statement-breakpoint
 DROP INDEX "warded_changelog_tenant_type_seq_idx";--> statement-breakpoint
 ALTER TABLE "warded_tenants" DROP CONSTRAINT "warded_tenants_pkey";--> statement-breakpoint

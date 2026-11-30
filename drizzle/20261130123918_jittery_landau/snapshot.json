@@ -2,11 +2,30 @@
   "type": "diff",
   "version": "10",
   "dialect": "postgres",
-  "id": "2d2aa06f-5d5a-4151-9737-bded3f722647",
+  "id": "59ef1208-e32d-4c30-9c39-273db4677d60",
   "prevIds": [
     "83d9bb2c-1b56-4c30-959a-559c9acb9a0d"
   ],
   "footprints": [
+    {
+      "statementType": "rename_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "warded_tenants",
+        "version"
+      ],
+      "writes": [
+        "s|col|public.warded_tenants.version",
+        "n|col|public.warded_tenants.version",
+        "s|col|public.warded_tenants.stripe_version",
+        "n|col|public.warded_tenants.stripe_version"
+      ],
+      "reads": [
+        "n|tbl|public.warded_tenants",
+        "n|sch|public"
+      ]
+    },
     {
       "statementType": "drop_index",
       "statementTarget": [
@@ -179,6 +198,13 @@
     }
   ],
   "deltas": [
+    {
+      "op": "rename",
+      "key": "columns\u0000[\"public\",\"warded_tenants\",\"version\"]",
+      "set": {
+        "name": "stripe_version"
+      }
+    },
     {
       "op": "create",
       "row": {

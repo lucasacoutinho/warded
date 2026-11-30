@@ -215,7 +215,7 @@ describe("changelog order (#4)", () => {
     BEGIN
       INSERT INTO seen_versions
         VALUES (NEW.sequence, (
-          SELECT version FROM warded_tenants WHERE tenant_id = NEW.tenant_id AND stripe = NEW.stripe
+          SELECT stripe_version FROM warded_tenants WHERE tenant_id = NEW.tenant_id AND stripe = NEW.stripe
         ));
       RETURN NEW;
     END $$;

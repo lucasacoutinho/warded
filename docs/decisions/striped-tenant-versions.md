@@ -34,7 +34,7 @@ A check costs the same with 1 and with 32 stripes (cached 0.76 and 0.71 ms, unca
 - Two writers whose connections share a stripe still wait for each other.
 - Any change still invalidates every cached verdict of the tenant. A miss costs 1 to 2 ms now and a hit needs one statement as well, so narrower invalidation is not worth its bookkeeping.
 - On a replica that lags, a version can reach a token through other commits before it includes the write that issued it. `minConsistencyToken` is exact on the primary only.
-- 0.3.0 and 0.4.0 must not write to the same database. 0.3.0 writers fail after the migration, because the key they upsert on is gone, and 0.3.0 readers would see the version of a single stripe.
+- 0.3.0 and 0.4.0 must not write to the same database. The migration renames `version` to `stripe_version` and changes the key, so 0.3.0 reads and writes fail afterwards instead of taking one stripe for the whole version.
 - `TENANT_STRIPES` can be raised. Lowering it would hide changes of the removed stripes from `readChanges`.
 
 ## Alternatives
