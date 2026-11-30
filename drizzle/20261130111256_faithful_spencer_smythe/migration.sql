@@ -1,1 +1,1 @@
-CREATE INDEX "warded_tuples_userset_idx" ON "warded_tuples" ("tenant_id","object_type","object_id","relation") WHERE "user_raw" LIKE '%#%';
+CREATE INDEX IF NOT EXISTS "warded_tuples_userset_idx" ON "warded_tuples" ("tenant_id","object_type","object_id","relation") WHERE "user_raw" LIKE '%#%';

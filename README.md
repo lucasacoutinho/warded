@@ -174,7 +174,15 @@ Call `await store.enableRls()`, pass `enforceRls: true`, and connect as a non-su
 
 Every query reads only the tuples it can reach: point lookups and usersets for a subject, whole buckets for tuplesets, and reverse lookups by user for `listObjects`. One statement fetches everything a resolution level needs and returns the tenant version with it. `check`, `batchCheck`, and `expand` start over when the version moves between two statements and finish in one `REPEATABLE READ` transaction if it keeps moving. `listObjects`, `streamListObjects`, and `listUsers` always use one such transaction, which holds a connection for its duration.
 
-The migrations add a partial index on usersets (`warded_tuples_userset_idx`). On a large existing table, create it with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` under that name before you deploy, and mark the migration as applied. Stop every 0.3.0 instance before you migrate a database to 0.4.0: their reads and writes fail afterwards. Run `ANALYZE warded_tuples` after a bulk import: until Postgres has statistics for a new tenant it may scan that tenant for a bucket read.
+The migrations add a partial index on usersets (`warded_tuples_userset_idx`). The migration locks `warded_tuples` against writes while it builds the index. On a large existing table, build it beforehand and the migration skips it:
+
+```sql
+CREATE INDEX CONCURRENTLY warded_tuples_userset_idx
+  ON warded_tuples (tenant_id, object_type, object_id, relation)
+  WHERE user_raw LIKE '%#%';
+```
+
+Stop every 0.3.0 instance before you migrate a database to 0.4.0: their reads and writes fail afterwards. Run `ANALYZE warded_tuples` after a bulk import: until Postgres has statistics for a new tenant it may scan that tenant for a bucket read.
 
 A custom store gets the same bounded reads by implementing `fastPath.readTupleSets` and `fastPath.withSnapshot`. A store with neither those nor `getSnapshotIndex` reads the whole tenant for every query.
 
