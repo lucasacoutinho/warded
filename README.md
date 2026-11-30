@@ -106,6 +106,17 @@ await acme.assert(user("alice"), document("q4").viewer); // throws UnauthorizedE
 await acme.revoke(document("q4").blocked.revoke(user("alice")));
 ```
 
+Granting a tuple that is already stored does nothing. If it is stored with another condition, the grant is rejected with a `TupleConflictError` of kind `condition`. To renew or tighten a condition, delete and write the tuple in one call:
+
+```ts
+await acme.write({
+  deletes: [document("q4").viewer.revoke(user("bob"))],
+  writes: [
+    document("q4").viewer.grant(user("bob"), activeGrant({ expires_at: "2027-12-31T00:00:00Z" })),
+  ],
+});
+```
+
 ## Schema evolution and OpenFGA DSL
 
 `Schema.extend` adds types, relations, or conditions to an existing schema, `Schema.reduce` removes them (and fails at compile time if any remaining relation still references what you dropped), and `Schema.diff` reports whether a change is breaking.
@@ -169,6 +180,8 @@ await store.db.transaction(async (tx) => {
   });
 });
 ```
+
+A batch of several tuples runs in a savepoint of your transaction. If it fails with a `TupleConflictError` and you catch that and commit, none of the batch is kept.
 
 Call `await store.enableRls()`, pass `enforceRls: true`, and connect as a non-superuser role (`NOBYPASSRLS`) to enforce Postgres Row-Level Security across tenants. Import the Drizzle table definitions from `@lucasacoutinho/warded/pg/schema`.
 
@@ -374,6 +387,7 @@ Fixed caps keep graph resolution and CEL evaluation bounded:
 - **Fail-closed exclusion (`but not`).** If the subtracted branch hits a cycle, depth limit, or condition error, access is never granted.
 - **Type-restriction enforcement.** Stored tuples that violate a relation's `directRestrictions` (for example after a schema contraction) cannot grant access.
 - **No stale cache reads after revocation.** Each write or delete that changes the tenant bumps a monotonic consistency token; cached check entries are returned only when their token matches the current store version. A duplicate write, a missing delete, or an empty batch leaves the token and the cache alone.
+- **A write never passes for a different condition.** Writing a tuple that is stored with another condition fails with a `TupleConflictError` of kind `condition` (HTTP 409, code 2017), also with `onDuplicate: "ignore"`, and changes nothing. Conditions are equal when their names and contexts are. Key order does not count and a missing context equals `{}`, but values are compared as JSON, so two spellings of one timestamp differ.
 - **Time-limited grants stay cached until their deadline.** When a condition only orders one request timestamp against deadlines (`now < expires_at`, also with an added or subtracted duration), a cached verdict holds from the time it was evaluated until the first deadline it met, including deadlines under `but not`. A clock outside that window, including an earlier one, is a miss. Any other use of the timestamp (`==`, accessors, macros), or two such timestamps in one request, keeps the exact value in the cache key.
 - **Writers in one tenant run in parallel.** A tenant's version is the sum of 32 counters, and a write that changes tuples locks only the counter of its connection until its transaction commits. Any such write still invalidates every cached verdict of that tenant. `minConsistencyToken` is exact on the primary; a lagging replica can satisfy it early. See [`docs/decisions/striped-tenant-versions.md`](https://github.com/lucasacoutinho/warded/blob/main/docs/decisions/striped-tenant-versions.md).
 - **`readChanges` positions.** The continuation token is always the position after the page, also at the end, so read until `changes` is empty and resume from the token later. Treat it as opaque. Do not build one from `sequence`: concurrent writers can commit a smaller sequence after a larger one, and the token accounts for that.

@@ -618,7 +618,10 @@ export interface TenantClient<S extends WardedSchema<any, any>> {
   /** Ensure this tenant's persisted authorization model matches `schema`. */
   readonly sync: () => Promise<ModelRecord>;
 
-  /** Grant one or more typed relationship tuples atomically. */
+  /**
+   * Grant one or more typed relationship tuples atomically. A tuple that is stored with another
+   * condition is a `TupleConflictError`; replace it with `write({ deletes, writes })`.
+   */
   readonly grant: (
     ...tuples: readonly (SchemaWriteTuple<S> | readonly SchemaWriteTuple<S>[])[]
   ) => Promise<{ readonly consistencyToken: number }>;

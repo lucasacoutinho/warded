@@ -25,6 +25,7 @@ import {
 } from "./mapping.ts";
 import {
   dedupeTupleInputs,
+  isConditionConflict,
   type WardedAdapterOptions,
   type WardedBetterAuthOptions,
 } from "./plugin.ts";
@@ -205,7 +206,14 @@ export const syncBetterAuthEventInTxEffect = <E, R, ERead = E, RRead = R>(
       }
       deletes.push(t);
     }
-    const { version } = yield* mutateInTx(delta.tenantId, { writes, deletes });
+    // See `writeKeepingRevocations` in `./plugin.ts`.
+    const { version } = yield* mutateInTx(delta.tenantId, { writes, deletes }).pipe(
+      Effect.tapError((err) =>
+        deletes.length > 0 && isConditionConflict(err)
+          ? mutateInTx(delta.tenantId, { deletes })
+          : Effect.void,
+      ),
+    );
     return { consistencyToken: version };
   });
 

@@ -1,3 +1,5 @@
+import { formatObjectRef, formatUserRef, type Tuple } from "./types.ts";
+
 export type OpenFgaValidationCode = 2000 | 2021 | 2022 | 2027;
 
 /**
@@ -59,12 +61,23 @@ export class StoreError extends WardedBaseError {
 
 export class TupleConflictError extends WardedBaseError {
   readonly _tag = "TupleConflictError" as const;
-  readonly kind: "duplicate" | "missing";
-  constructor(params: { readonly kind: "duplicate" | "missing"; readonly message: string }) {
+  /** `condition`: the tuple is stored, or written in the same batch, with another condition. */
+  readonly kind: "duplicate" | "missing" | "condition";
+  constructor(params: {
+    readonly kind: "duplicate" | "missing" | "condition";
+    readonly message: string;
+  }) {
     super(params.message);
     this.kind = params.kind;
   }
 }
+
+/** The error for a tuple that is present with another condition. */
+export const conditionConflict = (t: Pick<Tuple, "user" | "relation" | "object">): TupleConflictError =>
+  new TupleConflictError({
+    kind: "condition",
+    message: `Cannot write tuple (${formatUserRef(t.user)}, ${t.relation}, ${formatObjectRef(t.object)}): it already has a different condition`,
+  });
 
 export class UnauthorizedError extends WardedBaseError {
   readonly _tag = "UnauthorizedError" as const;

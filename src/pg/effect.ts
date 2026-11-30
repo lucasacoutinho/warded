@@ -48,23 +48,30 @@ import {
 import {
   bumpTenantVersionSql,
   changelogRows,
+  compareSkippedRows,
   decodeBumpedVersion,
   decodeChanges,
   decodeExecutedRowsSync,
   decodeSafePgVersionSync,
   decodeTupleReads,
   DEFAULT_MIGRATIONS_FOLDER,
+  insertAttemptsExhausted,
+  MAX_INSERT_ATTEMPTS,
   modelRowToRecord,
+  needsSavepoint,
   parseChangesToken,
   prepareWriteRowsSync,
   readChangesSql,
   rowsToTuplesSync,
+  sameKeySql,
+  skippedRows,
   storeRowToRecord,
   tenantVersionSql,
   tupleReadsSql,
   WARDED_RLS_SPECS,
   WARDED_RLS_STATEMENTS,
   type PgStoreOptions,
+  type PreparedWriteRow,
   type RawTupleRow,
 } from "./shared.ts";
 
@@ -160,7 +167,7 @@ const runTenantScoped = <A, E>(
   );
 };
 
-const readVersion = (q: PgQueryable, tenantId: string): Effect.Effect<number, StoreError> =>
+const readVersion = (q: Pick<PgQueryable, "execute">, tenantId: string): Effect.Effect<number, StoreError> =>
   q.execute(sql`SELECT ${tenantVersionSql(tenantId)} AS version`).pipe(
     Effect.mapError(toStoreError(`Failed to read version for tenant '${tenantId}'`)),
     Effect.flatMap((res) => {
@@ -171,8 +178,23 @@ const readVersion = (q: PgQueryable, tenantId: string): Effect.Effect<number, St
     }),
   );
 
-export const mutateTuplesInTx = (
-  tx: EffectPostgresTransaction<any>,
+const tupleColumns = {
+  objectType: wardedTuples.objectType,
+  objectId: wardedTuples.objectId,
+  relation: wardedTuples.relation,
+  userRaw: wardedTuples.userRaw,
+  conditionName: wardedTuples.conditionName,
+  conditionContext: wardedTuples.conditionContext,
+};
+
+const mapMutationError = (err: unknown): StoreError | TupleConflictError =>
+  err instanceof StoreError || err instanceof TupleConflictError
+    ? err
+    : new StoreError({ message: "Failed to mutate Warded tuples in transaction", cause: err });
+
+/** Can fail with a conflict after some rows of the batch changed. The caller must roll those back. */
+const applyBatch = (
+  tx: Pick<EffectPostgresTransaction<any>, "delete" | "execute" | "insert" | "select">,
   tenantId: string,
   batch: TupleMutationBatch,
 ): Effect.Effect<TupleMutationResult, StoreError | TupleConflictError> =>
@@ -201,14 +223,7 @@ export const mutateTuplesInTx = (
             eq(wardedTuples.userRaw, formatUserRef(t.user)),
           ),
         )
-        .returning({
-          objectType: wardedTuples.objectType,
-          objectId: wardedTuples.objectId,
-          relation: wardedTuples.relation,
-          userRaw: wardedTuples.userRaw,
-          conditionName: wardedTuples.conditionName,
-          conditionContext: wardedTuples.conditionContext,
-        });
+        .returning(tupleColumns);
 
       if (deleted.length === 0) {
         if (onMissing === "error") {
@@ -225,22 +240,20 @@ export const mutateTuplesInTx = (
       deletedRows.push(deleted[0]!);
     }
 
-    let insertedRows: readonly RawTupleRow[] = [];
-    if (preparedWrites.length > 0) {
-      insertedRows = yield* tx
+    const insertedRows: RawTupleRow[] = [];
+    let pending: readonly PreparedWriteRow[] = preparedWrites;
+    for (let attempt = 0; pending.length > 0; attempt++) {
+      if (attempt === MAX_INSERT_ATTEMPTS) return yield* Effect.fail(insertAttemptsExhausted(tenantId));
+      const inserted = yield* tx
         .insert(wardedTuples)
-        .values(preparedWrites)
+        .values([...pending])
         .onConflictDoNothing()
-        .returning({
-          objectType: wardedTuples.objectType,
-          objectId: wardedTuples.objectId,
-          relation: wardedTuples.relation,
-          userRaw: wardedTuples.userRaw,
-          conditionName: wardedTuples.conditionName,
-          conditionContext: wardedTuples.conditionContext,
-        });
+        .returning(tupleColumns);
+      insertedRows.push(...inserted);
 
-      if (onDuplicate === "error" && insertedRows.length < preparedWrites.length) {
+      const skipped = skippedRows(pending, inserted);
+      if (skipped.length === 0) break;
+      if (onDuplicate === "error") {
         return yield* Effect.fail(
           new TupleConflictError({
             kind: "duplicate",
@@ -248,6 +261,15 @@ export const mutateTuplesInTx = (
           }),
         );
       }
+      const stored = yield* tx
+        .select(tupleColumns)
+        .from(wardedTuples)
+        .where(sameKeySql(tenantId, skipped));
+      const gone = compareSkippedRows(skipped, stored);
+      if (gone instanceof StoreError || gone instanceof TupleConflictError) {
+        return yield* Effect.fail(gone);
+      }
+      pending = gone;
     }
 
     if (deletedRows.length === 0 && insertedRows.length === 0) {
@@ -264,13 +286,19 @@ export const mutateTuplesInTx = (
     ];
     yield* tx.insert(wardedChangelog).values(logRows);
     return { version: bumped.version, changed: true };
-  }).pipe(
-    Effect.mapError((err) =>
-      err instanceof StoreError || err instanceof TupleConflictError
-        ? err
-        : new StoreError({ message: "Failed to mutate Warded tuples in transaction", cause: err }),
-    ),
-  );
+  }).pipe(Effect.mapError(mapMutationError));
+
+/** A batch of several tuples runs in a savepoint; see `mutateTuplesInTx` in `./store.ts`. */
+export const mutateTuplesInTx = (
+  tx: EffectPostgresTransaction<any>,
+  tenantId: string,
+  batch: TupleMutationBatch,
+): Effect.Effect<TupleMutationResult, StoreError | TupleConflictError> =>
+  needsSavepoint(batch)
+    ? tx
+        .transaction((savepoint) => applyBatch(savepoint, tenantId, batch))
+        .pipe(Effect.mapError(mapMutationError))
+    : applyBatch(tx, tenantId, batch);
 
 export const makePgStoreRegistry = (db: EffectPostgresDatabase<any>): StoreRegistryShape => ({
   createStore: (name, explicitId) => {
@@ -469,7 +497,7 @@ export const makePgTupleStore = (
         .transaction((tx) =>
           Effect.gen(function* () {
             if (enforceRls) yield* setTransactionTenantContext(tx, tenantId);
-            return yield* mutateTuplesInTx(tx, tenantId, batch);
+            return yield* applyBatch(tx, tenantId, batch);
           }),
         )
         .pipe(

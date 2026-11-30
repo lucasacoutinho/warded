@@ -1,9 +1,14 @@
 import { sql } from "drizzle-orm";
+import { DrizzlePostgresClient } from "drizzle-orm/postgres/client/effect/node";
+import * as PgDrizzle from "drizzle-orm/postgres/effect";
+import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { mutateTuplesInTx } from "../src/pg/effect.ts";
 import { PgStore, type PgWardedStore } from "../src/pg/index.ts";
-import { TENANT_STRIPES } from "../src/pg/shared.ts";
-import type { Tuple } from "../src/types.ts";
+import { MAX_INSERT_ATTEMPTS, TENANT_STRIPES } from "../src/pg/shared.ts";
+import type { Tuple, TupleCondition } from "../src/types.ts";
 import { effectEngine, promiseEngine, type TestEngine } from "./support/engines.ts";
 
 /**
@@ -22,16 +27,21 @@ const follows = (user: string, object: string): Tuple => ({
 });
 
 describe.skipIf(url === undefined)("concurrent connections on a Postgres server", () => {
+  type Tx = Parameters<PgWardedStore["inTx"]>[0];
   let store: PgWardedStore;
+  /** Drizzle rejects a pool that is used inside its own transaction callback. */
+  let other: PgWardedStore;
   const tenant = (name: string) => `${name}-${randomUUID()}`;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
   beforeAll(async () => {
     store = await PgStore.make({ url: url!, migrate: true, maxConnections: 30 });
+    other = await PgStore.make({ url: url!, maxConnections: 2 });
   }, 60_000);
 
   afterAll(async () => {
     await store?.dispose?.();
+    await other?.dispose?.();
   });
 
   test("the version counts the commits that changed something, and covers each token", async () => {
@@ -248,5 +258,146 @@ type document
     await Promise.all([swapping, ...noise]);
     expect(granted).toBe(0);
     expect(ops).toBeGreaterThan(200);
+  });
+
+  const followsP = (condition?: TupleCondition): Tuple => ({
+    ...follows("a", "p"),
+    ...(condition !== undefined ? { condition } : {}),
+  });
+  const lease = (expires_at: string): TupleCondition => ({ name: "lease", context: { expires_at } });
+  const conflict = { _tag: "TupleConflictError", kind: "condition" };
+
+  test("of two racing writes with different conditions one is told", { timeout: 60_000 }, async () => {
+    for (let i = 0; i < 40; i++) {
+      const tenant = `race-${randomUUID()}`;
+      const results = await Promise.allSettled(
+        [undefined, lease("2026-01-01T00:00:00Z"), lease("2027-01-01T00:00:00Z")].map((c) =>
+          store.tuples.mutate(tenant, { writes: [followsP(c)] }),
+        ),
+      );
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      for (const r of results) {
+        if (r.status === "rejected") expect(r.reason).toMatchObject(conflict);
+      }
+      expect(await store.tuples.getVersion(tenant)).toBe(1);
+    }
+  });
+
+  test("a write that waits for an uncommitted one sees its condition", { timeout: 60_000 }, async () => {
+    const tenant = `wait-${randomUUID()}`;
+    let second: Promise<unknown> | undefined;
+    await store.db.transaction(async (tx) => {
+      await store.inTx(tx, tenant, { writes: [followsP(lease("2027-01-01T00:00:00Z"))] });
+      second = other.tuples.mutate(tenant, { writes: [followsP()] }).catch((err: unknown) => err);
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    expect(await second).toMatchObject(conflict);
+  });
+
+  /** Run `between` after the insert skipped a stored tuple and before the store reads it back. */
+  const beforeReadBack = (tx: Tx, between: (n: number) => Promise<unknown>): Tx => {
+    let n = 0;
+    return new Proxy(tx, {
+      get: (target, key) => {
+        if (key === "select") {
+          return (columns: never) => ({
+            from: (table: never) => ({
+              where: async (where: never) => {
+                await between(n++);
+                return target.select(columns).from(table).where(where);
+              },
+            }),
+          });
+        }
+        const value = Reflect.get(target, key) as unknown;
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+
+  test("a delete after the insert skipped the tuple does not lose the write", { timeout: 60_000 }, async () => {
+    const tenant = `gone-${randomUUID()}`;
+    await store.tuples.mutate(tenant, { writes: [followsP(lease("2026-01-01T00:00:00Z"))] });
+    const result = await store.db.transaction((tx) =>
+      store.inTx(
+        beforeReadBack(tx, () => other.tuples.mutate(tenant, { deletes: [followsP()] })),
+        tenant,
+        { writes: [followsP()] },
+      ),
+    );
+    expect(result.changed).toBe(true);
+    expect((await store.tuples.readTuples(tenant)).tuples).toEqual([followsP()]);
+  });
+
+  test("a delete after the insert skipped the tuple does not lose the write, native Effect store", {
+    timeout: 60_000,
+  }, async () => {
+    const tenant = `gone-${randomUUID()}`;
+    await store.tuples.mutate(tenant, { writes: [followsP(lease("2026-01-01T00:00:00Z"))] });
+    const program = Effect.gen(function* () {
+      const db = yield* PgDrizzle.makeWithDefaults();
+      return yield* db.transaction((tx) => {
+        const hooked = new Proxy(tx, {
+          get: (target, key) => {
+            if (key === "select") {
+              return (columns: never) => ({
+                from: (table: never) => ({
+                  where: (where: never) =>
+                    Effect.promise(() => other.tuples.mutate(tenant, { deletes: [followsP()] })).pipe(
+                      Effect.andThen(target.select(columns).from(table).where(where)),
+                    ),
+                }),
+              });
+            }
+            const value = Reflect.get(target, key) as unknown;
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        return mutateTuplesInTx(hooked, tenant, { writes: [followsP()] });
+      });
+    });
+    const result = await Effect.runPromise(
+      program.pipe(Effect.provide(DrizzlePostgresClient.layer({ url: Redacted.make(url!) }))),
+    );
+    expect(result.changed).toBe(true);
+    expect((await store.tuples.readTuples(tenant)).tuples).toEqual([followsP()]);
+  });
+
+  test("a replacement after the insert skipped the tuple is compared", { timeout: 60_000 }, async () => {
+    const tenant = `swapped-${randomUUID()}`;
+    await store.tuples.mutate(tenant, { writes: [followsP()] });
+    await expect(
+      store.db.transaction((tx) =>
+        store.inTx(
+          beforeReadBack(tx, () =>
+            other.tuples.mutate(tenant, { deletes: [followsP()], writes: [followsP(lease("2026-01-01T00:00:00Z"))] }),
+          ),
+          tenant,
+          { writes: [followsP()] },
+        ),
+      ),
+    ).rejects.toMatchObject(conflict);
+  });
+
+  test("a tuple that keeps moving ends in an error", { timeout: 60_000 }, async () => {
+    const tenant = `moving-${randomUUID()}`;
+    await store.tuples.mutate(tenant, { writes: [followsP(lease("2026-01-01T00:00:00Z"))] });
+    let reads = 0;
+    await expect(
+      store.db.transaction((tx) =>
+        store.inTx(
+          new Proxy(tx, {
+            get: (target, key) => {
+              if (key === "select") return () => ({ from: () => ({ where: async () => (reads++, []) }) });
+              const value = Reflect.get(target, key) as unknown;
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          }),
+          tenant,
+          { writes: [followsP()] },
+        ),
+      ),
+    ).rejects.toMatchObject({ _tag: "StoreError" });
+    expect(reads).toBe(MAX_INSERT_ATTEMPTS);
   });
 });

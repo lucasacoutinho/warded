@@ -8,6 +8,7 @@ import type { WardedStore } from "../src/index.ts";
 import {
   formatObjectRef,
   formatUserRef,
+  tupleKeyEq,
   type AuthModel,
   type Tuple,
   type TupleInput,
@@ -269,7 +270,9 @@ describe("Postgres engines agree with the memory engine", () => {
         };
       });
       const tenantId = `random-${i}`;
-      await seed(tenantId, model, tuples);
+      // A store holds one condition per tuple and rejects a batch with two.
+      const stored = tuples.filter((t, idx) => tuples.findIndex((u) => tupleKeyEq(t, u)) === idx);
+      await seed(tenantId, model, stored);
 
       const ctx = tuples.length > 2 ? tuples.slice(0, 2).map((t) => ({ ...t, object: t.object })) : [];
       const all: Query[] = [];

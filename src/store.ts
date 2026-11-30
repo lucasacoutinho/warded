@@ -1,6 +1,7 @@
-import { StoreError, TupleConflictError, WardedValidationError } from "./errors.ts";
+import { conditionConflict, StoreError, TupleConflictError, WardedValidationError } from "./errors.ts";
 import { asReadonlyTupleIndex, TupleIndex, type ReadonlyTupleIndex } from "./eval.ts";
 import {
+  conditionEq,
   formatObjectRef,
   formatUserRef,
   freezeTupleImmutable,
@@ -45,6 +46,12 @@ export interface ListStoresOptions extends PaginationOptions {
 export interface TupleMutationBatch {
   readonly writes?: readonly Tuple[];
   readonly deletes?: readonly Tuple[];
+  /**
+   * `ignore` (the default) accepts a tuple that is already stored with the same condition. One that
+   * is stored with another condition is a `TupleConflictError` of kind `condition`: keeping the old
+   * condition would report a tightened grant that is still open. Delete and write the tuple in one
+   * batch to replace its condition.
+   */
   readonly onDuplicate?: "ignore" | "error";
   readonly onMissing?: "ignore" | "error";
 }
@@ -402,13 +409,15 @@ export function makeMemoryTupleStore(): TupleStoreBackend {
         }
         const t = frozen.value;
         const key = makeTupleKey(t);
-        if (bucket.byKey.has(key)) {
+        const stored = bucket.byKey.get(key);
+        if (stored !== undefined) {
           if (onDuplicate === "error") {
             throw new TupleConflictError({
               kind: "duplicate",
               message: `Cannot write duplicate tuple (${formatUserRef(t.user)}, ${t.relation}, ${formatObjectRef(t.object)})`,
             });
           }
+          if (!conditionEq(stored.condition, t.condition)) throw conditionConflict(t);
           return { version: bucket.version, changed: false };
         }
         bucket.byKey.set(key, t);
@@ -472,7 +481,7 @@ export function makeMemoryTupleStore(): TupleStoreBackend {
       }
 
       const toWrite: { key: string; tuple: Tuple }[] = [];
-      const writtenKeys = new Set<string>();
+      const written = new Map<string, Tuple>();
       for (let i = 0; i < writes.length; i++) {
         const frozen = freezeTupleImmutable(writes[i]!);
         if (!frozen.ok) {
@@ -480,18 +489,18 @@ export function makeMemoryTupleStore(): TupleStoreBackend {
         }
         const t = frozen.value;
         const key = makeTupleKey(t);
-        const alreadyPresent =
-          writtenKeys.has(key) || (bucket.byKey.has(key) && !deletedKeys.has(key));
-        if (alreadyPresent) {
+        const present = written.get(key) ?? (deletedKeys.has(key) ? undefined : bucket.byKey.get(key));
+        if (present !== undefined) {
           if (onDuplicate === "error") {
             throw new TupleConflictError({
               kind: "duplicate",
               message: `Cannot write duplicate tuple (${formatUserRef(t.user)}, ${t.relation}, ${formatObjectRef(t.object)})`,
             });
           }
+          if (!conditionEq(present.condition, t.condition)) throw conditionConflict(t);
           continue;
         }
-        writtenKeys.add(key);
+        written.set(key, t);
         toWrite.push({ key, tuple: t });
       }
 

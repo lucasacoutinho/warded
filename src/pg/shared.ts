@@ -1,8 +1,9 @@
 import { sql, type SQL } from "drizzle-orm";
 import { fileURLToPath } from "node:url";
-import { StoreError, TupleConflictError, WardedValidationError } from "../errors.ts";
-import type { TupleRead, TupleReadResult } from "../store.ts";
+import { conditionConflict, StoreError, TupleConflictError, WardedValidationError } from "../errors.ts";
+import type { TupleMutationBatch, TupleRead, TupleReadResult } from "../store.ts";
 import {
+  conditionEq,
   formatObjectRef,
   formatUserRef,
   freezeTupleImmutable,
@@ -13,6 +14,7 @@ import {
   type Tuple,
   type TupleChange,
   type TupleChangeOperation,
+  type TupleCondition,
 } from "../types.ts";
 
 export interface PgStoreOptions {
@@ -82,6 +84,15 @@ export const HISTORICAL_CHANGELOG_READ_OPTIONS = {
   maxContextDepth: 64,
 } as const;
 
+const rowCondition = (
+  row: Pick<RawTupleRow, "conditionName" | "conditionContext">,
+): TupleCondition | undefined =>
+  row.conditionName === null
+    ? undefined
+    : row.conditionContext !== null
+      ? { name: row.conditionName, context: row.conditionContext }
+      : { name: row.conditionName };
+
 export const rowToTupleSync = (
   tenantId: string,
   row: RawTupleRow,
@@ -93,12 +104,7 @@ export const rowToTupleSync = (
       message: `Corrupt stored user reference '${row.userRaw}' for tenant '${tenantId}'`,
     });
   }
-  const condition =
-    row.conditionName !== null
-      ? row.conditionContext !== null
-        ? { name: row.conditionName, context: row.conditionContext }
-        : { name: row.conditionName }
-      : undefined;
+  const condition = rowCondition(row);
   const frozen = freezeTupleImmutable(
     {
       object: { typeName: row.objectType, id: row.objectId },
@@ -149,7 +155,7 @@ export const prepareWriteRowsSync = (
   writes: readonly Tuple[],
   onDuplicate: "ignore" | "error",
 ): PreparedWriteRow[] | StoreError | TupleConflictError => {
-  const seenWriteKeys = new Set<string>();
+  const seen = new Map<string, Tuple>();
   const dedupedRows: PreparedWriteRow[] = [];
 
   for (let i = 0; i < writes.length; i++) {
@@ -161,16 +167,18 @@ export const prepareWriteRowsSync = (
     const t = frozen.value;
     const userRaw = formatUserRef(t.user);
     const key = `${t.object.typeName}:${t.object.id}\0${t.relation}\0${userRaw}`;
-    if (seenWriteKeys.has(key)) {
+    const earlier = seen.get(key);
+    if (earlier !== undefined) {
       if (onDuplicate === "error") {
         return new TupleConflictError({
           kind: "duplicate",
           message: `Cannot write duplicate tuple (${userRaw}, ${t.relation}, ${formatObjectRef(t.object)})`,
         });
       }
+      if (!conditionEq(earlier.condition, t.condition)) return conditionConflict(t);
       continue;
     }
-    seenWriteKeys.add(key);
+    seen.set(key, t);
     dedupedRows.push({
       tenantId,
       objectType: t.object.typeName,
@@ -184,6 +192,61 @@ export const prepareWriteRowsSync = (
 
   return dedupedRows;
 };
+
+/** Inserts a batch retries when a concurrent delete removes the tuple that made one skip. */
+export const MAX_INSERT_ATTEMPTS = 16;
+
+const rowKey = (row: Pick<RawTupleRow, "objectType" | "objectId" | "relation" | "userRaw">): string =>
+  `${row.objectType}:${row.objectId}\0${row.relation}\0${row.userRaw}`;
+
+/** Rows an `ON CONFLICT DO NOTHING` insert skipped. */
+export const skippedRows = (
+  rows: readonly PreparedWriteRow[],
+  inserted: readonly RawTupleRow[],
+): readonly PreparedWriteRow[] => {
+  if (inserted.length === rows.length) return [];
+  const keys = new Set(inserted.map(rowKey));
+  return rows.filter((row) => !keys.has(rowKey(row)));
+};
+
+/** Condition on `warded_tuples` that selects the stored rows with the keys of `rows`. */
+export const sameKeySql = (tenantId: string, rows: readonly PreparedWriteRow[]): SQL => {
+  const keys = rows.map((r) => sql`(${r.objectType}, ${r.objectId}, ${r.relation}, ${r.userRaw})`);
+  return sql`tenant_id = ${tenantId} AND (object_type, object_id, relation, user_raw) IN (${sql.join(keys, sql.raw(", "))})`;
+};
+
+/**
+ * Compare skipped rows with the stored ones. Returns the rows that are not stored any more, because
+ * a concurrent delete committed after the insert skipped them. The batch must insert those again:
+ * "already stored" would be a verdict about a tuple whose condition nobody compared.
+ */
+export const compareSkippedRows = (
+  skipped: readonly PreparedWriteRow[],
+  stored: readonly RawTupleRow[],
+): readonly PreparedWriteRow[] | StoreError | TupleConflictError => {
+  const byKey = new Map(stored.map((row) => [rowKey(row), row]));
+  const gone: PreparedWriteRow[] = [];
+  for (const row of skipped) {
+    const existing = byKey.get(rowKey(row));
+    if (existing === undefined) {
+      gone.push(row);
+      continue;
+    }
+    if (conditionEq(rowCondition(existing), rowCondition(row))) continue;
+    const tuple = rowToTupleSync(row.tenantId, row);
+    return tuple instanceof StoreError ? tuple : conditionConflict(tuple);
+  }
+  return gone;
+};
+
+/** A batch of one tuple has changed nothing when it fails. */
+export const needsSavepoint = (batch: TupleMutationBatch): boolean =>
+  (batch.writes?.length ?? 0) + (batch.deletes?.length ?? 0) > 1;
+
+export const insertAttemptsExhausted = (tenantId: string): StoreError =>
+  new StoreError({
+    message: `Concurrent deletes kept removing tuples that a write for tenant '${tenantId}' found stored`,
+  });
 
 /** Counters a tenant's version is spread over. Raising it is safe; lowering it would hide changes. */
 export const TENANT_STRIPES = 32;

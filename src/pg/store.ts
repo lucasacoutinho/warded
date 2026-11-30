@@ -36,22 +36,29 @@ import {
 import {
   bumpTenantVersionSql,
   changelogRows,
+  compareSkippedRows,
   decodeBumpedVersion,
   decodeChanges,
   decodeExecutedRowsSync,
   decodeSafePgVersionSync,
   decodeTupleReads,
   DEFAULT_MIGRATIONS_FOLDER,
+  insertAttemptsExhausted,
+  MAX_INSERT_ATTEMPTS,
   modelRowToRecord,
+  needsSavepoint,
   parseChangesToken,
   prepareWriteRowsSync,
   readChangesSql,
   rowsToTuplesSync,
+  sameKeySql,
+  skippedRows,
   storeRowToRecord,
   tenantVersionSql,
   tupleReadsSql,
   WARDED_RLS_SPECS,
   type PgStoreOptions,
+  type PreparedWriteRow,
   type RawTupleRow,
 } from "./shared.ts";
 
@@ -131,19 +138,21 @@ const readVersion = async (q: PgQueryable, tenantId: string): Promise<number> =>
   return version;
 };
 
-/**
- * Execute a Warded tuple batch mutation inside an existing Drizzle async Postgres
- * transaction so domain writes, authorization tuples, changelog rows, and version bumps
- * commit or roll back atomically.
- *
- * All write tuples are validated, frozen, and checked for intra-batch duplicates BEFORE
- * issuing any SQL DELETE or INSERT statement.
- */
-export async function mutateTuplesInTx(
+const tupleColumns = {
+  objectType: wardedTuples.objectType,
+  objectId: wardedTuples.objectId,
+  relation: wardedTuples.relation,
+  userRaw: wardedTuples.userRaw,
+  conditionName: wardedTuples.conditionName,
+  conditionContext: wardedTuples.conditionContext,
+};
+
+/** A conflict can be thrown after some rows of the batch changed. The caller must roll those back. */
+const applyBatch = async (
   tx: AnyPgAsyncTransaction,
   tenantId: string,
   batch: TupleMutationBatch,
-): Promise<TupleMutationResult> {
+): Promise<TupleMutationResult> => {
   const onDuplicate = batch.onDuplicate ?? "ignore";
   const onMissing = batch.onMissing ?? "ignore";
 
@@ -169,14 +178,7 @@ export async function mutateTuplesInTx(
             eq(wardedTuples.userRaw, formatUserRef(t.user)),
           ),
         )
-        .returning({
-          objectType: wardedTuples.objectType,
-          objectId: wardedTuples.objectId,
-          relation: wardedTuples.relation,
-          userRaw: wardedTuples.userRaw,
-          conditionName: wardedTuples.conditionName,
-          conditionContext: wardedTuples.conditionContext,
-        });
+        .returning(tupleColumns);
 
       if (deleted.length === 0) {
         if (onMissing === "error") {
@@ -191,27 +193,32 @@ export async function mutateTuplesInTx(
       deletedRows.push(deleted[0]!);
     }
 
-    let insertedRows: readonly RawTupleRow[] = [];
-    if (preparedWrites.length > 0) {
-      insertedRows = await tx
+    const insertedRows: RawTupleRow[] = [];
+    let pending: readonly PreparedWriteRow[] = preparedWrites;
+    for (let attempt = 0; pending.length > 0; attempt++) {
+      if (attempt === MAX_INSERT_ATTEMPTS) throw insertAttemptsExhausted(tenantId);
+      const inserted = await tx
         .insert(wardedTuples)
-        .values(preparedWrites)
+        .values([...pending])
         .onConflictDoNothing()
-        .returning({
-          objectType: wardedTuples.objectType,
-          objectId: wardedTuples.objectId,
-          relation: wardedTuples.relation,
-          userRaw: wardedTuples.userRaw,
-          conditionName: wardedTuples.conditionName,
-          conditionContext: wardedTuples.conditionContext,
-        });
+        .returning(tupleColumns);
+      insertedRows.push(...inserted);
 
-      if (onDuplicate === "error" && insertedRows.length < preparedWrites.length) {
+      const skipped = skippedRows(pending, inserted);
+      if (skipped.length === 0) break;
+      if (onDuplicate === "error") {
         throw new TupleConflictError({
           kind: "duplicate",
           message: `Cannot write duplicate tuple(s) for tenant '${tenantId}'`,
         });
       }
+      const stored = await tx
+        .select(tupleColumns)
+        .from(wardedTuples)
+        .where(sameKeySql(tenantId, skipped));
+      const gone = compareSkippedRows(skipped, stored);
+      if (gone instanceof StoreError || gone instanceof TupleConflictError) throw gone;
+      pending = gone;
     }
 
     if (deletedRows.length === 0 && insertedRows.length === 0) {
@@ -230,6 +237,29 @@ export async function mutateTuplesInTx(
     ];
     await tx.insert(wardedChangelog).values(logRows);
     return { version: bumped.version, changed: true };
+  } catch (err) {
+    if (err instanceof StoreError || err instanceof TupleConflictError) throw err;
+    throw new StoreError({ message: "Failed to mutate Warded tuples in transaction", cause: err });
+  }
+};
+
+/**
+ * Execute a Warded tuple batch mutation inside an existing Drizzle async Postgres
+ * transaction so domain writes, authorization tuples, changelog rows, and version bumps
+ * commit or roll back atomically.
+ *
+ * All write tuples are validated, frozen, and checked for intra-batch duplicates BEFORE
+ * issuing any SQL DELETE or INSERT statement. A batch of several tuples runs in a savepoint, so a
+ * caller that catches a conflict and commits keeps none of it.
+ */
+export async function mutateTuplesInTx(
+  tx: AnyPgAsyncTransaction,
+  tenantId: string,
+  batch: TupleMutationBatch,
+): Promise<TupleMutationResult> {
+  if (!needsSavepoint(batch)) return applyBatch(tx, tenantId, batch);
+  try {
+    return await tx.transaction((savepoint) => applyBatch(savepoint, tenantId, batch));
   } catch (err) {
     if (err instanceof StoreError || err instanceof TupleConflictError) throw err;
     throw new StoreError({ message: "Failed to mutate Warded tuples in transaction", cause: err });
@@ -439,7 +469,7 @@ export function makePgTupleStore(
       try {
         return await db.transaction(async (tx) => {
           if (enforceRls) await setTransactionTenantContext(tx, tenantId);
-          return mutateTuplesInTx(tx, tenantId, batch);
+          return applyBatch(tx, tenantId, batch);
         });
       } catch (err) {
         if (err instanceof StoreError || err instanceof TupleConflictError) throw err;
