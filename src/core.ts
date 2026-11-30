@@ -41,7 +41,7 @@ import type {
   ListObjectsRequest,
   ListUsersRequest,
 } from "./runtime.ts";
-import type { TenantSnapshot, TupleRead, TupleReadResult } from "./store.ts";
+import type { TenantSnapshot, TenantState, TupleRead, TupleReadResult } from "./store.ts";
 import {
   describeRefInput,
   formatObjectRef,
@@ -88,12 +88,12 @@ export interface CoreStore {
   readonly getModelSync?: (tenantId: string, modelId?: string) => ModelRecord | undefined;
   readonly getSnapshotIndex?: (tenantId: string) => Op<SnapshotIndex>;
   readonly getModel: (tenantId: string, modelId?: string) => Op<ModelRecord | undefined>;
-  readonly getVersion: (tenantId: string) => Op<number>;
+  readonly getState: (tenantId: string) => Op<TenantState>;
   readonly readTuples: (tenantId: string) => Op<TenantSnapshot>;
   readonly readVersionAndLatestModelId?: (
     tenantId: string,
     includeModelId: boolean,
-  ) => Op<{ readonly version: number; readonly modelId?: string }>;
+  ) => Op<TenantState>;
   /** Present only when the store has both bounded reads and snapshots. */
   readonly bounded?: {
     readonly read: (tenantId: string) => ReadTupleSets;
@@ -326,6 +326,8 @@ interface ReadRequest<A> {
 interface Answer<A> {
   readonly value: A;
   readonly version: number;
+  /** See `TupleReadResult.uncommitted`. */
+  readonly uncommitted?: boolean;
   readonly model: ModelRecord;
   /** The index the value came from, unless it came from the cache before one was read. */
   readonly index?: ReadonlyTupleIndex;
@@ -435,6 +437,7 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
       r.modelId !== undefined ? yield* resolveModelById(r.tenantId, r.modelId) : undefined;
     let speculative = false;
     let metaVersion: number | undefined;
+    let uncommitted = false;
 
     // Without a cache lookup the version is not needed up front, so the last known model is used
     // and the first read confirms that it is still the latest.
@@ -450,8 +453,9 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
         : yield* bounded.read(r.tenantId)([], { includeModelId: wantsLatest });
       verifyMinConsistency(meta.version, r.minConsistencyToken);
       metaVersion = meta.version;
+      uncommitted = meta.uncommitted === true;
       model ??= yield* resolveLatestModel(r.tenantId, meta.modelId);
-      const hit = r.fromCache?.(model, meta.version);
+      const hit = uncommitted ? undefined : r.fromCache?.(model, meta.version);
       if (hit !== undefined) return { value: hit, version: meta.version, model };
     }
 
@@ -466,6 +470,7 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
         assertSignal(r.signal);
         const verifyModel = speculative && version === undefined;
         const res = yield* readSets(reads, { includeModelId: verifyModel });
+        if (res.uncommitted === true) uncommitted = true;
         if (verifyModel && res.modelId !== record.id) throw new StaleModelHint(res.modelId);
         if (version === undefined) version = res.version;
         else if (res.version !== version) throw VERSION_MOVED;
@@ -481,13 +486,14 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
         throw e;
       }
       if (version === undefined && (speculative || metaVersion === undefined)) yield* read([]);
-      return { value, version: version ?? metaVersion!, model: record, index };
+      return { value, version: version ?? metaVersion!, uncommitted, model: record, index };
     }
 
     let attempts = r.mode === "snapshot" ? OPTIMISTIC_ATTEMPTS : 0;
     while (attempts < OPTIMISTIC_ATTEMPTS) {
       try {
-        const partsVersion = r.cachesParts && attempts === 0 ? metaVersion : undefined;
+        const partsVersion =
+          r.cachesParts && attempts === 0 && !uncommitted ? metaVersion : undefined;
         return yield* attempt(bounded.read(r.tenantId), model, partsVersion);
       } catch (e) {
         if (e instanceof StaleModelHint) {
@@ -520,13 +526,13 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
 
   function* answerFromFullSnapshot<A>(r: ReadRequest<A>, model: ModelRecord): Op<Answer<A>> {
     if (r.fromCache) {
-      const version = yield* store.getVersion(r.tenantId);
-      const hit = r.fromCache(model, version);
+      const { version, uncommitted } = yield* store.getState(r.tenantId);
+      const hit = uncommitted ? undefined : r.fromCache(model, version);
       if (hit !== undefined) return { value: hit, version, model };
     }
-    const snapshot = yield* store.readTuples(r.tenantId);
-    const index = getOrBuildTupleIndex(snapshot.tuples);
-    return { value: r.evaluate(model, index), version: snapshot.version, model };
+    const { tuples, version, uncommitted } = yield* store.readTuples(r.tenantId);
+    const index = getOrBuildTupleIndex(tuples);
+    return { value: r.evaluate(model, index), version, uncommitted: uncommitted === true, model };
   }
 
   function* answer<A>(request: ReadRequest<A>): Op<Answer<A>> {
@@ -738,7 +744,9 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
     });
     if ("cached" in res.value) return res.value;
     const contextKey = keyFor(res.model, res.index);
-    if (contextKey) storeVerdict(req, p, res.model.id, res.version, res.value, contextKey, tracker);
+    if (contextKey && !res.uncommitted) {
+      storeVerdict(req, p, res.model.id, res.version, res.value, contextKey, tracker);
+    }
     return {
       allowed: res.value.allowed,
       outcome: res.value.outcome,
@@ -917,7 +925,7 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
       cachesParts: allowCache && cache.hasTenant(req.tenantId),
       evaluate: evaluateItems,
     });
-    for (const remember of res.value.verdicts) remember(res.version);
+    if (!res.uncommitted) for (const remember of res.value.verdicts) remember(res.version);
     return { consistencyToken: res.version, results: res.value.results };
   }
 
@@ -1008,7 +1016,7 @@ export function createCore(store: CoreStore, cacheMaxEntries?: number): Decision
     });
     const contextKey = res.value.cached ? undefined : keyFor(res.model, res.index);
     const windowed = contextKey && windowFor(contextKey, tracker);
-    if (contextKey && windowed) {
+    if (contextKey && windowed && !res.uncommitted) {
       cache.putListObjects(
         req.tenantId,
         res.model.id,

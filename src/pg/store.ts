@@ -14,6 +14,7 @@ import {
   type BackendFastPath,
   type ModelStoreBackend,
   type StoreRegistryBackend,
+  type TenantState,
   type TupleMutationBatch,
   type TupleMutationResult,
   type TupleRead,
@@ -40,7 +41,7 @@ import {
   decodeBumpedVersion,
   decodeChanges,
   decodeExecutedRowsSync,
-  decodeSafePgVersionSync,
+  decodeTenantState,
   decodeTupleReads,
   DEFAULT_MIGRATIONS_FOLDER,
   insertAttemptsExhausted,
@@ -54,7 +55,7 @@ import {
   sameKeySql,
   skippedRows,
   storeRowToRecord,
-  tenantVersionSql,
+  tenantStateSql,
   tupleReadsSql,
   WARDED_RLS_SPECS,
   type PgStoreOptions,
@@ -127,16 +128,23 @@ async function runTenantScoped<A>(
   }
 }
 
-const readVersion = async (q: PgQueryable, tenantId: string): Promise<number> => {
+const readState = async (
+  q: PgQueryable,
+  tenantId: string,
+  includeModelId: boolean,
+): Promise<TenantState> => {
   const rows = decodeExecutedRowsSync(
-    await q.execute(sql`SELECT ${tenantVersionSql(tenantId)} AS version`),
-    "readVersion",
+    await q.execute(tenantStateSql(tenantId, includeModelId)),
+    "readState",
   );
   if (rows instanceof StoreError) throw rows;
-  const version = decodeSafePgVersionSync(rows[0]?.version, "readVersion");
-  if (version instanceof StoreError) throw version;
-  return version;
+  const state = decodeTenantState(tenantId, rows[0], "readState");
+  if (state instanceof StoreError) throw state;
+  return state;
 };
+
+const readVersion = async (q: PgQueryable, tenantId: string): Promise<number> =>
+  (await readState(q, tenantId, false)).version;
 
 const tupleColumns = {
   objectType: wardedTuples.objectType,
@@ -366,7 +374,7 @@ export function makePgTupleStore(
         return await db.transaction(async (tx) => {
           await tx.execute(sql.raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
           if (enforceRls) await setTransactionTenantContext(tx, tenantId);
-          const version = await readVersion(tx, tenantId);
+          const { version, uncommitted } = await readState(tx, tenantId, false);
           const tupleRows = await tx
             .select({
               objectType: wardedTuples.objectType,
@@ -381,7 +389,7 @@ export function makePgTupleStore(
 
           const tuples = rowsToTuplesSync(tenantId, tupleRows);
           if (tuples instanceof StoreError) throw tuples;
-          return { tuples, version };
+          return { tuples, version, ...(uncommitted ? { uncommitted } : {}) };
         });
       } catch (err) {
         if (err instanceof StoreError) throw err;
@@ -463,6 +471,15 @@ export function makePgTupleStore(
         enforceRls,
         `Failed to read version for tenant '${tenantId}'`,
         (q) => readVersion(q, tenantId),
+      ),
+
+    getState: (tenantId) =>
+      runTenantScoped(
+        db,
+        tenantId,
+        enforceRls,
+        `Failed to read version for tenant '${tenantId}'`,
+        (q) => readState(q, tenantId, false),
       ),
 
     async mutate(tenantId, batch) {
@@ -734,39 +751,7 @@ export function makePgBackendFastPath(
         tenantId,
         enforceRls,
         `Failed to read check metadata for tenant '${tenantId}'`,
-        async (q) => {
-          const modelExpr = includeModelId
-            ? sql`(SELECT id FROM warded_models WHERE tenant_id = ${tenantId} ORDER BY id DESC LIMIT 1)`
-            : sql`NULL::text`;
-          const res = await q.execute(
-            sql`SELECT
-              ${tenantVersionSql(tenantId)} AS version,
-              ${modelExpr} AS latest_model_id`,
-          );
-          const rows = decodeExecutedRowsSync(res, "readVersionAndLatestModelId");
-          if (rows instanceof StoreError) throw rows;
-          const row = rows[0];
-          if (!row) {
-            throw new StoreError({
-              message: `readVersionAndLatestModelId returned no rows for tenant '${tenantId}'`,
-            });
-          }
-          const version = decodeSafePgVersionSync(row.version, "readVersionAndLatestModelId");
-          if (version instanceof StoreError) throw version;
-          let latestModelId: string | undefined;
-          if (row.latest_model_id !== null && row.latest_model_id !== undefined) {
-            if (typeof row.latest_model_id !== "string") {
-              throw new StoreError({
-                message: `Malformed latest_model_id in readVersionAndLatestModelId for tenant '${tenantId}'`,
-              });
-            }
-            latestModelId = row.latest_model_id;
-          }
-          return {
-            version,
-            ...(latestModelId !== undefined ? { modelId: latestModelId } : {}),
-          };
-        },
+        (q) => readState(q, tenantId, includeModelId),
       ),
 
     async deleteStoreAtomic(storeId) {

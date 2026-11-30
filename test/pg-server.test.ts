@@ -1,11 +1,28 @@
 import { sql } from "drizzle-orm";
+import { PgClient } from "@effect/sql-pg";
+import { makeWithDefaults as makeEffectPostgres } from "drizzle-orm/effect-postgres";
 import { DrizzlePostgresClient } from "drizzle-orm/postgres/client/effect/node";
 import * as PgDrizzle from "drizzle-orm/postgres/effect";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { mutateTuplesInTx } from "../src/pg/effect.ts";
+import {
+  AssertionsStore,
+  makeWardedService,
+  ModelStore,
+  StoreRegistry,
+  TupleStore,
+  WardedBackendFastPath,
+} from "../src/effect/index.ts";
+import {
+  makePgAssertionsStore,
+  makePgBackendFastPath,
+  makePgModelStore,
+  makePgStoreRegistry,
+  makePgTupleStore,
+  mutateTuplesInTx,
+} from "../src/pg/effect.ts";
 import { PgStore, type PgWardedStore } from "../src/pg/index.ts";
 import { MAX_INSERT_ATTEMPTS, TENANT_STRIPES } from "../src/pg/shared.ts";
 import type { Tuple, TupleCondition } from "../src/types.ts";
@@ -25,6 +42,9 @@ const follows = (user: string, object: string): Tuple => ({
   relation: "follower",
   user: { kind: "direct", ref: { typeName: "user", id: user } },
 });
+
+/** A whole-tenant read sets this level itself, which an open transaction accepts only if it has it. */
+const REPEATABLE_READ = { isolationLevel: "repeatable read" } as const;
 
 describe.skipIf(url === undefined)("concurrent connections on a Postgres server", () => {
   type Tx = Parameters<PgWardedStore["inTx"]>[0];
@@ -399,5 +419,76 @@ type document
       ),
     ).rejects.toMatchObject({ _tag: "StoreError" });
     expect(reads).toBe(MAX_INSERT_ATTEMPTS);
+  });
+
+  test.each([
+    ["with bounded reads", true],
+    ["with whole-tenant reads", false],
+  ])("the Effect stores run over another Drizzle driver and its transactions, %s", { timeout: 60_000 }, async (_, bounded) => {
+    const tenantId = tenant("effect-postgres");
+    const model = `
+model
+  schema 1.1
+type user
+type profile
+  relations
+    define follower: [user]
+`;
+    const program = Effect.gen(function* () {
+      const db = yield* makeEffectPostgres();
+      const warded = yield* makeWardedService.pipe(
+        Effect.provideService(StoreRegistry, makePgStoreRegistry(db)),
+        Effect.provideService(TupleStore, makePgTupleStore(db)),
+        Effect.provideService(ModelStore, makePgModelStore(db)),
+        Effect.provideService(AssertionsStore, makePgAssertionsStore(db)),
+        bounded
+          ? Effect.provideService(WardedBackendFastPath, makePgBackendFastPath(db))
+          : (service) => service,
+      );
+      const check = (user: string) =>
+        warded.check({ tenantId, user: `user:${user}`, relation: "follower", object: "profile:p" });
+      const batch = (user: string) =>
+        warded
+          .batchCheck({
+            tenantId,
+            checks: [{ correlationId: "x", user: `user:${user}`, relation: "follower", object: "profile:p" }],
+          })
+          .pipe(Effect.map((r) => r.results.x));
+      const context = yield* Effect.context<never>();
+      yield* warded.writeAuthorizationModel(tenantId, model);
+      yield* db.transaction((tx) => mutateTuplesInTx(tx, tenantId, { writes: [follows("a", "p")] }));
+      expect(yield* check("a")).toMatchObject({ allowed: true, cached: false });
+
+      const inside = yield* db
+        .transaction((tx) =>
+          Effect.gen(function* () {
+            yield* mutateTuplesInTx(tx, tenantId, { writes: [follows("b", "p")] });
+            return yield* Effect.fail(yield* check("b"));
+          }),
+          REPEATABLE_READ,
+        )
+        .pipe(Effect.flip);
+      expect(inside).toMatchObject({ allowed: true, cached: false });
+      yield* Effect.promise(() => other.tuples.mutate(tenantId, { writes: [follows("c", "p")] }));
+      expect(yield* check("b")).toMatchObject({ allowed: false, cached: false });
+
+      // Under REPEATABLE READ the own change and a foreign commit can stand at the same version.
+      const revoked = yield* db.transaction(
+        (tx) =>
+          Effect.gen(function* () {
+            yield* mutateTuplesInTx(tx, tenantId, { deletes: [follows("a", "p")] });
+            yield* Effect.promise(() => other.tuples.mutate(tenantId, { writes: [follows("d", "p")] }));
+            // The same service, outside the transaction, caches that the grant still stands.
+            const outside = yield* Effect.promise(() => Effect.runPromiseWith(context)(check("a")));
+            expect(outside).toMatchObject({ allowed: true });
+            return [yield* check("a"), (yield* batch("a"))] as const;
+          }),
+        REPEATABLE_READ,
+      );
+      expect(revoked).toMatchObject([{ allowed: false, cached: false }, { allowed: false }]);
+    });
+    await Effect.runPromise(
+      program.pipe(Effect.provide(PgClient.layer({ url: Redacted.make(url!) })), Effect.scoped),
+    );
   });
 });

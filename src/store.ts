@@ -20,6 +20,16 @@ import {
 export interface TenantSnapshot {
   readonly tuples: readonly Tuple[];
   readonly version: number;
+  /** See `TupleReadResult.uncommitted`. */
+  readonly uncommitted?: boolean;
+}
+
+export interface TenantState {
+  readonly version: number;
+  /** Latest model id, when it was asked for and the tenant has a model. */
+  readonly modelId?: string;
+  /** See `TupleReadResult.uncommitted`. */
+  readonly uncommitted?: boolean;
 }
 
 export interface TupleFilter {
@@ -153,6 +163,12 @@ export interface TupleReadResult {
   readonly modelId?: string;
   /** Tuples found by each read, in request order. */
   readonly tuples: readonly (readonly Tuple[])[];
+  /**
+   * The reads ran in a transaction that has written something, so they may include changes that are
+   * rolled back later. Another commit can then reach the same version with other tuples, so verdicts
+   * of such a version are neither taken from a cache nor added to one.
+   */
+  readonly uncommitted?: boolean;
 }
 
 export type TupleSetReader = (reads: readonly TupleRead[]) => Promise<TupleReadResult>;
@@ -188,6 +204,8 @@ export interface TupleStoreBackend {
     options?: ReadChangesOptions,
   ) => Promise<{ readonly changes: readonly TupleChange[]; readonly continuationToken?: string }>;
   readonly getVersion: (tenantId: string) => Promise<number>;
+  /** A store whose reads can join a caller's transaction provides it, so `uncommitted` is known. */
+  readonly getState?: (tenantId: string) => Promise<TenantState>;
   readonly mutate: (
     tenantId: string,
     batch: TupleMutationBatch,
@@ -223,7 +241,7 @@ export interface BackendFastPath {
   readonly readVersionAndLatestModelId?: (
     tenantId: string,
     includeModelId: boolean,
-  ) => Promise<{ readonly version: number; readonly modelId?: string }>;
+  ) => Promise<TenantState>;
   /**
    * Answer every read and the tenant version from one consistent view. Two calls that return the
    * same version must have seen the same tuples.
