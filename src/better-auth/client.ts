@@ -15,8 +15,41 @@ import type {
   WardedSchema,
 } from "../schema.ts";
 import type { ObjectRef, TupleInput } from "../types.ts";
+import type { HasPermissionResponse } from "./permissions.ts";
+import type {
+  BetterAuthPermissionConnector,
+  BetterAuthPermissionRequest,
+  SchemaBetterAuthStatements,
+} from "./rbac.ts";
 
 export { betterAuthEntities, betterAuthSchema } from "./mapping.ts";
+export {
+  DEFAULT_ORGANIZATION_ROLE_ASSIGNEE_RELATION,
+  DEFAULT_ORGANIZATION_ROLE_ORG_RELATION,
+  DEFAULT_ORGANIZATION_ROLE_TYPE,
+  betterAuthDefaultRoles,
+  betterAuthDefaultStatements,
+  createBetterAuthSchema,
+  formatOrganizationRoleId,
+  getBetterAuthRbacMeta,
+  normalizeDynamicRoleName,
+  permissionRelationName,
+  type BetterAuthAccessControl,
+  type BetterAuthPermissionActionEntry,
+  type BetterAuthPermissionCheckEntry,
+  type BetterAuthPermissionConnector,
+  type BetterAuthPermissionRequest,
+  type BetterAuthPermissionsMap,
+  type BetterAuthRbacSchemaMeta,
+  type BetterAuthRole,
+  type BetterAuthRolesMap,
+  type BetterAuthSchemaDef,
+  type BetterAuthStatements,
+  type CreateBetterAuthSchemaOptions,
+  type SchemaBetterAuthRoles,
+  type SchemaBetterAuthStatements,
+} from "./rbac.ts";
+export type { HasPermissionResponse } from "./permissions.ts";
 export {
   betterAuthMcpEntities,
   betterAuthMcpSchema,
@@ -46,6 +79,18 @@ export interface WardedClientCallOptions<
 
 export interface WardedClientBatchCallOptions<S extends WardedSchema<any, any>> {
   readonly tenantId?: string;
+  readonly context?: SchemaAnyContext<S>;
+  readonly contextualTuples?: readonly SchemaWriteTuple<S>[];
+  readonly fetchOptions?: Readonly<Record<string, unknown>>;
+}
+
+export interface WardedClientHasPermissionParams<S extends WardedSchema<any, any>> {
+  readonly permissions: BetterAuthPermissionRequest<SchemaBetterAuthStatements<S>>;
+  readonly connector?: BetterAuthPermissionConnector;
+  readonly organizationId?: string;
+  readonly tenantId?: string;
+  readonly resource?: TypedObjectInput<SchemaTypesWithRelations<S>>;
+  readonly resourceId?: string;
   readonly context?: SchemaAnyContext<S>;
   readonly contextualTuples?: readonly SchemaWriteTuple<S>[];
   readonly fetchOptions?: Readonly<Record<string, unknown>>;
@@ -125,6 +170,10 @@ export interface WardedAuthClientActions<S extends WardedSchema<any, any>> {
       }): Promise<WardedClientResult<CheckResponse>>;
     };
 
+    readonly hasPermission: (
+      params: WardedClientHasPermissionParams<S>,
+    ) => Promise<WardedClientResult<HasPermissionResponse>>;
+
     readonly batchCan: <const TMap extends Record<string, BatchCanTargetEntry<S>>>(
       targets: TMap,
       options?: WardedClientBatchCallOptions<S>,
@@ -154,6 +203,7 @@ export function wardedClient<S extends WardedSchema<any, any>>(_schema?: S) {
       "/warded/check": "POST" as const,
       "/warded/batch-check": "POST" as const,
       "/warded/list-objects": "POST" as const,
+      "/warded/has-permission": "POST" as const,
     },
     getActions: ($fetch: BetterFetchFn): WardedAuthClientActions<S> => ({
       authz: {
@@ -178,6 +228,31 @@ export function wardedClient<S extends WardedSchema<any, any>>(_schema?: S) {
               ...(contextualTuples !== undefined ? { contextualTuples } : {}),
             },
             ...fetchOptions,
+          });
+        },
+
+        hasPermission: async (params: WardedClientHasPermissionParams<S>) => {
+          const contextualTuples = serializeContextualTuples(params.contextualTuples);
+          const resource =
+            params.resource !== undefined
+              ? formatObj(params.resource as string | ObjectRef)
+              : undefined;
+
+          return $fetch<HasPermissionResponse>("/warded/has-permission", {
+            method: "POST",
+            body: {
+              permissions: params.permissions,
+              ...(params.connector !== undefined ? { connector: params.connector } : {}),
+              ...(params.organizationId !== undefined
+                ? { organizationId: params.organizationId }
+                : {}),
+              ...(params.tenantId !== undefined ? { tenantId: params.tenantId } : {}),
+              ...(resource !== undefined ? { resource } : {}),
+              ...(params.resourceId !== undefined ? { resourceId: params.resourceId } : {}),
+              ...(params.context !== undefined ? { context: params.context } : {}),
+              ...(contextualTuples !== undefined ? { contextualTuples } : {}),
+            },
+            ...params.fetchOptions,
           });
         },
 
