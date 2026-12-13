@@ -1,5 +1,12 @@
 import type { BetterAuthPlugin } from "better-auth";
-import { APIError, createAuthEndpoint, sessionMiddleware } from "better-auth/api";
+import {
+  APIError,
+  createAuthEndpoint,
+  createAuthMiddleware,
+  getSessionFromCtx,
+  isAPIError,
+  sessionMiddleware,
+} from "better-auth/api";
 import {
   McpInsufficientScopeError,
   ResolutionTooComplexError,
@@ -61,17 +68,43 @@ import {
 import {
   betterAuthSchema,
   mapBetterAuthEventToDelta,
+  parseTeamIds,
   resolveMappingConfig,
   type BetterAuthOrgEvent,
   type RoleMappingOptions,
 } from "./mapping.ts";
+import {
+  finalizePermissionResponse,
+  formatDeniedPermissionsMessage,
+  preparePermissionBatch,
+  type HasPermissionResponse,
+  type SessionHasPermissionParams,
+} from "./permissions.ts";
+import {
+  createBetterAuthSchema,
+  formatOrganizationRoleId,
+  getBetterAuthRbacMeta,
+  modelHasRelation,
+  normalizeDynamicRoleName,
+  permissionRelationName,
+  type BetterAuthAccessControl,
+  type BetterAuthPermissionConnector,
+  type BetterAuthPermissionRequest,
+  type BetterAuthPermissionsMap,
+  type BetterAuthRolesMap,
+  type BetterAuthStatements,
+  type SchemaBetterAuthStatements,
+} from "./rbac.ts";
 
 export const MAX_BETTER_AUTH_BATCH_CHECK_SIZE = 100;
 
 export interface SessionLike {
   readonly user: { readonly id: string };
   readonly session?:
-    | { readonly activeOrganizationId?: string | null | undefined }
+    | {
+        readonly activeOrganizationId?: string | null | undefined;
+        readonly activeTeamId?: string | null | undefined;
+      }
     | null
     | undefined;
 }
@@ -82,7 +115,45 @@ export interface SessionLike {
  */
 export type BetterAuthPrincipal = SessionLike | McpPrincipal;
 
-export interface WardedBetterAuthOptions extends RoleMappingOptions {
+export interface WardedRbacOptions {
+  /** Better Auth access control instance (`createAccessControl(statements)`). Auto-detected from `createBetterAuthSchema`. */
+  readonly ac?: BetterAuthAccessControl<any>;
+  /** Better Auth static roles map (`{ owner, admin, member, ... }`). Auto-detected from `createBetterAuthSchema`. */
+  readonly roles?: BetterAuthRolesMap;
+  /** Explicit Better Auth statements map. Auto-detected from `ac` or `createBetterAuthSchema`. */
+  readonly statements?: BetterAuthStatements;
+  /** Explicit `AuthModel` used to validate relations for `hasPermission` and route guards. Auto-detected from schema. */
+  readonly model?: AuthModel;
+  /**
+   * Intercept Better Auth's `/organization/has-permission` endpoint and evaluate it through Warded.
+   * Defaults to `true` when RBAC statements are configured (via `createBetterAuthSchema`, `ac`, or `statements`),
+   * and `false` otherwise.
+   */
+  readonly interceptHasPermission?: boolean;
+  /**
+   * Tighten Better Auth's built-in organization admin routes with Warded `hooks.before` checks
+   * so exclusions (`butNot("suspended")`) and CEL conditions can deny built-in org mutations.
+   * Defaults to `false`.
+   */
+  readonly enforceOrganizationRoutes?: boolean;
+  /**
+   * Automatically compose Warded sync hooks onto Better Auth's `organization` plugin during `init()`,
+   * and sync routes Better Auth's `organizationHooks` miss (`leaveOrganization`, default team membership,
+   * `addMember({ teamId })`, and `dynamicAccessControl` role CRUD). Defaults to `true`.
+   */
+  readonly autoSync?: boolean;
+  /**
+   * Custom resolver mapping a Better Auth `(resource, action)` pair to a Warded relation name on a domain object
+   * for resource-scoped `hasPermission` calls. Defaults to checking `can_<action>`, `<action>`, `<resource>_<action>`.
+   */
+  readonly resolveResourceRelation?: (
+    resource: string,
+    action: string,
+    objectType: string,
+  ) => string | undefined;
+}
+
+export interface WardedBetterAuthOptions extends RoleMappingOptions, WardedRbacOptions {
   readonly writeTuples: (request: WriteRequest) => Promise<{ readonly consistencyToken: number }>;
   readonly readTuples?: (
     request: ReadRequest,
@@ -97,7 +168,7 @@ export interface WardedBetterAuthOptions extends RoleMappingOptions {
   readonly authorizeTenant?: (session: SessionLike, tenantId: string) => boolean | Promise<boolean>;
   readonly resolveContext?: (
     session: SessionLike,
-    info: { readonly tenantId: string },
+    info: { readonly tenantId: string; readonly activeTeamId?: string | undefined },
   ) =>
     | Readonly<Record<string, unknown>>
     | undefined
@@ -109,13 +180,13 @@ export interface WardedBetterAuthOptions extends RoleMappingOptions {
   readonly onDeleteOrganizationCleanup?: (organizationId: string, tenantId: string) => Promise<void>;
 }
 
-export interface WardedAdapterOptions extends RoleMappingOptions {
+export interface WardedAdapterOptions extends RoleMappingOptions, WardedRbacOptions {
   readonly defaultModel?: string | AuthModel | WardedSchema<any, any>;
   readonly resolveTenantId?: (organizationId: string) => string;
   readonly authorizeTenant?: (session: SessionLike, tenantId: string) => boolean | Promise<boolean>;
   readonly resolveContext?: (
     session: SessionLike,
-    info: { readonly tenantId: string },
+    info: { readonly tenantId: string; readonly activeTeamId?: string | undefined },
   ) =>
     | Readonly<Record<string, unknown>>
     | undefined
@@ -125,6 +196,96 @@ export interface WardedAdapterOptions extends RoleMappingOptions {
   readonly onSyncError?: (event: BetterAuthOrgEvent, error: unknown) => void | Promise<void>;
   readonly onError?: (error: unknown) => void | Promise<void>;
   readonly onDeleteOrganizationCleanup?: (organizationId: string, tenantId: string) => Promise<void>;
+}
+
+interface RuntimeOrgState {
+  statements?: BetterAuthStatements;
+  staticRoles?: readonly string[];
+  dynamicRoles?: boolean;
+  teamsEnabled?: boolean;
+  creatorRole?: string;
+  hasExplicitRbacConfig: boolean;
+}
+
+const runtimeOrgStateMap = new WeakMap<WardedBetterAuthOptions, RuntimeOrgState>();
+
+export const markExplicitRbacConfig = (options: WardedBetterAuthOptions): void => {
+  getOrCreateRuntimeOrgState(options).hasExplicitRbacConfig = true;
+};
+
+const getOrCreateRuntimeOrgState = (options: WardedBetterAuthOptions): RuntimeOrgState => {
+  let state = runtimeOrgStateMap.get(options);
+  if (!state) {
+    state = {
+      hasExplicitRbacConfig: Boolean(
+        options.ac?.statements || options.statements || options.roles || options.dynamicRoles,
+      ),
+    };
+    runtimeOrgStateMap.set(options, state);
+  }
+  return state;
+};
+
+const getEffectiveOptions = (options: WardedBetterAuthOptions): WardedBetterAuthOptions => {
+  const state = runtimeOrgStateMap.get(options);
+  const explicitStatements = options.statements ?? options.ac?.statements;
+  const explicitStaticRoles =
+    options.staticRoles ?? (options.roles ? Object.keys(options.roles) : undefined);
+
+  const statements = explicitStatements ?? state?.statements;
+  const staticRoles = explicitStaticRoles ?? state?.staticRoles;
+  const dynamicRoles = options.dynamicRoles ?? state?.dynamicRoles;
+
+  if (
+    statements === options.statements &&
+    staticRoles === options.staticRoles &&
+    dynamicRoles === options.dynamicRoles
+  ) {
+    return options;
+  }
+
+  return {
+    ...options,
+    ...(statements !== undefined ? { statements } : {}),
+    ...(staticRoles !== undefined ? { staticRoles } : {}),
+    ...(dynamicRoles !== undefined ? { dynamicRoles } : {}),
+  };
+};
+
+export const getEffectiveBetterAuthOptions = getEffectiveOptions;
+
+export function extractRbacOptionsFromSchema(
+  schema: WardedSchema<any, any> | undefined,
+  options?: WardedAdapterOptions,
+): Partial<WardedBetterAuthOptions> {
+  const meta = getBetterAuthRbacMeta(schema);
+  const statements = options?.statements ?? options?.ac?.statements ?? meta?.statements;
+  const staticRoles =
+    options?.staticRoles ??
+    (options?.roles ? Object.keys(options.roles) : undefined) ??
+    meta?.staticRoles;
+  const dynamicRoles = options?.dynamicRoles ?? meta?.dynamicRoles;
+  const model = options?.model ?? schema?.model;
+
+  return {
+    ...(meta !== undefined
+      ? {
+          organizationType: options?.organizationType ?? meta.organizationType,
+          organizationRoleType: options?.organizationRoleType ?? meta.organizationRoleType,
+          organizationRoleOrganizationRelation:
+            options?.organizationRoleOrganizationRelation ??
+            meta.organizationRoleOrganizationRelation,
+          organizationRoleAssigneeRelation:
+            options?.organizationRoleAssigneeRelation ?? meta.organizationRoleAssigneeRelation,
+          teamType: options?.teamType ?? meta.teamType,
+          groupType: options?.groupType ?? meta.groupType,
+        }
+      : {}),
+    ...(statements !== undefined ? { statements } : {}),
+    ...(staticRoles !== undefined ? { staticRoles } : {}),
+    ...(dynamicRoles !== undefined ? { dynamicRoles } : {}),
+    ...(model !== undefined ? { model } : {}),
+  };
 }
 
 const resolveEngine = (target: WardedEngine | WardedClient<any>): WardedEngine =>
@@ -135,16 +296,24 @@ export function createWardedAdapter(
   options?: WardedAdapterOptions,
 ): WardedBetterAuthOptions {
   const engine = resolveEngine(target);
-  const rawDefault =
-    options?.defaultModel ??
-    ("schema" in target ? target.schema.model : betterAuthSchema.model);
+  const schema = isWardedSchema(options?.defaultModel)
+    ? options.defaultModel
+    : "schema" in target && isWardedSchema(target.schema)
+      ? target.schema
+      : undefined;
+  const rawDefault = options?.defaultModel ?? schema?.model ?? betterAuthSchema.model;
   const defaultModel: string | AuthModel = isWardedSchema(rawDefault)
     ? rawDefault.model
     : rawDefault;
+  const rbacFields = extractRbacOptionsFromSchema(schema, options);
+  const resolvedModel =
+    rbacFields.model ?? (typeof defaultModel !== "string" ? defaultModel : undefined);
   const ensuredTenants = new Set<string>();
 
-  return {
+  const adapter: WardedBetterAuthOptions = {
     ...options,
+    ...rbacFields,
+    ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
     writeTuples: (req) => engine.write(req),
     readTuples: (req) => engine.read(req),
     check: (req) => engine.check(req),
@@ -159,6 +328,12 @@ export function createWardedAdapter(
       ensuredTenants.add(tenantId);
     },
   };
+
+  if (getBetterAuthRbacMeta(schema) || options?.ac || options?.statements || options?.roles) {
+    getOrCreateRuntimeOrgState(adapter).hasExplicitRbacConfig = true;
+  }
+
+  return adapter;
 }
 
 const reportSyncError = async (
@@ -231,11 +406,11 @@ export const dedupeTupleInputs = (tuples: readonly TupleInput[]): TupleInput[] =
   return out;
 };
 
-const readAllMatchingTuples = async (
+const readAllMatchingRawTuples = async (
   readTuples: NonNullable<WardedBetterAuthOptions["readTuples"]>,
   baseReq: Omit<ReadRequest, "continuationToken" | "pageSize">,
-): Promise<Array<{ readonly user: string; readonly relation: string; readonly object: string }>> => {
-  const out: Array<{ readonly user: string; readonly relation: string; readonly object: string }> = [];
+): Promise<Tuple[]> => {
+  const out: Tuple[] = [];
   let token: string | undefined;
   do {
     const page = await readTuples({
@@ -244,15 +419,23 @@ const readAllMatchingTuples = async (
       ...(token !== undefined ? { continuationToken: token } : {}),
     });
     for (const t of page.tuples) {
-      out.push({
-        user: formatUserRef(t.user),
-        relation: t.relation,
-        object: formatObjectRef(t.object),
-      });
+      out.push(t);
     }
     token = page.continuationToken;
   } while (token !== undefined);
   return out;
+};
+
+const readAllMatchingTuples = async (
+  readTuples: NonNullable<WardedBetterAuthOptions["readTuples"]>,
+  baseReq: Omit<ReadRequest, "continuationToken" | "pageSize">,
+): Promise<Array<{ readonly user: string; readonly relation: string; readonly object: string }>> => {
+  const raw = await readAllMatchingRawTuples(readTuples, baseReq);
+  return raw.map((t) => ({
+    user: formatUserRef(t.user),
+    relation: t.relation,
+    object: formatObjectRef(t.object),
+  }));
 };
 
 const readEntityCascadeDeletes = async (
@@ -268,33 +451,169 @@ const readEntityCascadeDeletes = async (
   })),
 ];
 
+const readMemberTeamCleanupDeletes = async (
+  readTuples: NonNullable<WardedBetterAuthOptions["readTuples"]>,
+  tenantId: string,
+  organizationId: string,
+  userId: string,
+  cfg: ReturnType<typeof resolveMappingConfig>,
+  isSharedTenant: boolean,
+): Promise<TupleInput[]> => {
+  const userRef = `${cfg.userType}:${userId}`;
+  const teamPrefix = `${cfg.teamType}:`;
+  const memberTuples = await readAllMatchingTuples(readTuples, {
+    tenantId,
+    user: userRef,
+    relation: cfg.teamMemberRelation,
+  });
+  const candidateTeams = memberTuples.filter((t) => t.object.startsWith(teamPrefix));
+  if (candidateTeams.length === 0) return [];
+  if (!isSharedTenant) return candidateTeams;
+
+  const orgRef = `${cfg.organizationType}:${organizationId}`;
+  const orgLinks = await readAllMatchingTuples(readTuples, {
+    tenantId,
+    user: orgRef,
+    relation: cfg.teamOrganizationRelation,
+  });
+  const orgTeamRefs = new Set(
+    orgLinks.filter((t) => t.object.startsWith(teamPrefix)).map((t) => t.object),
+  );
+  return candidateTeams.filter((t) => orgTeamRefs.has(t.object));
+};
+
+const buildOrganizationRoleUpdateBatch = async (
+  event: Extract<BetterAuthOrgEvent, { readonly kind: "organizationRoleUpdated" }>,
+  delta: { readonly tenantId: string; readonly writes: readonly TupleInput[]; readonly deletes: readonly TupleInput[] },
+  cfg: ReturnType<typeof resolveMappingConfig>,
+  readTuples: WardedBetterAuthOptions["readTuples"],
+): Promise<{ readonly writes: readonly TupleInput[]; readonly deletes: readonly TupleInput[] }> => {
+  const orgObj = `${cfg.organizationType}:${event.organizationId}`;
+  const newRoleObj = `${cfg.organizationRoleType}:${formatOrganizationRoleId(event.organizationId, event.role)}`;
+  const newRoleUserset = `${newRoleObj}#${cfg.organizationRoleAssigneeRelation}`;
+  const isRename =
+    event.previousRole !== undefined &&
+    normalizeDynamicRoleName(event.previousRole) !== normalizeDynamicRoleName(event.role);
+
+  if (isRename) {
+    if (!readTuples) {
+      throw new WardedValidationError({
+        code: 2000,
+        message:
+          "Renaming an organizationRole requires 'readTuples' to migrate assignees and userset grants atomically",
+      });
+    }
+    const oldRoleObj = `${cfg.organizationRoleType}:${formatOrganizationRoleId(event.organizationId, event.previousRole!)}`;
+    const oldRoleUserset = `${oldRoleObj}#${cfg.organizationRoleAssigneeRelation}`;
+    const onOldRole = await readAllMatchingRawTuples(readTuples, {
+      tenantId: delta.tenantId,
+      object: oldRoleObj,
+    });
+    const viaOldRole = await readAllMatchingRawTuples(readTuples, {
+      tenantId: delta.tenantId,
+      user: oldRoleUserset,
+    });
+
+    const migratedWrites: TupleInput[] = [...delta.writes];
+    for (const t of onOldRole) {
+      if (t.relation === cfg.organizationRoleOrganizationRelation) continue;
+      migratedWrites.push({
+        user: t.user,
+        relation: t.relation,
+        object: newRoleObj,
+        ...(t.condition !== undefined ? { condition: t.condition } : {}),
+      });
+    }
+    for (const t of viaOldRole) {
+      const objStr = formatObjectRef(t.object);
+      if (objStr === orgObj) continue;
+      migratedWrites.push({
+        user: newRoleUserset,
+        relation: t.relation,
+        object: objStr,
+        ...(t.condition !== undefined ? { condition: t.condition } : {}),
+      });
+    }
+
+    const deletes = dedupeTupleInputs([
+      ...delta.deletes,
+      ...onOldRole.map((t) => ({
+        user: formatUserRef(t.user),
+        relation: t.relation,
+        object: formatObjectRef(t.object),
+      })),
+      ...viaOldRole.map((t) => ({
+        user: formatUserRef(t.user),
+        relation: t.relation,
+        object: formatObjectRef(t.object),
+      })),
+    ]);
+    return { writes: dedupeTupleInputs(migratedWrites), deletes };
+  }
+
+  if (event.previousPermissions === undefined && readTuples) {
+    const existingOrgPerms = await readAllMatchingTuples(readTuples, {
+      tenantId: delta.tenantId,
+      user: newRoleUserset,
+      object: orgObj,
+    });
+    const nextPermRelations = new Set<string>();
+    for (const w of delta.writes) {
+      const objStr = typeof w.object === "string" ? w.object : formatObjectRef(w.object);
+      const usrStr = typeof w.user === "string" ? w.user : formatUserRef(w.user);
+      if (objStr === orgObj && usrStr === newRoleUserset) {
+        nextPermRelations.add(w.relation);
+      }
+    }
+    const existingPermRelations = new Set(existingOrgPerms.map((t) => t.relation));
+    const writes: TupleInput[] = [];
+    for (const w of delta.writes) {
+      const objStr = typeof w.object === "string" ? w.object : formatObjectRef(w.object);
+      const usrStr = typeof w.user === "string" ? w.user : formatUserRef(w.user);
+      if (objStr === orgObj && usrStr === newRoleUserset && existingPermRelations.has(w.relation)) {
+        continue;
+      }
+      writes.push(w);
+    }
+    const deletes: TupleInput[] = existingOrgPerms.filter(
+      (t) => !nextPermRelations.has(t.relation),
+    );
+    return { writes, deletes };
+  }
+
+  return { writes: delta.writes, deletes: delta.deletes };
+};
+
 const cleanupDeletedOrganization = async (
   organizationId: string,
   options: WardedBetterAuthOptions,
 ): Promise<{ readonly consistencyToken: number } | undefined> => {
-  const cfg = resolveMappingConfig(options);
-  const tenantId = options.resolveTenantId ? options.resolveTenantId(organizationId) : organizationId;
-  if (options.onDeleteOrganizationCleanup) {
-    await options.onDeleteOrganizationCleanup(organizationId, tenantId);
+  const effective = getEffectiveOptions(options);
+  const cfg = resolveMappingConfig(effective);
+  const tenantId = effective.resolveTenantId
+    ? effective.resolveTenantId(organizationId)
+    : organizationId;
+  if (effective.onDeleteOrganizationCleanup) {
+    await effective.onDeleteOrganizationCleanup(organizationId, tenantId);
     return undefined;
   }
-  if (!options.readTuples) {
+  if (!effective.readTuples) {
     throw new WardedValidationError({
       code: 2000,
       message:
         "Cannot clean up deleted organization without 'readTuples' or 'onDeleteOrganizationCleanup'",
     });
   }
-  if (!options.resolveTenantId) {
-    const allTenantTuples = await readAllMatchingTuples(options.readTuples, { tenantId });
+  if (!effective.resolveTenantId) {
+    const allTenantTuples = await readAllMatchingTuples(effective.readTuples, { tenantId });
     if (allTenantTuples.length > 0) {
-      return options.writeTuples({ tenantId, deletes: allTenantTuples });
+      return effective.writeTuples({ tenantId, deletes: allTenantTuples });
     }
     return undefined;
   }
   const orgRef = `${cfg.organizationType}:${organizationId}`;
-  const onOrg = await readAllMatchingTuples(options.readTuples, { tenantId, object: orgRef });
-  const fromOrg = await readAllMatchingTuples(options.readTuples, { tenantId, user: orgRef });
+  const onOrg = await readAllMatchingTuples(effective.readTuples, { tenantId, object: orgRef });
+  const fromOrg = await readAllMatchingTuples(effective.readTuples, { tenantId, user: orgRef });
   const childDeletes: TupleInput[] = [];
   const childKinds = [
     {
@@ -309,6 +628,12 @@ const cleanupDeletedOrganization = async (
       memberRelation: cfg.groupMemberRelation,
       seen: new Set<string>(),
     },
+    {
+      orgRelation: cfg.organizationRoleOrganizationRelation,
+      prefix: `${cfg.organizationRoleType}:`,
+      memberRelation: cfg.organizationRoleAssigneeRelation,
+      seen: new Set<string>(),
+    },
   ];
   for (const tuple of fromOrg) {
     for (const kind of childKinds) {
@@ -320,7 +645,7 @@ const cleanupDeletedOrganization = async (
         kind.seen.add(tuple.object);
         childDeletes.push(
           ...(await readEntityCascadeDeletes(
-            options.readTuples,
+            effective.readTuples,
             tenantId,
             tuple.object,
             kind.memberRelation,
@@ -331,7 +656,7 @@ const cleanupDeletedOrganization = async (
   }
   const deletes = dedupeTupleInputs([...onOrg, ...fromOrg, ...childDeletes]);
   if (deletes.length > 0) {
-    return options.writeTuples({ tenantId, deletes });
+    return effective.writeTuples({ tenantId, deletes });
   }
   return undefined;
 };
@@ -339,46 +664,92 @@ const cleanupDeletedOrganization = async (
 export const syncBetterAuthEvent = async (
   event: BetterAuthOrgEvent,
   options: WardedBetterAuthOptions,
-): Promise<{ readonly consistencyToken: number } | undefined> =>
-  runWithSyncErrorReporting(event, options, async () => {
+): Promise<{ readonly consistencyToken: number } | undefined> => {
+  const effective = getEffectiveOptions(options);
+  return runWithSyncErrorReporting(event, effective, async () => {
     if (event.kind === "organizationDeleted") {
-      return cleanupDeletedOrganization(event.organizationId, options);
+      return cleanupDeletedOrganization(event.organizationId, effective);
     }
-    const delta = mapBetterAuthEventToDelta(event, options);
-    if (event.kind === "teamDeleted" || event.kind === "scimGroupDeleted") {
-      if (!options.readTuples) {
+    const delta = mapBetterAuthEventToDelta(event, effective);
+    const cfg = resolveMappingConfig(effective);
+
+    if (
+      event.kind === "teamDeleted" ||
+      event.kind === "scimGroupDeleted" ||
+      event.kind === "organizationRoleDeleted"
+    ) {
+      if (!effective.readTuples) {
+        const entityLabel =
+          event.kind === "teamDeleted"
+            ? "team"
+            : event.kind === "scimGroupDeleted"
+              ? "SCIM group"
+              : "organization role";
         throw new WardedValidationError({
           code: 2000,
-          message: `Cannot clean up deleted ${event.kind === "teamDeleted" ? "team" : "SCIM group"} without 'readTuples' to revoke member tuples and userset grants`,
+          message: `Cannot clean up deleted ${entityLabel} without 'readTuples' to revoke member tuples and userset grants`,
         });
       }
-      const cfg = resolveMappingConfig(options);
       const ref =
         event.kind === "teamDeleted"
           ? `${cfg.teamType}:${event.teamId}`
-          : `${cfg.groupType}:${event.groupId}`;
+          : event.kind === "scimGroupDeleted"
+            ? `${cfg.groupType}:${event.groupId}`
+            : `${cfg.organizationRoleType}:${formatOrganizationRoleId(event.organizationId, event.role)}`;
       const memberRel =
-        event.kind === "teamDeleted" ? cfg.teamMemberRelation : cfg.groupMemberRelation;
+        event.kind === "teamDeleted"
+          ? cfg.teamMemberRelation
+          : event.kind === "scimGroupDeleted"
+            ? cfg.groupMemberRelation
+            : cfg.organizationRoleAssigneeRelation;
       const cascaded = await readEntityCascadeDeletes(
-        options.readTuples,
+        effective.readTuples,
         delta.tenantId,
         ref,
         memberRel,
       );
       const deletes = dedupeTupleInputs([...delta.deletes, ...cascaded]);
       if (deletes.length === 0) return undefined;
-      return options.writeTuples({ tenantId: delta.tenantId, deletes });
+      return effective.writeTuples({ tenantId: delta.tenantId, deletes });
     }
-    if (delta.writes.length === 0 && delta.deletes.length === 0) {
+
+    let writes: readonly TupleInput[] = delta.writes;
+    let deletes: readonly TupleInput[] = delta.deletes;
+
+    if (event.kind === "memberRemoved" && effective.readTuples) {
+      const teamDeletes = await readMemberTeamCleanupDeletes(
+        effective.readTuples,
+        delta.tenantId,
+        event.organizationId,
+        event.userId,
+        cfg,
+        Boolean(effective.resolveTenantId),
+      );
+      if (teamDeletes.length > 0) {
+        deletes = dedupeTupleInputs([...deletes, ...teamDeletes]);
+      }
+    } else if (event.kind === "organizationRoleUpdated") {
+      const planned = await buildOrganizationRoleUpdateBatch(
+        event,
+        delta,
+        cfg,
+        effective.readTuples,
+      );
+      writes = planned.writes;
+      deletes = planned.deletes;
+    }
+
+    if (writes.length === 0 && deletes.length === 0) {
       return undefined;
     }
-    if (options.ensureModel && delta.writes.length > 0) {
-      await options.ensureModel(delta.tenantId);
+    if (effective.ensureModel && writes.length > 0) {
+      await effective.ensureModel(delta.tenantId);
     }
-    return writeKeepingRevocations(delta.writes, delta.deletes, (batch) =>
-      options.writeTuples({ tenantId: delta.tenantId, ...batch }),
+    return writeKeepingRevocations(writes, deletes, (batch) =>
+      effective.writeTuples({ tenantId: delta.tenantId, ...batch }),
     );
   });
+};
 
 /**
  * Pure-Promise transactional Better Auth event sync for Drizzle async transactions (`PgStore.inTx`).
@@ -404,21 +775,33 @@ export async function syncBetterAuthEventInTx(
     });
   }
   const delta = mapBetterAuthEventToDelta(event, options);
+  const cfg = resolveMappingConfig(options);
+  let rawWrites: readonly TupleInput[] = delta.writes;
   let rawDeletes: readonly TupleInput[] = delta.deletes;
-  if (event.kind === "teamDeleted" || event.kind === "scimGroupDeleted") {
+
+  if (
+    event.kind === "teamDeleted" ||
+    event.kind === "scimGroupDeleted" ||
+    event.kind === "organizationRoleDeleted"
+  ) {
     if (!options?.readTuplesInTx) {
       throw new WardedValidationError({
         code: 2000,
-        message: `${event.kind} requires enumerating member tuples and #member userset grants; pass options.readTuplesInTx to revoke atomically inside the transaction, or use syncBetterAuthEvent with readTuples`,
+        message: `${event.kind} requires enumerating member tuples and userset grants; pass options.readTuplesInTx to revoke atomically inside the transaction, or use syncBetterAuthEvent with readTuples`,
       });
     }
-    const cfg = resolveMappingConfig(options);
     const ref =
       event.kind === "teamDeleted"
         ? `${cfg.teamType}:${event.teamId}`
-        : `${cfg.groupType}:${event.groupId}`;
+        : event.kind === "scimGroupDeleted"
+          ? `${cfg.groupType}:${event.groupId}`
+          : `${cfg.organizationRoleType}:${formatOrganizationRoleId(event.organizationId, event.role)}`;
     const memberRel =
-      event.kind === "teamDeleted" ? cfg.teamMemberRelation : cfg.groupMemberRelation;
+      event.kind === "teamDeleted"
+        ? cfg.teamMemberRelation
+        : event.kind === "scimGroupDeleted"
+          ? cfg.groupMemberRelation
+          : cfg.organizationRoleAssigneeRelation;
     const cascaded = await readEntityCascadeDeletes(
       options.readTuplesInTx,
       delta.tenantId,
@@ -426,12 +809,34 @@ export async function syncBetterAuthEventInTx(
       memberRel,
     );
     rawDeletes = dedupeTupleInputs([...delta.deletes, ...cascaded]);
+  } else if (event.kind === "memberRemoved" && options?.readTuplesInTx) {
+    const teamDeletes = await readMemberTeamCleanupDeletes(
+      options.readTuplesInTx,
+      delta.tenantId,
+      event.organizationId,
+      event.userId,
+      cfg,
+      Boolean(options.resolveTenantId),
+    );
+    if (teamDeletes.length > 0) {
+      rawDeletes = dedupeTupleInputs([...rawDeletes, ...teamDeletes]);
+    }
+  } else if (event.kind === "organizationRoleUpdated") {
+    const planned = await buildOrganizationRoleUpdateBatch(
+      event,
+      delta,
+      cfg,
+      options?.readTuplesInTx,
+    );
+    rawWrites = planned.writes;
+    rawDeletes = planned.deletes;
   }
-  if (delta.writes.length === 0 && rawDeletes.length === 0) {
+
+  if (rawWrites.length === 0 && rawDeletes.length === 0) {
     return undefined;
   }
   const writes: Tuple[] = [];
-  for (const w of delta.writes) {
+  for (const w of rawWrites) {
     const t = normalizeTuple(w);
     if (!t) {
       throw new WardedValidationError({
@@ -458,177 +863,219 @@ export async function syncBetterAuthEventInTx(
   return { consistencyToken: version };
 }
 
+const WARDED_SYNC_HOOK_SYMBOL = Symbol("warded.organizationSyncHook");
+
+const markSyncHook = <T extends (...args: any[]) => any>(fn: T): T => {
+  Object.defineProperty(fn, WARDED_SYNC_HOOK_SYMBOL, { value: true });
+  return fn;
+};
+
+const isWardedSyncHook = (fn: unknown): boolean =>
+  typeof fn === "function" &&
+  Boolean((fn as unknown as Record<symbol, unknown>)[WARDED_SYNC_HOOK_SYMBOL]);
+
 export function createOrganizationSyncHooks(options: WardedBetterAuthOptions) {
   return {
-    afterCreateOrganization: async (data: {
-      readonly organization: { readonly id: string };
-      readonly member: {
-        readonly organizationId: string;
-        readonly userId: string;
-        readonly role: string;
-      };
-    }) => {
-      await syncBetterAuthEvent(
-        {
-          kind: "organizationCreated",
-          organizationId: data.organization.id,
-          creatorUserId: data.member.userId,
-          creatorRole: data.member.role,
-        },
-        options,
-      );
-    },
+    afterCreateOrganization: markSyncHook(
+      async (data: {
+        readonly organization: { readonly id: string };
+        readonly member: {
+          readonly organizationId: string;
+          readonly userId: string;
+          readonly role: string;
+        };
+      }) => {
+        await syncBetterAuthEvent(
+          {
+            kind: "organizationCreated",
+            organizationId: data.organization.id,
+            creatorUserId: data.member.userId,
+            creatorRole: data.member.role,
+          },
+          options,
+        );
+      },
+    ),
 
-    beforeDeleteOrganization: async (_data: { readonly organization: { readonly id: string } }) => {
-      if (!options.readTuples && !options.onDeleteOrganizationCleanup) {
-        throw new WardedValidationError({
-          code: 2000,
-          message:
-            "Cannot delete organization without 'readTuples' or 'onDeleteOrganizationCleanup' configured to revoke Warded tuples",
-        });
-      }
-    },
+    beforeDeleteOrganization: markSyncHook(
+      async (_data: { readonly organization: { readonly id: string } }) => {
+        const effective = getEffectiveOptions(options);
+        if (!effective.readTuples && !effective.onDeleteOrganizationCleanup) {
+          throw new WardedValidationError({
+            code: 2000,
+            message:
+              "Cannot delete organization without 'readTuples' or 'onDeleteOrganizationCleanup' configured to revoke Warded tuples",
+          });
+        }
+      },
+    ),
 
-    afterDeleteOrganization: async (data: { readonly organization: { readonly id: string } }) => {
-      await syncBetterAuthEvent(
-        { kind: "organizationDeleted", organizationId: data.organization.id },
-        options,
-      );
-    },
+    afterDeleteOrganization: markSyncHook(
+      async (data: { readonly organization: { readonly id: string } }) => {
+        await syncBetterAuthEvent(
+          { kind: "organizationDeleted", organizationId: data.organization.id },
+          options,
+        );
+      },
+    ),
 
-    afterAddMember: async (data: {
-      readonly member: {
-        readonly organizationId: string;
-        readonly userId: string;
-        readonly role: string;
-      };
-    }) => {
-      await syncBetterAuthEvent(
-        {
-          kind: "memberCreated",
-          organizationId: data.member.organizationId,
-          userId: data.member.userId,
-          role: data.member.role,
-        },
-        options,
-      );
-    },
+    afterAddMember: markSyncHook(
+      async (data: {
+        readonly member: {
+          readonly organizationId: string;
+          readonly userId: string;
+          readonly role: string;
+        };
+      }) => {
+        await syncBetterAuthEvent(
+          {
+            kind: "memberCreated",
+            organizationId: data.member.organizationId,
+            userId: data.member.userId,
+            role: data.member.role,
+          },
+          options,
+        );
+      },
+    ),
 
-    afterAcceptInvitation: async (data: {
-      readonly member: {
-        readonly organizationId: string;
-        readonly userId: string;
-        readonly role: string;
-      };
-    }) => {
-      await syncBetterAuthEvent(
-        {
-          kind: "memberCreated",
-          organizationId: data.member.organizationId,
-          userId: data.member.userId,
-          role: data.member.role,
-        },
-        options,
-      );
-    },
+    afterAcceptInvitation: markSyncHook(
+      async (data: {
+        readonly member: {
+          readonly organizationId: string;
+          readonly userId: string;
+          readonly role: string;
+        };
+        readonly invitation?: {
+          readonly teamId?: string | null | undefined;
+        };
+      }) => {
+        const teamIds = parseTeamIds(data.invitation?.teamId);
+        await syncBetterAuthEvent(
+          {
+            kind: "memberCreated",
+            organizationId: data.member.organizationId,
+            userId: data.member.userId,
+            role: data.member.role,
+            ...(teamIds.length > 0 ? { teamIds } : {}),
+          },
+          options,
+        );
+      },
+    ),
 
-    afterUpdateMemberRole: async (data: {
-      readonly member: {
-        readonly organizationId: string;
-        readonly userId: string;
-        readonly role: string;
-      };
-      readonly previousRole: string;
-    }) => {
-      await syncBetterAuthEvent(
-        {
-          kind: "memberRoleUpdated",
-          organizationId: data.member.organizationId,
-          userId: data.member.userId,
-          previousRole: data.previousRole,
-          nextRole: data.member.role,
-        },
-        options,
-      );
-    },
+    afterUpdateMemberRole: markSyncHook(
+      async (data: {
+        readonly member: {
+          readonly organizationId: string;
+          readonly userId: string;
+          readonly role: string;
+        };
+        readonly previousRole: string;
+      }) => {
+        await syncBetterAuthEvent(
+          {
+            kind: "memberRoleUpdated",
+            organizationId: data.member.organizationId,
+            userId: data.member.userId,
+            previousRole: data.previousRole,
+            nextRole: data.member.role,
+          },
+          options,
+        );
+      },
+    ),
 
-    afterRemoveMember: async (data: {
-      readonly member: {
-        readonly organizationId: string;
-        readonly userId: string;
-        readonly role: string;
-      };
-    }) => {
-      await syncBetterAuthEvent(
-        {
-          kind: "memberRemoved",
-          organizationId: data.member.organizationId,
-          userId: data.member.userId,
-          role: data.member.role,
-        },
-        options,
-      );
-    },
+    afterRemoveMember: markSyncHook(
+      async (data: {
+        readonly member: {
+          readonly organizationId: string;
+          readonly userId: string;
+          readonly role: string;
+        };
+      }) => {
+        await syncBetterAuthEvent(
+          {
+            kind: "memberRemoved",
+            organizationId: data.member.organizationId,
+            userId: data.member.userId,
+            role: data.member.role,
+          },
+          options,
+        );
+      },
+    ),
 
-    afterCreateTeam: async (data: {
-      readonly team: { readonly id: string; readonly organizationId: string };
-    }) => {
-      await syncBetterAuthEvent(
-        { kind: "teamCreated", organizationId: data.team.organizationId, teamId: data.team.id },
-        options,
-      );
-    },
+    afterCreateTeam: markSyncHook(
+      async (data: {
+        readonly team: { readonly id: string; readonly organizationId: string };
+      }) => {
+        await syncBetterAuthEvent(
+          { kind: "teamCreated", organizationId: data.team.organizationId, teamId: data.team.id },
+          options,
+        );
+      },
+    ),
 
-    beforeDeleteTeam: async (_data: {
-      readonly team: { readonly id: string; readonly organizationId: string };
-    }) => {
-      if (!options.readTuples) {
-        throw new WardedValidationError({
-          code: 2000,
-          message:
-            "Cannot delete team without 'readTuples' configured to revoke member tuples and userset grants",
-        });
-      }
-    },
+    beforeDeleteTeam: markSyncHook(
+      async (_data: {
+        readonly team: { readonly id: string; readonly organizationId: string };
+      }) => {
+        const effective = getEffectiveOptions(options);
+        if (!effective.readTuples) {
+          throw new WardedValidationError({
+            code: 2000,
+            message:
+              "Cannot delete team without 'readTuples' configured to revoke member tuples and userset grants",
+          });
+        }
+      },
+    ),
 
-    afterDeleteTeam: async (data: {
-      readonly team: { readonly id: string; readonly organizationId: string };
-    }) => {
-      await syncBetterAuthEvent(
-        { kind: "teamDeleted", organizationId: data.team.organizationId, teamId: data.team.id },
-        options,
-      );
-    },
+    afterDeleteTeam: markSyncHook(
+      async (data: {
+        readonly team: { readonly id: string; readonly organizationId: string };
+      }) => {
+        await syncBetterAuthEvent(
+          { kind: "teamDeleted", organizationId: data.team.organizationId, teamId: data.team.id },
+          options,
+        );
+      },
+    ),
 
-    afterAddTeamMember: async (data: {
-      readonly team: { readonly id: string; readonly organizationId: string };
-      readonly teamMember: { readonly userId: string };
-    }) => {
-      await syncBetterAuthEvent(
-        {
-          kind: "teamMemberAdded",
-          organizationId: data.team.organizationId,
-          teamId: data.team.id,
-          userId: data.teamMember.userId,
-        },
-        options,
-      );
-    },
+    afterAddTeamMember: markSyncHook(
+      async (data: {
+        readonly team: { readonly id: string; readonly organizationId: string };
+        readonly teamMember: { readonly userId: string };
+      }) => {
+        await syncBetterAuthEvent(
+          {
+            kind: "teamMemberAdded",
+            organizationId: data.team.organizationId,
+            teamId: data.team.id,
+            userId: data.teamMember.userId,
+          },
+          options,
+        );
+      },
+    ),
 
-    afterRemoveTeamMember: async (data: {
-      readonly team: { readonly id: string; readonly organizationId: string };
-      readonly teamMember: { readonly userId: string };
-    }) => {
-      await syncBetterAuthEvent(
-        {
-          kind: "teamMemberRemoved",
-          organizationId: data.team.organizationId,
-          teamId: data.team.id,
-          userId: data.teamMember.userId,
-        },
-        options,
-      );
-    },
+    afterRemoveTeamMember: markSyncHook(
+      async (data: {
+        readonly team: { readonly id: string; readonly organizationId: string };
+        readonly teamMember: { readonly userId: string };
+      }) => {
+        await syncBetterAuthEvent(
+          {
+            kind: "teamMemberRemoved",
+            organizationId: data.team.organizationId,
+            teamId: data.team.id,
+            userId: data.teamMember.userId,
+          },
+          options,
+        );
+      },
+    ),
   };
 }
 
@@ -795,6 +1242,151 @@ export async function assertSessionPermission(
     });
   }
   return res;
+}
+
+const executePermissionBatch = async (
+  options: WardedBetterAuthOptions,
+  tenantId: string,
+  checks: readonly BatchCheckItem[],
+): Promise<{
+  readonly results: Record<string, boolean>;
+  readonly consistencyToken: number;
+}> => {
+  const results = Object.create(null) as Record<string, boolean>;
+  if (checks.length === 0) {
+    return { results, consistencyToken: 0 };
+  }
+  if (options.batchCheck) {
+    const batch = await options.batchCheck({ tenantId, checks });
+    for (const [key, entry] of Object.entries(batch.results)) {
+      results[key] = "allowed" in entry ? entry.allowed : false;
+    }
+    return { results, consistencyToken: batch.consistencyToken };
+  }
+  if (!options.check) {
+    throw new APIError("INTERNAL_SERVER_ERROR", {
+      message: "Warded Better Auth plugin requires 'batchCheck' or 'check' callback for permission checks",
+    });
+  }
+  const checkFn = options.check;
+  let consistencyToken = 0;
+  await Promise.all(
+    checks.map(async (item) => {
+      const res = await checkFn({
+        tenantId,
+        user: item.user,
+        relation: item.relation,
+        object: item.object,
+        ...(item.context !== undefined ? { context: item.context } : {}),
+        ...(item.contextualTuples !== undefined ? { contextualTuples: item.contextualTuples } : {}),
+      });
+      results[item.correlationId] = res.allowed;
+      if (res.consistencyToken > consistencyToken) consistencyToken = res.consistencyToken;
+    }),
+  );
+  return { results, consistencyToken };
+};
+
+const resolveTrustedPermissionScope = (
+  options: WardedBetterAuthOptions,
+  principal: BetterAuthPrincipal | null | undefined,
+  params: { readonly tenantId?: string; readonly organizationId?: string },
+): {
+  readonly userId: string;
+  readonly tenantId: string;
+  readonly organizationId?: string;
+  readonly mcpPrincipal?: McpPrincipal;
+} => {
+  const mappedExplicitOrgTenant =
+    params.organizationId !== undefined
+      ? options.resolveTenantId
+        ? options.resolveTenantId(params.organizationId)
+        : params.organizationId
+      : undefined;
+  const scope = resolveTrustedServerScope(
+    options,
+    principal,
+    params.tenantId ?? mappedExplicitOrgTenant,
+  );
+  const organizationId =
+    params.organizationId ??
+    (scope.mcpPrincipal
+      ? scope.mcpPrincipal.tenantId
+      : (principal as SessionLike).session?.activeOrganizationId ?? undefined) ??
+    (!options.resolveTenantId ? scope.tenantId : undefined);
+  return {
+    ...scope,
+    ...(organizationId !== undefined ? { organizationId } : {}),
+  };
+};
+
+const runSessionHasPermission = async (
+  options: WardedBetterAuthOptions,
+  principal: BetterAuthPrincipal | null | undefined,
+  params: SessionHasPermissionParams,
+  requireAllowed: boolean,
+): Promise<HasPermissionResponse> => {
+  const effective = getEffectiveOptions(options);
+  if (!effective.batchCheck && !effective.check) {
+    throw new APIError("INTERNAL_SERVER_ERROR", {
+      message: "Warded Better Auth plugin requires 'batchCheck' or 'check' callback for permission checks",
+    });
+  }
+  try {
+    const scope = resolveTrustedPermissionScope(effective, principal, params);
+    const cfg = resolveMappingConfig(effective);
+    const context = scope.mcpPrincipal
+      ? buildMcpContext(
+          scope.mcpPrincipal,
+          params.context !== undefined ? { extraContext: params.context } : undefined,
+        )
+      : params.context;
+    const plan = preparePermissionBatch({
+      config: effective,
+      user: `${cfg.userType}:${scope.userId}`,
+      ...(scope.organizationId !== undefined ? { organizationId: scope.organizationId } : {}),
+      params: {
+        permissions: params.permissions as Readonly<Record<string, unknown>>,
+        ...(params.connector !== undefined ? { connector: params.connector } : {}),
+        ...(params.resource !== undefined ? { resource: params.resource } : {}),
+        ...(params.resourceId !== undefined ? { resourceId: params.resourceId } : {}),
+        ...(context !== undefined ? { context } : {}),
+        ...(params.contextualTuples !== undefined
+          ? { contextualTuples: params.contextualTuples }
+          : {}),
+      },
+    });
+    const { results, consistencyToken } = await executePermissionBatch(
+      effective,
+      scope.tenantId,
+      plan.checks,
+    );
+    const response = finalizePermissionResponse(plan, results, consistencyToken);
+    if (requireAllowed && !response.allowed) {
+      throw new APIError("FORBIDDEN", {
+        message: formatDeniedPermissionsMessage(plan, response.results),
+      });
+    }
+    return response;
+  } catch (err) {
+    return mapWardedToApiError(err, effective);
+  }
+};
+
+export function hasSessionPermission(
+  options: WardedBetterAuthOptions,
+  principal: BetterAuthPrincipal | null | undefined,
+  params: SessionHasPermissionParams,
+): Promise<HasPermissionResponse> {
+  return runSessionHasPermission(options, principal, params, false);
+}
+
+export function assertSessionHasPermission(
+  options: WardedBetterAuthOptions,
+  principal: BetterAuthPrincipal | null | undefined,
+  params: SessionHasPermissionParams,
+): Promise<HasPermissionResponse> {
+  return runSessionHasPermission(options, principal, params, true);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1016,10 +1608,315 @@ const WardedBatchCheckBodySchema = makeStandardSchema<BatchCheckBody>((raw) => {
   };
 });
 
+interface HasPermissionBody {
+  readonly tenantId?: string;
+  readonly organizationId?: string;
+  readonly permissions: Readonly<Record<string, unknown>>;
+  readonly connector?: BetterAuthPermissionConnector;
+  readonly resource?: string;
+  readonly resourceId?: string;
+  readonly context?: Readonly<Record<string, unknown>>;
+  readonly contextualTuples?: readonly WireTupleBody[];
+}
+
+const WardedHasPermissionBodySchema = makeStandardSchema<HasPermissionBody>((raw) => {
+  if (!isPlainObj(raw)) return { issues: [{ message: "Expected JSON object body" }] };
+  if (raw.tenantId !== undefined && typeof raw.tenantId !== "string") {
+    return { issues: [{ message: "Expected string tenantId", path: ["tenantId"] }] };
+  }
+  if (raw.organizationId !== undefined && typeof raw.organizationId !== "string") {
+    return { issues: [{ message: "Expected string organizationId", path: ["organizationId"] }] };
+  }
+  if (!isPlainObj(raw.permissions)) {
+    return { issues: [{ message: "Expected object permissions", path: ["permissions"] }] };
+  }
+  for (const [resKey, entry] of Object.entries(raw.permissions)) {
+    if (entry === undefined) continue;
+    if (Array.isArray(entry)) {
+      if (!entry.every((a) => typeof a === "string")) {
+        return {
+          issues: [
+            { message: "Expected string actions array", path: ["permissions", resKey] },
+          ],
+        };
+      }
+      continue;
+    }
+    if (isPlainObj(entry)) {
+      if (!Array.isArray(entry.actions) || !entry.actions.every((a) => typeof a === "string")) {
+        return {
+          issues: [
+            {
+              message: "Expected string actions array",
+              path: ["permissions", resKey, "actions"],
+            },
+          ],
+        };
+      }
+      if (
+        entry.connector !== undefined &&
+        entry.connector !== "AND" &&
+        entry.connector !== "OR"
+      ) {
+        return {
+          issues: [
+            {
+              message: "Expected connector 'AND' or 'OR'",
+              path: ["permissions", resKey, "connector"],
+            },
+          ],
+        };
+      }
+      continue;
+    }
+    return {
+      issues: [
+        {
+          message: "Expected actions array or { actions, connector } object",
+          path: ["permissions", resKey],
+        },
+      ],
+    };
+  }
+  if (raw.connector !== undefined && raw.connector !== "AND" && raw.connector !== "OR") {
+    return { issues: [{ message: "Expected connector 'AND' or 'OR'", path: ["connector"] }] };
+  }
+  if (raw.resource !== undefined && typeof raw.resource !== "string") {
+    return { issues: [{ message: "Expected string resource", path: ["resource"] }] };
+  }
+  if (raw.resourceId !== undefined && typeof raw.resourceId !== "string") {
+    return { issues: [{ message: "Expected string resourceId", path: ["resourceId"] }] };
+  }
+  if (raw.context !== undefined && !isPlainObj(raw.context)) {
+    return { issues: [{ message: "Expected object context", path: ["context"] }] };
+  }
+  const tuples = validateWireTuples(raw.contextualTuples, ["contextualTuples"]);
+  if (tuples.issues) return tuples;
+  return {
+    value: {
+      ...(raw.tenantId !== undefined ? { tenantId: raw.tenantId } : {}),
+      ...(raw.organizationId !== undefined ? { organizationId: raw.organizationId } : {}),
+      permissions: raw.permissions,
+      ...(raw.connector !== undefined ? { connector: raw.connector } : {}),
+      ...(raw.resource !== undefined ? { resource: raw.resource } : {}),
+      ...(raw.resourceId !== undefined ? { resourceId: raw.resourceId } : {}),
+      ...(raw.context !== undefined ? { context: raw.context } : {}),
+      ...(tuples.value !== undefined ? { contextualTuples: tuples.value } : {}),
+    },
+  };
+});
+
+interface PendingRoleSnapshot {
+  readonly organizationId: string;
+  readonly role: string;
+  readonly permissions: BetterAuthPermissionsMap;
+}
+
+interface GuardedOrgRouteSpec {
+  readonly resource: string;
+  readonly action: string;
+  readonly resolveOrgId: (
+    ctx: {
+      readonly body?: unknown;
+      readonly query?: unknown;
+      readonly context: {
+        readonly adapter: {
+          readonly findOne: (q: {
+            readonly model: string;
+            readonly where: readonly {
+              readonly field: string;
+              readonly value: unknown;
+              readonly operator?: string;
+              readonly connector?: string;
+            }[];
+          }) => Promise<Record<string, unknown> | null>;
+        };
+      };
+    },
+    session: SessionLike,
+  ) => Promise<string | undefined> | string | undefined;
+}
+
+const bodyOrgIdOrActive = (
+  ctx: { readonly body?: unknown },
+  session: SessionLike,
+): string | undefined => {
+  const body = isPlainObj(ctx.body) ? ctx.body : undefined;
+  const fromBody =
+    typeof body?.organizationId === "string" && body.organizationId.length > 0
+      ? body.organizationId
+      : undefined;
+  return fromBody ?? session.session?.activeOrganizationId ?? undefined;
+};
+
+const queryOrgIdOrActive = (
+  ctx: { readonly query?: unknown },
+  session: SessionLike,
+): string | undefined => {
+  const query = isPlainObj(ctx.query) ? ctx.query : undefined;
+  const fromQuery =
+    typeof query?.organizationId === "string" && query.organizationId.length > 0
+      ? query.organizationId
+      : undefined;
+  return fromQuery ?? session.session?.activeOrganizationId ?? undefined;
+};
+
+const GUARDED_ORG_ROUTES: Readonly<Record<string, GuardedOrgRouteSpec>> = {
+  "/organization/update": {
+    resource: "organization",
+    action: "update",
+    resolveOrgId: bodyOrgIdOrActive,
+  },
+  "/organization/delete": {
+    resource: "organization",
+    action: "delete",
+    resolveOrgId: (ctx) => {
+      const body = isPlainObj(ctx.body) ? ctx.body : undefined;
+      return typeof body?.organizationId === "string" && body.organizationId.length > 0
+        ? body.organizationId
+        : undefined;
+    },
+  },
+  "/organization/invite-member": {
+    resource: "invitation",
+    action: "create",
+    resolveOrgId: bodyOrgIdOrActive,
+  },
+  "/organization/cancel-invitation": {
+    resource: "invitation",
+    action: "cancel",
+    resolveOrgId: async (ctx, session) => {
+      const body = isPlainObj(ctx.body) ? ctx.body : undefined;
+      if (typeof body?.invitationId === "string" && body.invitationId.length > 0) {
+        const inv = await ctx.context.adapter
+          .findOne({
+            model: "invitation",
+            where: [{ field: "id", value: body.invitationId, operator: "eq" }],
+          })
+          .catch(() => null);
+        if (inv && typeof inv.organizationId === "string") {
+          return inv.organizationId;
+        }
+      }
+      return session.session?.activeOrganizationId ?? undefined;
+    },
+  },
+  "/organization/remove-member": {
+    resource: "member",
+    action: "delete",
+    resolveOrgId: bodyOrgIdOrActive,
+  },
+  "/organization/update-member-role": {
+    resource: "member",
+    action: "update",
+    resolveOrgId: bodyOrgIdOrActive,
+  },
+  "/organization/create-team": {
+    resource: "team",
+    action: "create",
+    resolveOrgId: bodyOrgIdOrActive,
+  },
+  "/organization/update-team": {
+    resource: "team",
+    action: "update",
+    resolveOrgId: (ctx, session) => {
+      const body = isPlainObj(ctx.body) ? ctx.body : undefined;
+      const data = isPlainObj(body?.data) ? body.data : undefined;
+      const fromData =
+        typeof data?.organizationId === "string" && data.organizationId.length > 0
+          ? data.organizationId
+          : undefined;
+      return fromData ?? session.session?.activeOrganizationId ?? undefined;
+    },
+  },
+  "/organization/remove-team": {
+    resource: "team",
+    action: "delete",
+    resolveOrgId: bodyOrgIdOrActive,
+  },
+  "/organization/create-role": {
+    resource: "ac",
+    action: "create",
+    resolveOrgId: bodyOrgIdOrActive,
+  },
+  "/organization/update-role": {
+    resource: "ac",
+    action: "update",
+    resolveOrgId: bodyOrgIdOrActive,
+  },
+  "/organization/delete-role": {
+    resource: "ac",
+    action: "delete",
+    resolveOrgId: bodyOrgIdOrActive,
+  },
+  "/organization/list-roles": {
+    resource: "ac",
+    action: "read",
+    resolveOrgId: queryOrgIdOrActive,
+  },
+  "/organization/get-role": {
+    resource: "ac",
+    action: "read",
+    resolveOrgId: queryOrgIdOrActive,
+  },
+};
+
+const parsePermissionJson = (raw: unknown): BetterAuthPermissionsMap => {
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return isPlainObj(parsed) ? (parsed as BetterAuthPermissionsMap) : {};
+    } catch {
+      return {};
+    }
+  }
+  return isPlainObj(raw) ? (raw as BetterAuthPermissionsMap) : {};
+};
+
+const lookupOrganizationRoleRow = async (
+  adapter: {
+    readonly findOne: (q: {
+      readonly model: string;
+      readonly where: readonly {
+        readonly field: string;
+        readonly value: unknown;
+        readonly operator?: string;
+        readonly connector?: string;
+      }[];
+    }) => Promise<Record<string, unknown> | null>;
+  },
+  organizationId: string,
+  body: Record<string, unknown>,
+): Promise<Record<string, unknown> | null> => {
+  const roleName =
+    typeof body.roleName === "string" && body.roleName.length > 0 ? body.roleName : undefined;
+  const roleId = typeof body.roleId === "string" && body.roleId.length > 0 ? body.roleId : undefined;
+  if (!roleName && !roleId) return null;
+  const field = roleName ? "role" : "id";
+  const value = roleName ?? roleId!;
+  return adapter
+    .findOne({
+      model: "organizationRole",
+      where: [
+        { field: "organizationId", value: organizationId, operator: "eq", connector: "AND" },
+        { field, value, operator: "eq", connector: "AND" },
+      ],
+    })
+    .catch(() => null);
+};
+
 export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
-  const cfg = resolveMappingConfig(options);
   const allowedClientKeys = new Set(options.allowClientContextKeys ?? []);
   const allowClientTuples = options.allowClientContextualTuples === true;
+  const pendingRoleOps = new WeakMap<object, PendingRoleSnapshot>();
+  const runtimeState = getOrCreateRuntimeOrgState(options);
+
+  const shouldInterceptHasPermission = (): boolean => {
+    if (options.interceptHasPermission !== undefined) {
+      return options.interceptHasPermission;
+    }
+    return runtimeState.hasExplicitRbacConfig;
+  };
 
   const sanitizeClientContextualTuples = (
     tuples?: readonly TupleInput[],
@@ -1071,14 +1968,464 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
     clientContext?: Readonly<Record<string, unknown>>,
   ): Promise<Readonly<Record<string, unknown>> | undefined> => {
     const filteredClient = filterClientContext(clientContext);
+    const activeTeamId = session.session?.activeTeamId ?? undefined;
     const serverContext = options.resolveContext
-      ? await options.resolveContext(session, { tenantId })
+      ? await options.resolveContext(session, {
+          tenantId,
+          ...(activeTeamId !== undefined ? { activeTeamId } : {}),
+        })
       : undefined;
     return mergeContextMaps(filteredClient, serverContext);
   };
 
   return {
     id: "warded" as const,
+    init: (ctx) => {
+      const orgPlugin = (ctx.getPlugin?.("organization") ??
+        ctx.options.plugins?.find((p) => p.id === "organization")) as
+        | {
+            readonly id: string;
+            readonly options?: {
+              ac?: BetterAuthAccessControl<any>;
+              roles?: BetterAuthRolesMap;
+              dynamicAccessControl?: { readonly enabled?: boolean };
+              creatorRole?: string;
+              teams?: { readonly enabled?: boolean };
+              organizationHooks?: Record<string, ((...args: any[]) => Promise<any>) | undefined>;
+            };
+          }
+        | null
+        | undefined;
+
+      const orgOpts = orgPlugin?.options;
+      if (!orgOpts) return;
+
+      if (orgOpts.teams?.enabled === true) {
+        runtimeState.teamsEnabled = true;
+      }
+      if (typeof orgOpts.creatorRole === "string" && orgOpts.creatorRole.length > 0) {
+        runtimeState.creatorRole = orgOpts.creatorRole;
+      }
+      if (options.dynamicRoles === undefined && orgOpts.dynamicAccessControl?.enabled === true) {
+        runtimeState.dynamicRoles = true;
+      }
+      if (options.staticRoles === undefined && !options.roles && orgOpts.roles) {
+        runtimeState.staticRoles = Object.keys(orgOpts.roles);
+      }
+      if (options.statements === undefined && !options.ac && orgOpts.ac?.statements) {
+        runtimeState.statements = orgOpts.ac.statements;
+      }
+
+      if (options.autoSync === false) return;
+
+      const wardedHooks = createOrganizationSyncHooks(options) as Record<
+        string,
+        (...args: any[]) => Promise<any>
+      >;
+      const existingHooks: Record<string, ((...args: any[]) => Promise<any>) | undefined> =
+        orgOpts.organizationHooks ?? (orgOpts.organizationHooks = {});
+
+      for (const [hookName, wardedHook] of Object.entries(wardedHooks)) {
+        const current = existingHooks[hookName];
+        if (isWardedSyncHook(current)) continue;
+        if (!current) {
+          existingHooks[hookName] = wardedHook;
+        } else {
+          existingHooks[hookName] = markSyncHook(async (...args: any[]) => {
+            await wardedHook(...args);
+            return current(...args);
+          });
+        }
+      }
+    },
+    hooks: {
+      before: [
+        {
+          matcher: (ctx) => ctx.path === "/organization/has-permission",
+          handler: createAuthMiddleware(async (ctx) => {
+            if (!shouldInterceptHasPermission()) return;
+            const effective = getEffectiveOptions(options);
+            if (!effective.batchCheck && !effective.check) return;
+
+            const session = (await getSessionFromCtx(ctx)) as SessionLike | null;
+            if (!session?.user?.id || !session.session) {
+              throw new APIError("UNAUTHORIZED", {
+                message: "Unauthorized",
+                code: "UNAUTHORIZED",
+              });
+            }
+            const body = isPlainObj(ctx.body) ? ctx.body : undefined;
+            const rawPerms = body?.permissions ?? body?.permission;
+            if (!isPlainObj(rawPerms)) {
+              throw new APIError("BAD_REQUEST", {
+                message: "Expected object 'permissions' in request body",
+              });
+            }
+            const organizationId =
+              (typeof body?.organizationId === "string" && body.organizationId.length > 0
+                ? body.organizationId
+                : undefined) ??
+              session.session.activeOrganizationId ??
+              undefined;
+            if (!organizationId) {
+              throw new APIError("BAD_REQUEST", {
+                message: "No active organization",
+                code: "NO_ACTIVE_ORGANIZATION",
+              });
+            }
+            const member = await ctx.context.adapter.findOne({
+              model: "member",
+              where: [
+                { field: "organizationId", value: organizationId, operator: "eq", connector: "AND" },
+                { field: "userId", value: session.user.id, operator: "eq", connector: "AND" },
+              ],
+            });
+            if (!member) {
+              throw new APIError("UNAUTHORIZED", {
+                message: "User is not a member of the organization",
+                code: "USER_IS_NOT_A_MEMBER_OF_THE_ORGANIZATION",
+              });
+            }
+
+            try {
+              const tenantId = effective.resolveTenantId
+                ? effective.resolveTenantId(organizationId)
+                : organizationId;
+              const cfg = resolveMappingConfig(effective);
+              const context = await resolveEndpointContext(session, tenantId);
+              const plan = preparePermissionBatch({
+                config: effective,
+                user: `${cfg.userType}:${session.user.id}`,
+                organizationId,
+                params: {
+                  permissions: rawPerms,
+                  ...(context !== undefined ? { context } : {}),
+                },
+                maxChecks: MAX_BETTER_AUTH_BATCH_CHECK_SIZE,
+              });
+              const { results, consistencyToken } = await executePermissionBatch(
+                effective,
+                tenantId,
+                plan.checks,
+              );
+              const evaluated = finalizePermissionResponse(plan, results, consistencyToken);
+              return { error: null, success: evaluated.allowed };
+            } catch (err) {
+              return mapWardedToApiError(err, effective);
+            }
+          }),
+        },
+        {
+          matcher: (ctx) =>
+            options.enforceOrganizationRoutes === true &&
+            typeof ctx.path === "string" &&
+            Object.hasOwn(GUARDED_ORG_ROUTES, ctx.path),
+          handler: createAuthMiddleware(async (ctx) => {
+            const effective = getEffectiveOptions(options);
+            if (!effective.check && !effective.batchCheck) return;
+            const spec = GUARDED_ORG_ROUTES[ctx.path!];
+            if (!spec) return;
+
+            const session = (await getSessionFromCtx(ctx)) as SessionLike | null;
+            if (!session?.user?.id || !session.session) return;
+
+            const organizationId = await spec.resolveOrgId(ctx as any, session);
+            if (!organizationId) return;
+
+            const cfg = resolveMappingConfig(effective);
+            if (
+              effective.statements &&
+              (!Object.hasOwn(effective.statements, spec.resource) ||
+                !effective.statements[spec.resource]!.includes(spec.action))
+            ) {
+              return;
+            }
+            const relation = cfg.permissionRelationName(spec.resource, spec.action);
+            if (effective.model && !modelHasRelation(effective.model, cfg.organizationType, relation)) {
+              return;
+            }
+
+            const tenantId = effective.resolveTenantId
+              ? effective.resolveTenantId(organizationId)
+              : organizationId;
+            const context = await resolveEndpointContext(session, tenantId);
+            try {
+              let allowed = false;
+              if (effective.check) {
+                allowed = (
+                  await effective.check({
+                    tenantId,
+                    user: `${cfg.userType}:${session.user.id}`,
+                    relation,
+                    object: `${cfg.organizationType}:${organizationId}`,
+                    ...(context !== undefined ? { context } : {}),
+                  })
+                ).allowed;
+              } else if (effective.batchCheck) {
+                const batch = await effective.batchCheck({
+                  tenantId,
+                  checks: [
+                    {
+                      correlationId: "guard",
+                      user: `${cfg.userType}:${session.user.id}`,
+                      relation,
+                      object: `${cfg.organizationType}:${organizationId}`,
+                      ...(context !== undefined ? { context } : {}),
+                    },
+                  ],
+                });
+                const entry = batch.results.guard;
+                allowed = Boolean(entry && "allowed" in entry && entry.allowed);
+              }
+              if (allowed) return;
+              throw new APIError("FORBIDDEN", {
+                message: `Forbidden: lacks '${spec.resource}:${spec.action}' on organization '${organizationId}'`,
+              });
+            } catch (err) {
+              return mapWardedToApiError(err, effective);
+            }
+          }),
+        },
+        {
+          matcher: (ctx) =>
+            options.autoSync !== false &&
+            (ctx.path === "/organization/update-role" || ctx.path === "/organization/delete-role"),
+          handler: createAuthMiddleware(async (ctx) => {
+            const effective = getEffectiveOptions(options);
+            const session = (await getSessionFromCtx(ctx)) as SessionLike | null;
+            if (!session?.user?.id || !session.session) return;
+            const body = isPlainObj(ctx.body) ? ctx.body : undefined;
+            if (!body) return;
+            const organizationId =
+              (typeof body.organizationId === "string" && body.organizationId.length > 0
+                ? body.organizationId
+                : undefined) ??
+              session.session.activeOrganizationId ??
+              undefined;
+            if (!organizationId) return;
+
+            const existing = await lookupOrganizationRoleRow(
+              ctx.context.adapter as any,
+              organizationId,
+              body,
+            );
+            if (!existing || typeof existing.role !== "string") return;
+
+            if (ctx.path === "/organization/delete-role" && !effective.readTuples) {
+              throw new WardedValidationError({
+                code: 2000,
+                message:
+                  "Cannot delete organization role without 'readTuples' configured to revoke assignees and userset grants",
+              });
+            }
+            if (ctx.path === "/organization/update-role" && isPlainObj(body.data)) {
+              const nextRoleName = body.data.roleName;
+              if (
+                typeof nextRoleName === "string" &&
+                nextRoleName.trim().length > 0 &&
+                normalizeDynamicRoleName(nextRoleName) !== normalizeDynamicRoleName(existing.role) &&
+                !effective.readTuples
+              ) {
+                throw new WardedValidationError({
+                  code: 2000,
+                  message:
+                    "Cannot rename organization role without 'readTuples' configured to migrate assignees and userset grants",
+                });
+              }
+            }
+
+            pendingRoleOps.set(ctx.context, {
+              organizationId,
+              role: existing.role,
+              permissions: parsePermissionJson(existing.permission),
+            });
+          }),
+        },
+      ],
+      after: [
+        {
+          matcher: (ctx) =>
+            options.autoSync !== false &&
+            (ctx.path === "/organization/leave" ||
+              ctx.path === "/organization/create" ||
+              ctx.path === "/organization/create-role" ||
+              ctx.path === "/organization/update-role" ||
+              ctx.path === "/organization/delete-role" ||
+              (ctx.path === undefined &&
+                (ctx as { readonly operationId?: unknown }).operationId ===
+                  "addOrganizationMember")),
+          handler: createAuthMiddleware(async (ctx) => {
+            const returned = ctx.context.returned as unknown;
+            if (!returned || isAPIError(returned) || returned instanceof Error) return;
+
+            const effective = getEffectiveOptions(options);
+
+            if (ctx.path === "/organization/leave") {
+              if (
+                isPlainObj(returned) &&
+                typeof returned.organizationId === "string" &&
+                typeof returned.userId === "string" &&
+                typeof returned.role === "string"
+              ) {
+                await syncBetterAuthEvent(
+                  {
+                    kind: "memberRemoved",
+                    organizationId: returned.organizationId,
+                    userId: returned.userId,
+                    role: returned.role,
+                  },
+                  effective,
+                );
+              }
+              return;
+            }
+
+            if (ctx.path === "/organization/create") {
+              if (!runtimeState.teamsEnabled || !isPlainObj(returned)) return;
+              const orgId = typeof returned.id === "string" ? returned.id : undefined;
+              const members = Array.isArray(returned.members) ? returned.members : undefined;
+              const creatorUserId =
+                members && isPlainObj(members[0]) && typeof members[0].userId === "string"
+                  ? members[0].userId
+                  : undefined;
+              if (!orgId || !creatorUserId) return;
+
+              const teams = (await ctx.context.adapter
+                .findMany({
+                  model: "team",
+                  where: [{ field: "organizationId", value: orgId, operator: "eq" }],
+                })
+                .catch(() => [])) as readonly Record<string, unknown>[];
+              for (const team of teams) {
+                if (typeof team.id !== "string") continue;
+                const membership = await ctx.context.adapter
+                  .findOne({
+                    model: "teamMember",
+                    where: [
+                      { field: "teamId", value: team.id, operator: "eq", connector: "AND" },
+                      { field: "userId", value: creatorUserId, operator: "eq", connector: "AND" },
+                    ],
+                  })
+                  .catch(() => null);
+                if (membership) {
+                  await syncBetterAuthEvent(
+                    {
+                      kind: "teamMemberAdded",
+                      organizationId: orgId,
+                      teamId: team.id,
+                      userId: creatorUserId,
+                    },
+                    effective,
+                  );
+                }
+              }
+              return;
+            }
+
+            if (
+              (ctx.path === undefined || ctx.path === "/") &&
+              (ctx as { readonly operationId?: unknown }).operationId === "addOrganizationMember"
+            ) {
+              // Server-only `auth.api.addMember({ body: { userId, role, organizationId, teamId } })`
+              if (
+                isPlainObj(ctx.body) &&
+                typeof ctx.body.teamId === "string" &&
+                ctx.body.teamId.length > 0 &&
+                isPlainObj(returned) &&
+                typeof returned.organizationId === "string" &&
+                typeof returned.userId === "string"
+              ) {
+                await syncBetterAuthEvent(
+                  {
+                    kind: "teamMemberAdded",
+                    organizationId: returned.organizationId,
+                    teamId: ctx.body.teamId,
+                    userId: returned.userId,
+                  },
+                  effective,
+                );
+              }
+              return;
+            }
+
+            if (ctx.path === "/organization/create-role") {
+              if (
+                isPlainObj(returned) &&
+                returned.success === true &&
+                isPlainObj(returned.roleData) &&
+                typeof returned.roleData.organizationId === "string" &&
+                typeof returned.roleData.role === "string"
+              ) {
+                await syncBetterAuthEvent(
+                  {
+                    kind: "organizationRoleCreated",
+                    organizationId: returned.roleData.organizationId,
+                    role: returned.roleData.role,
+                    permissions: parsePermissionJson(returned.roleData.permission),
+                  },
+                  effective,
+                );
+              }
+              return;
+            }
+
+            if (ctx.path === "/organization/update-role") {
+              if (
+                isPlainObj(returned) &&
+                returned.success === true &&
+                isPlainObj(returned.roleData) &&
+                typeof returned.roleData.organizationId === "string" &&
+                typeof returned.roleData.role === "string"
+              ) {
+                const snapshot = pendingRoleOps.get(ctx.context);
+                await syncBetterAuthEvent(
+                  {
+                    kind: "organizationRoleUpdated",
+                    organizationId: returned.roleData.organizationId,
+                    role: returned.roleData.role,
+                    ...(snapshot !== undefined
+                      ? {
+                          previousRole: snapshot.role,
+                          previousPermissions: snapshot.permissions,
+                        }
+                      : {}),
+                    permissions: parsePermissionJson(returned.roleData.permission),
+                  },
+                  effective,
+                );
+              }
+              return;
+            }
+
+            if (ctx.path === "/organization/delete-role") {
+              if (isPlainObj(returned) && returned.success === true) {
+                const snapshot = pendingRoleOps.get(ctx.context);
+                const body = isPlainObj(ctx.body) ? ctx.body : undefined;
+                const session = ctx.context.session as SessionLike | null;
+                const organizationId =
+                  snapshot?.organizationId ??
+                  (typeof body?.organizationId === "string" ? body.organizationId : undefined) ??
+                  session?.session?.activeOrganizationId ??
+                  undefined;
+                const role =
+                  snapshot?.role ??
+                  (typeof body?.roleName === "string" ? body.roleName : undefined);
+                if (organizationId && role) {
+                  await syncBetterAuthEvent(
+                    {
+                      kind: "organizationRoleDeleted",
+                      organizationId,
+                      role,
+                    },
+                    effective,
+                  );
+                }
+              }
+            }
+          }),
+        },
+      ],
+    },
     endpoints: {
       wardedCheck: createAuthEndpoint(
         "/warded/check",
@@ -1088,15 +2435,17 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
           body: WardedCheckBodySchema,
         },
         async (ctx) => {
+          const effective = getEffectiveOptions(options);
+          const cfg = resolveMappingConfig(effective);
           const session = ctx.context.session as SessionLike;
-          if (!options.check) {
+          if (!effective.check) {
             throw new APIError("INTERNAL_SERVER_ERROR", {
               message: "Warded Better Auth plugin requires 'check' callback for permission checks",
             });
           }
           try {
             const { userId, tenantId } = await resolveEndpointScope(
-              options,
+              effective,
               session,
               ctx.body.tenantId,
             );
@@ -1104,7 +2453,7 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
               ctx.body.contextualTuples as readonly TupleInput[] | undefined,
             );
             const context = await resolveEndpointContext(session, tenantId, ctx.body.context);
-            const res = await options.check({
+            const res = await effective.check({
               tenantId,
               user: `${cfg.userType}:${userId}`,
               relation: ctx.body.relation,
@@ -1114,7 +2463,7 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
             });
             return ctx.json(res);
           } catch (err) {
-            return mapWardedToApiError(err, options);
+            return mapWardedToApiError(err, effective);
           }
         },
       ),
@@ -1127,15 +2476,17 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
           body: WardedListObjectsBodySchema,
         },
         async (ctx) => {
+          const effective = getEffectiveOptions(options);
+          const cfg = resolveMappingConfig(effective);
           const session = ctx.context.session as SessionLike;
-          if (!options.listObjects) {
+          if (!effective.listObjects) {
             throw new APIError("INTERNAL_SERVER_ERROR", {
               message: "Warded Better Auth plugin requires 'listObjects' callback",
             });
           }
           try {
             const { userId, tenantId } = await resolveEndpointScope(
-              options,
+              effective,
               session,
               ctx.body.tenantId,
             );
@@ -1143,7 +2494,7 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
               ctx.body.contextualTuples as readonly TupleInput[] | undefined,
             );
             const context = await resolveEndpointContext(session, tenantId, ctx.body.context);
-            const res = await options.listObjects({
+            const res = await effective.listObjects({
               tenantId,
               user: `${cfg.userType}:${userId}`,
               type: ctx.body.type,
@@ -1156,7 +2507,94 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
               consistencyToken: res.consistencyToken,
             });
           } catch (err) {
-            return mapWardedToApiError(err, options);
+            return mapWardedToApiError(err, effective);
+          }
+        },
+      ),
+
+      wardedHasPermission: createAuthEndpoint(
+        "/warded/has-permission",
+        {
+          method: "POST",
+          use: [sessionMiddleware],
+          body: WardedHasPermissionBodySchema,
+        },
+        async (ctx) => {
+          const effective = getEffectiveOptions(options);
+          const cfg = resolveMappingConfig(effective);
+          if (!effective.batchCheck && !effective.check) {
+            throw new APIError("INTERNAL_SERVER_ERROR", {
+              message: "Warded Better Auth plugin requires 'batchCheck' or 'check' callback",
+            });
+          }
+          const session = ctx.context.session as SessionLike;
+          try {
+            const activeOrgId = session.session?.activeOrganizationId ?? undefined;
+            const requestedOrgId = ctx.body.organizationId;
+            const mappedRequestedOrgTenant =
+              requestedOrgId !== undefined
+                ? effective.resolveTenantId
+                  ? effective.resolveTenantId(requestedOrgId)
+                  : requestedOrgId
+                : undefined;
+
+            const { userId, tenantId } = await resolveEndpointScope(
+              effective,
+              session,
+              ctx.body.tenantId ?? mappedRequestedOrgTenant,
+            );
+
+            // Prevent cross-organization probing in shared-tenant mode when `organizationId` differs from active org.
+            if (requestedOrgId !== undefined && requestedOrgId !== activeOrgId) {
+              const member = await ctx.context.adapter
+                .findOne({
+                  model: "member",
+                  where: [
+                    { field: "organizationId", value: requestedOrgId, operator: "eq", connector: "AND" },
+                    { field: "userId", value: userId, operator: "eq", connector: "AND" },
+                  ],
+                })
+                .catch(() => null);
+              if (!member) {
+                const permittedByPolicy = effective.authorizeTenant
+                  ? await effective.authorizeTenant(session, tenantId)
+                  : false;
+                if (!permittedByPolicy) {
+                  throw new APIError("FORBIDDEN", {
+                    message: "Forbidden: session is not authorized for the requested organization",
+                  });
+                }
+              }
+            }
+
+            const organizationId =
+              requestedOrgId ?? activeOrgId ?? (!effective.resolveTenantId ? tenantId : undefined);
+            const contextualTuples = sanitizeClientContextualTuples(
+              ctx.body.contextualTuples as readonly TupleInput[] | undefined,
+            );
+            const context = await resolveEndpointContext(session, tenantId, ctx.body.context);
+            const plan = preparePermissionBatch({
+              config: effective,
+              user: `${cfg.userType}:${userId}`,
+              ...(organizationId !== undefined ? { organizationId } : {}),
+              params: {
+                permissions: ctx.body.permissions,
+                ...(ctx.body.connector !== undefined ? { connector: ctx.body.connector } : {}),
+                ...(ctx.body.resource !== undefined ? { resource: ctx.body.resource } : {}),
+                ...(ctx.body.resourceId !== undefined ? { resourceId: ctx.body.resourceId } : {}),
+                ...(context !== undefined ? { context } : {}),
+                ...(contextualTuples !== undefined ? { contextualTuples } : {}),
+              },
+              maxChecks: MAX_BETTER_AUTH_BATCH_CHECK_SIZE,
+            });
+            const { results, consistencyToken } = await executePermissionBatch(
+              effective,
+              tenantId,
+              plan.checks,
+            );
+            return ctx.json(finalizePermissionResponse(plan, results, consistencyToken));
+          } catch (err) {
+            return mapWardedToApiError(err, effective);
           }
         },
       ),
@@ -1169,7 +2607,9 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
           body: WardedBatchCheckBodySchema,
         },
         async (ctx) => {
-          if (!options.batchCheck && !options.check) {
+          const effective = getEffectiveOptions(options);
+          const cfg = resolveMappingConfig(effective);
+          if (!effective.batchCheck && !effective.check) {
             throw new APIError("INTERNAL_SERVER_ERROR", {
               message: "Warded Better Auth plugin requires 'batchCheck' or 'check' callback",
             });
@@ -1198,15 +2638,19 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
           let tenantId: string;
           let preparedChecks: BatchCheckItem[];
           try {
-            const scope = await resolveEndpointScope(options, session, ctx.body.tenantId);
+            const scope = await resolveEndpointScope(effective, session, ctx.body.tenantId);
             tenantId = scope.tenantId;
             const user = `${cfg.userType}:${scope.userId}`;
             const sharedTuples = sanitizeClientContextualTuples(
               ctx.body.contextualTuples as readonly TupleInput[] | undefined,
             );
             const sharedClientContext = filterClientContext(ctx.body.context);
-            const serverContext = options.resolveContext
-              ? await options.resolveContext(session, { tenantId })
+            const activeTeamId = session.session?.activeTeamId ?? undefined;
+            const serverContext = effective.resolveContext
+              ? await effective.resolveContext(session, {
+                  tenantId,
+                  ...(activeTeamId !== undefined ? { activeTeamId } : {}),
+                })
               : undefined;
 
             preparedChecks = [];
@@ -1234,12 +2678,12 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
               });
             }
           } catch (err) {
-            return mapWardedToApiError(err, options);
+            return mapWardedToApiError(err, effective);
           }
 
-          if (options.batchCheck) {
+          if (effective.batchCheck) {
             try {
-              const batch = await options.batchCheck({ tenantId, checks: preparedChecks });
+              const batch = await effective.batchCheck({ tenantId, checks: preparedChecks });
               const results = Object.create(null) as Record<string, boolean>;
               for (const [key, entry] of Object.entries(batch.results)) {
                 results[key] = "allowed" in entry ? entry.allowed : false;
@@ -1250,11 +2694,11 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
                 consistencyToken: batch.consistencyToken,
               });
             } catch (err) {
-              return mapWardedToApiError(err, options);
+              return mapWardedToApiError(err, effective);
             }
           }
 
-          const checkFn = options.check!;
+          const checkFn = effective.check!;
           const results = Object.create(null) as Record<string, boolean>;
           const details = Object.create(null) as Record<string, BatchCheckSingleResult>;
           let consistencyToken = 0;
@@ -1279,7 +2723,7 @@ export function wardedBetterAuthPlugin(options: WardedBetterAuthOptions) {
                 const isClientError =
                   err instanceof WardedValidationError || err instanceof ResolutionTooComplexError;
                 if (!isClientError) {
-                  reportEndpointError(options, err);
+                  reportEndpointError(effective, err);
                 }
                 const code = isClientError ? err.code : 5000;
                 const message = isClientError ? err.message : "Authorization check failed";
@@ -1306,6 +2750,17 @@ export interface SessionCallOptions<
 
 export interface SessionBatchCallOptions<S extends WardedSchema<any, any>> {
   readonly tenantId?: string;
+  readonly context?: SchemaAnyContext<S>;
+  readonly contextualTuples?: readonly SchemaWriteTuple<S>[];
+}
+
+export interface TypedHasPermissionParams<S extends WardedSchema<any, any>> {
+  readonly permissions: BetterAuthPermissionRequest<SchemaBetterAuthStatements<S>>;
+  readonly connector?: BetterAuthPermissionConnector;
+  readonly organizationId?: string;
+  readonly tenantId?: string;
+  readonly resource?: TypedObjectInput<SchemaTypesWithRelations<S>>;
+  readonly resourceId?: string;
   readonly context?: SchemaAnyContext<S>;
   readonly contextualTuples?: readonly SchemaWriteTuple<S>[];
 }
@@ -1357,6 +2812,16 @@ export interface WardedBetterAuthBridge<S extends WardedSchema<any, any>> {
   };
 
   readonly allowed: WardedBetterAuthBridge<S>["assert"];
+
+  readonly hasPermission: (
+    principal: BetterAuthPrincipal | null | undefined,
+    params: TypedHasPermissionParams<S>,
+  ) => Promise<HasPermissionResponse>;
+
+  readonly assertPermission: (
+    principal: BetterAuthPrincipal | null | undefined,
+    params: TypedHasPermissionParams<S>,
+  ) => Promise<HasPermissionResponse>;
 
   readonly batchCan: <const TTargets extends Readonly<Record<string, BatchCanEntry<S>>>>(
     principal: BetterAuthPrincipal | null | undefined,
@@ -1430,7 +2895,7 @@ export function make<S extends WardedSchema<any, any>>(
 ): WardedBetterAuthBridge<S> {
   const adapter = createWardedAdapter(client, {
     ...options,
-    defaultModel: client.schema.model,
+    defaultModel: client.schema,
   });
   const cfg = resolveMappingConfig(adapter);
 
@@ -1459,6 +2924,23 @@ export function make<S extends WardedSchema<any, any>>(
         : {}),
     };
   };
+
+  const toHasPermissionParams = (
+    params: TypedHasPermissionParams<S>,
+  ): SessionHasPermissionParams => ({
+    permissions: params.permissions,
+    ...(params.connector !== undefined ? { connector: params.connector } : {}),
+    ...(params.organizationId !== undefined ? { organizationId: params.organizationId } : {}),
+    ...(params.tenantId !== undefined ? { tenantId: params.tenantId } : {}),
+    ...(params.resource !== undefined ? { resource: params.resource } : {}),
+    ...(params.resourceId !== undefined ? { resourceId: params.resourceId } : {}),
+    ...(params.context !== undefined
+      ? { context: params.context as Readonly<Record<string, unknown>> }
+      : {}),
+    ...(params.contextualTuples !== undefined
+      ? { contextualTuples: params.contextualTuples as readonly TupleInput[] }
+      : {}),
+  });
 
   const assertFn = (
     principal: BetterAuthPrincipal | null | undefined,
@@ -1542,6 +3024,10 @@ export function make<S extends WardedSchema<any, any>>(
       checkSessionPermission(adapter, principal, toSessionCheckParams(targetOrParams, opts)),
     assert: assertFn,
     allowed: assertFn,
+    hasPermission: (principal, params) =>
+      hasSessionPermission(adapter, principal, toHasPermissionParams(params)),
+    assertPermission: (principal, params) =>
+      assertSessionHasPermission(adapter, principal, toHasPermissionParams(params)),
     batchCan: async (principal, targets, opts) => {
       try {
         const { userId, tenantId, mcpPrincipal } = resolveTrustedServerScope(
@@ -1636,10 +3122,12 @@ export {
   principalFromAuthInfo,
   principalFromClaims,
   toMcpAuthInfo,
+  type HasPermissionResponse,
   type McpAccessTokenClaims,
   type McpAuthInfoLike,
   type McpPrincipal,
   type ResolveMcpPrincipalOptions,
+  type SessionHasPermissionParams,
 };
 
 export const createWardedBetterAuth = make;
@@ -1649,4 +3137,9 @@ export const syncEvent = syncBetterAuthEvent;
 export const syncEventInTx = syncBetterAuthEventInTx;
 export const checkSession = checkSessionPermission;
 export const assertSession = assertSessionPermission;
+export const hasPermission = hasSessionPermission;
+export const assertPermission = assertSessionHasPermission;
+export const createSchema = createBetterAuthSchema;
+export const formatRoleId = formatOrganizationRoleId;
+export const permissionRelation = permissionRelationName;
 export const schema = betterAuthSchema;

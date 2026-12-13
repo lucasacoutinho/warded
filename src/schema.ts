@@ -1303,6 +1303,7 @@ declare const SchemaBrand: unique symbol;
 export interface WardedSchema<
   TDef extends ModelDefinition = ModelDefinition,
   TCondMap extends ConditionParamMap = {},
+  TMeta = unknown,
 > {
   readonly kind: "warded_schema";
   readonly model: AuthModel;
@@ -1313,6 +1314,7 @@ export interface WardedSchema<
   readonly [SchemaBrand]?: {
     readonly def: TDef;
     readonly condMap: TCondMap;
+    readonly meta: TMeta;
   };
 }
 
@@ -1354,13 +1356,30 @@ const serializeConditionParams = (params: Readonly<Record<string, ConditionParam
 interface StoredSchemaMeta {
   readonly def: ModelDefinition;
   readonly condDefs: Readonly<Record<string, ConditionDef>>;
+  readonly meta?: unknown;
 }
 
 const schemaMetaRegistry = new WeakMap<WardedSchema<any, any>, StoredSchemaMeta>();
 
+export function attachSchemaMeta<S extends WardedSchema<any, any>, TMeta>(
+  schema: S,
+  meta: TMeta,
+): WardedSchema<SchemaDefOf<S>, SchemaCondMapOf<S>, TMeta> {
+  const existing = schemaMetaRegistry.get(schema);
+  if (existing) {
+    schemaMetaRegistry.set(schema, { ...existing, meta });
+  }
+  return schema as unknown as WardedSchema<SchemaDefOf<S>, SchemaCondMapOf<S>, TMeta>;
+}
+
+export function getSchemaMeta(schema: WardedSchema<any, any>): unknown {
+  return schemaMetaRegistry.get(schema)?.meta;
+}
+
 function buildWardedSchema(
   definition: ModelDefinition,
   declaredConditions: Readonly<Record<string, ConditionDef>>,
+  meta?: unknown,
 ): WardedSchema<any, any> {
   const types: TypeDef[] = [];
   const condMap = Object.create(null) as Record<string, ConditionDef>;
@@ -1441,7 +1460,12 @@ function buildWardedSchema(
     toJson: () => toOpenFgaJson(model),
   });
 
-  schemaMetaRegistry.set(schema, { def: definition, condDefs: condMap });
+  schemaMetaRegistry.set(
+    schema,
+    meta !== undefined
+      ? { def: definition, condDefs: condMap, meta }
+      : { def: definition, condDefs: condMap },
+  );
   return schema;
 }
 
@@ -1541,10 +1565,11 @@ type ValidateModelExtension<
 export function extend<
   TBaseDef extends ModelDefinition,
   TBaseConds extends ConditionParamMap,
+  TBaseMeta,
   const TExtConds extends ConditionsInputMap,
   const TExtTypes extends ModelInput = {},
 >(
-  base: WardedSchema<TBaseDef, TBaseConds>,
+  base: WardedSchema<TBaseDef, TBaseConds, TBaseMeta>,
   extension: {
     readonly conditions: TExtConds;
     readonly types?: TExtTypes &
@@ -1561,14 +1586,16 @@ export function extend<
   MergeCondMaps<
     MergeCondMaps<TBaseConds, InlineCondMapOfDef<NormalizeModelInput<TExtTypes>>>,
     NormalizeConditionsInput<TExtConds>
-  >
+  >,
+  TBaseMeta
 >;
 export function extend<
   TBaseDef extends ModelDefinition,
   TBaseConds extends ConditionParamMap,
+  TBaseMeta,
   const TExtTypes extends ModelInput = {},
 >(
-  base: WardedSchema<TBaseDef, TBaseConds>,
+  base: WardedSchema<TBaseDef, TBaseConds, TBaseMeta>,
   extension: {
     readonly conditions?: undefined;
     readonly types?: TExtTypes &
@@ -1581,7 +1608,8 @@ export function extend<
   },
 ): WardedSchema<
   MergeModelDefs<TBaseDef, NormalizeModelInput<TExtTypes>>,
-  MergeCondMaps<TBaseConds, InlineCondMapOfDef<NormalizeModelInput<TExtTypes>>>
+  MergeCondMaps<TBaseConds, InlineCondMapOfDef<NormalizeModelInput<TExtTypes>>>,
+  TBaseMeta
 >;
 export function extend(
   base: WardedSchema<any, any>,
@@ -1616,7 +1644,7 @@ export function extend(
     mergedConds[k] = v;
   }
 
-  return buildWardedSchema(mergedDef, mergedConds) as any;
+  return buildWardedSchema(mergedDef, mergedConds, stored.meta) as any;
 }
 
 type OmitRelationsMap<TDef extends ModelDefinition> = {
@@ -1692,12 +1720,13 @@ export interface ReduceSchemaSpec<
 export function reduce<
   TBaseDef extends ModelDefinition,
   TBaseConds extends ConditionParamMap,
+  TBaseMeta,
   const TOmitTypes extends TypeNamesOfDef<TBaseDef> = never,
   const TOmitRels extends OmitRelationsMap<TBaseDef> = {},
   const TReplace extends Partial<Record<Exclude<TypeNamesOfDef<TBaseDef>, TOmitTypes>, ModelInputEntry>> = {},
   const TOmitConds extends keyof TBaseConds & string = never,
 >(
-  base: WardedSchema<TBaseDef, TBaseConds>,
+  base: WardedSchema<TBaseDef, TBaseConds, TBaseMeta>,
   spec: ReduceSchemaSpec<TBaseDef, TBaseConds, TOmitTypes, TOmitRels, TReplace, TOmitConds> &
     CheckReducedValidity<
       ReducedModelDef<
@@ -1715,7 +1744,8 @@ export function reduce<
     TOmitRels,
     TReplace extends ModelInput ? TReplace : {}
   >,
-  Omit<TBaseConds, TOmitConds>
+  Omit<TBaseConds, TOmitConds>,
+  TBaseMeta
 > {
   const stored = schemaMetaRegistry.get(base);
   if (!stored) {
@@ -1755,7 +1785,7 @@ export function reduce<
     if (!omitCondSet.has(k)) remainingConds[k] = v;
   }
 
-  return buildWardedSchema(reducedDef, remainingConds) as any;
+  return buildWardedSchema(reducedDef, remainingConds, stored.meta) as any;
 }
 
 export interface SchemaDiff {
@@ -1881,8 +1911,9 @@ export function diff(
 /*  4. Type-level extractors & relation-scoped context inference              */
 /* -------------------------------------------------------------------------- */
 
-export type SchemaDefOf<S> = S extends WardedSchema<infer TDef, any> ? TDef : never;
-export type SchemaCondMapOf<S> = S extends WardedSchema<any, infer TCondMap> ? TCondMap : {};
+export type SchemaDefOf<S> = S extends WardedSchema<infer TDef, any, any> ? TDef : never;
+export type SchemaCondMapOf<S> = S extends WardedSchema<any, infer TCondMap, any> ? TCondMap : {};
+export type SchemaMetaOf<S> = S extends WardedSchema<any, any, infer TMeta> ? TMeta : unknown;
 
 export type SchemaTypeName<S extends WardedSchema<any, any>> = TypeNamesOfDef<SchemaDefOf<S>>;
 

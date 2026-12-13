@@ -228,20 +228,39 @@ const client = Http.client({
 npm install better-auth
 ```
 
-`@lucasacoutinho/warded/better-auth` syncs Better Auth organizations, members, roles, and teams into Warded, adds fail-closed session permission endpoints (`/api/auth/warded/*`), and ships a browser-safe client plugin at `@lucasacoutinho/warded/better-auth/client` (which also exports `betterAuthSchema` so shared schema modules pull no server code into frontend bundles).
+`@lucasacoutinho/warded/better-auth` compiles Better Auth's organization RBAC (`ac`, `roles`, and `dynamicAccessControl`) into a typed Warded schema, auto-syncs organization, member, dynamic role, and team lifecycle events, backs `/organization/has-permission` with Warded, adds fail-closed session endpoints (`/api/auth/warded/*`), and ships a browser-safe client plugin at `@lucasacoutinho/warded/better-auth/client` (which also exports `createBetterAuthSchema` and `betterAuthSchema` so shared schema modules pull no server code into frontend bundles).
 
 ```ts
 import { betterAuth } from "better-auth";
+import { createAccessControl } from "better-auth/plugins/access";
 import { organization } from "better-auth/plugins/organization";
+import { adminAc, defaultStatements, memberAc, ownerAc } from "better-auth/plugins/organization/access";
 import { Schema, Warded } from "@lucasacoutinho/warded";
 import { BetterAuth } from "@lucasacoutinho/warded/better-auth";
-import { betterAuthSchema } from "@lucasacoutinho/warded/better-auth/client";
+import { createBetterAuthSchema } from "@lucasacoutinho/warded/better-auth/client";
 
-const appSchema = Schema.extend(betterAuthSchema, {
+const ac = createAccessControl({
+  ...defaultStatements,
+  project: ["create", "read", "update", "delete"],
+} as const);
+
+const roles = {
+  owner: ac.newRole({ ...ownerAc.statements, project: ["create", "read", "update", "delete"] }),
+  admin: ac.newRole({ ...adminAc.statements, project: ["create", "read", "update"] }),
+  editor: ac.newRole({ project: ["read", "update"] }),
+  member: ac.newRole({ ...memberAc.statements, project: ["read"] }),
+};
+
+const baseSchema = createBetterAuthSchema({ ac, roles, dynamicRoles: true });
+
+const appSchema = Schema.extend(baseSchema, {
   types: {
-    document: {
+    project: {
       organization: Schema.direct("organization"),
-      viewer: Schema.direct("user", "team#member").or(Schema.from("organization", "member")),
+      blocked: Schema.direct("user"),
+      can_update: Schema.direct("user", "team#member", "organization_role#assignee")
+        .or(Schema.from("organization", "project_update"))
+        .butNot("blocked"),
     },
   },
 });
@@ -251,15 +270,19 @@ const authz = BetterAuth.make(Warded.make({ schema: appSchema, store }));
 export const auth = betterAuth({
   plugins: [
     organization({
+      ac,
+      roles,
       teams: { enabled: true },
-      organizationHooks: authz.organizationHooks,
+      dynamicAccessControl: { enabled: true },
     }),
     authz.plugin,
   ],
 });
 ```
 
-On the browser, register `wardedClient(appSchema)` from `@lucasacoutinho/warded/better-auth/client`:
+`authz.plugin` inspects the registered `organization` plugin during `init()`, composes with any custom `organizationHooks` you define, and closes Better Auth hook gaps (`leaveOrganization`, team cleanup on member removal, default team membership on `createOrganization`, `teamId` on `addMember` and `acceptInvitation`, and `organizationRole` create/update/rename/delete). When RBAC statements are configured, Better Auth's `/organization/has-permission` evaluates through Warded by default (set `interceptHasPermission: false` to opt out, or `enforceOrganizationRoutes: true` to tighten built-in org admin routes with Warded exclusions and CEL conditions).
+
+Check org-level or resource-scoped permissions on the server with `authz.hasPermission` / `authz.assertPermission`, or on the browser with `wardedClient(appSchema)` from `@lucasacoutinho/warded/better-auth/client`:
 
 ```ts
 import { createAuthClient } from "better-auth/client";
@@ -269,12 +292,13 @@ const authClient = createAuthClient({
   plugins: [wardedClient(appSchema)],
 });
 
-const perms = await authClient.authz.batchCan({
-  viewQ4: appSchema.entities.document("q4").viewer,
+const canUpdateProject = await authClient.authz.hasPermission({
+  permissions: { project: ["update"] },
+  resource: appSchema.entities.project("p1"),
 });
 ```
 
-Built-in `beforeDeleteOrganization` and `beforeDeleteTeam` hooks abort before Better Auth deletes an organization or team if tuple cleanup cannot read existing relationships. Wire SCIM group events from application code with `syncBetterAuthEvent` or `syncBetterAuthEventInTx`.
+Built-in guards abort before Better Auth deletes an organization, team, or dynamic role if tuple cleanup cannot read existing relationships. Wire SCIM group events from application code with `syncBetterAuthEvent` or `syncBetterAuthEventInTx`.
 
 The same `BetterAuth.make(client)` bridge also accepts verified `@better-auth/mcp` / OAuth 2.1 JWT claims via `authz.forMcpClaims(claims)`, `authz.forMcpAuthInfo(authInfo)`, or `authz.mcp(...)`, so cookie sessions and MCP clients evaluate against one schema and one store.
 
@@ -369,7 +393,7 @@ Effect subpaths:
 - **`@lucasacoutinho/warded/effect`**: `Warded`, `Warded.forSchema`, `WardedLive`, `WardedMemoryLive`, `WardedFromStore`, `StoreFromBackend`, and store service tags (`TupleStore`, `ModelStore`, `StoreRegistry`, `AssertionsStore`).
 - **`@lucasacoutinho/warded/pg/effect`**: `WardedPgLive`, `WardedPgRlsLive`, `migrateWarded`, `enableTenantRls`, `mutateTuplesInTx`, and `setTransactionTenantContext`. The stores accept any Drizzle Effect Postgres database, for example `drizzle-orm/effect-postgres`.
 - **`@lucasacoutinho/warded/http/effect`**: `WardedHttpApi`, `WardedHttpApiLive`, `createWardedWebHandler`, `makeWardedHttpClient`, and `generateWardedOpenApi`.
-- **`@lucasacoutinho/warded/better-auth/effect`**: `createEffectWardedAdapter`, `createEffectWardedSync`, and `syncBetterAuthEventInTx`.
+- **`@lucasacoutinho/warded/better-auth/effect`**: `BetterAuthEffect.forSchema`, `BetterAuthEffect.fromClient`, `createEffectWardedAdapter`, `createEffectWardedSync`, and `syncBetterAuthEventInTx`.
 - **`@lucasacoutinho/warded/mcp/effect`**: `WardedMcp.forSchema`, `WardedMcp.fromClient`, and Effect-native `filterTools`, `guardTool`, `guardResource`, and `listAuthorizedResources`.
 
 ## Limits and security model
