@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import { WardedValidationError } from "../src/errors.ts";
 import { Store } from "../src/index.ts";
-import { PgStore } from "../src/pg/index.ts";
+import { PgStore } from "../src/pg/pglite.ts";
 import { formatChangesToken, parseChangesToken, TENANT_STRIPES } from "../src/pg/shared.ts";
 import type { ReadChangesOptions } from "../src/store.ts";
 import type { Tuple, TupleChange } from "../src/types.ts";

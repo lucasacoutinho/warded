@@ -18,9 +18,9 @@ import { Warded as EffectWarded } from "../src/effect/index.ts";
 import {
   enableTenantRls as enableTenantRlsPromise,
   mutateTuplesInTx as mutateTuplesInTxPromise,
-  PgStore,
   setTransactionTenantContext as setTransactionTenantContextPromise,
 } from "../src/pg/index.ts";
+import { PgStore } from "../src/pg/pglite.ts";
 import {
   enableTenantRls,
   migrateWarded,
@@ -84,6 +84,19 @@ const parseTupleForTest = (user: string, relation: string, object: string): Tupl
 };
 
 describe("warded/pg (pure-Promise Drizzle Postgres adapter)", () => {
+  test("disposing the PGlite store closes its pool and leaves the caller's database open", async () => {
+    const pglite = new PGlite();
+    try {
+      const store = await PgStore.make({ pglite, migrate: true });
+      await store.dispose?.();
+      await expect(store.db.execute(sql`SELECT 1`)).rejects.toThrow();
+      const result = await pglite.query("SELECT count(*)::int AS n FROM warded_tenants");
+      expect(result.rows).toEqual([{ n: 0 }]);
+    } finally {
+      await pglite.close();
+    }
+  });
+
   test("runs migrations, typed Warded.make, atomic rollback, pre-SQL validation atomicity, historical changelog compat, and RLS", async () => {
     const pglite = new PGlite();
     const store = await PgStore.make({ pglite, migrate: true });

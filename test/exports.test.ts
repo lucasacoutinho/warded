@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { build } from "rolldown";
 import { describe, expect, test } from "vitest";
 
 const repoRoot = resolve(import.meta.dirname, "..");
@@ -27,6 +28,25 @@ const isEffectPath = (relPath: string): boolean =>
   relPath.endsWith("/effect.js");
 
 describe("Package subpath exports and zero-Effect core isolation", () => {
+  test("bundling the Postgres entry never parses PGlite, even before tree shaking", async () => {
+    const pgliteFiles: string[] = [];
+    await build({
+      cwd: repoRoot,
+      input: existsSync(join(repoRoot, "dist"))
+        ? "@lucasacoutinho/warded/pg"
+        : join(repoRoot, "src/pg/index.ts"),
+      platform: "node",
+      write: false,
+      plugins: [{
+        name: "record-pglite-modules",
+        moduleParsed({ id }) {
+          if (id.replaceAll("\\", "/").includes("/@electric-sql/pglite/")) pgliteFiles.push(id);
+        },
+      }],
+    });
+    expect(pgliteFiles).toEqual([]);
+  });
+
   test("all non-/effect source modules have zero imports of effect or Effect adapters", () => {
     const srcRoot = join(repoRoot, "src");
     const srcFiles = walkFiles(srcRoot, ".ts");
@@ -65,6 +85,7 @@ describe("Package subpath exports and zero-Effect core isolation", () => {
       ".",
       "./effect",
       "./pg",
+      "./pg/pglite",
       "./pg/schema",
       "./pg/effect",
       "./http",

@@ -19,7 +19,7 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import { describe, expect, test } from "vitest";
 import { Cel, ModelValidationError, Schema, Tuple, UnauthorizedError, Warded } from "../src/index.ts";
 import { Warded as EffectWarded, WardedMemoryLive } from "../src/effect/index.ts";
-import { PgStore } from "../src/pg/index.ts";
+import { PgStore } from "../src/pg/pglite.ts";
 import { migrateWarded, WardedPgLive } from "../src/pg/effect.ts";
 import {
   BetterAuth,

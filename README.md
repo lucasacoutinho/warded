@@ -149,19 +149,17 @@ Call `Warded.make()` with no schema (or `Warded.createEngine()`) when models are
 ## Storage (`@lucasacoutinho/warded/pg`)
 
 ```sh
-npm install drizzle-orm pg
-# or @electric-sql/pglite for embedded Postgres in dev and tests
+npm install drizzle-orm@1.0.0-rc.6
 ```
 
 `@lucasacoutinho/warded/pg` stores models, tuples, changelogs, assertions, and tenant versions in Postgres via Drizzle `1.0.0-rc.6`. Pass the store to `Warded.make({ schema, store })`. Migrations are bundled under `drizzle/` and run with `migrate: true` or `store.migrate()`.
 
 ```ts
-import { PGlite } from "@electric-sql/pglite";
 import { Warded } from "@lucasacoutinho/warded";
 import { PgStore } from "@lucasacoutinho/warded/pg";
 
 const store = await PgStore.make({
-  pglite: new PGlite(), // or { url: process.env.DATABASE_URL! } or { db }
+  url: process.env.DATABASE_URL!,
   migrate: true,
 });
 
@@ -183,6 +181,8 @@ await store.db.transaction(async (tx) => {
 
 A batch of several tuples runs in a savepoint of your transaction. If it fails with a `TupleConflictError` and you catch that and commit, none of the batch is kept.
 
+With `{ url }`, call `await authz.dispose()` at shutdown to close the pool. If you already own a Drizzle database, use `PgStore.fromDb(db)` or `await PgStore.make({ db, migrate: true })` and close it yourself.
+
 Call `await store.enableRls()`, pass `enforceRls: true`, and connect as a non-superuser role (`NOBYPASSRLS`) to enforce Postgres Row-Level Security across tenants. Import the Drizzle table definitions from `@lucasacoutinho/warded/pg/schema`.
 
 Every query reads only the tuples it can reach: point lookups and usersets for a subject, whole buckets for tuplesets, and reverse lookups by user for `listObjects`. One statement fetches everything a resolution level needs and returns the tenant version with it. `check`, `batchCheck`, and `expand` start over when the version moves between two statements and finish in one `REPEATABLE READ` transaction if it keeps moving. `listObjects`, `streamListObjects`, and `listUsers` always use one such transaction, which holds a connection for its duration.
@@ -198,6 +198,27 @@ CREATE INDEX CONCURRENTLY warded_tuples_userset_idx
 Stop every 0.3.0 instance before you migrate a database to 0.4.0 or later: their reads and writes fail afterwards. Run `ANALYZE warded_tuples` after a bulk import: until Postgres has statistics for a new tenant it may scan that tenant for a bucket read.
 
 A custom store gets the same bounded reads by implementing `fastPath.readTupleSets` and `fastPath.withSnapshot`. A store with neither those nor `getSnapshotIndex` reads the whole tenant for every query.
+
+### Embedded Postgres (`@lucasacoutinho/warded/pg/pglite`)
+
+Install `drizzle-orm` and `@electric-sql/pglite` for embedded Postgres. If you used `PgStore.make({ pglite })` in 0.6.0, change the factory import to the PGlite entry below. This keeps PGlite out of server bundles that import only `@lucasacoutinho/warded/pg`.
+
+```ts
+import { PGlite } from "@electric-sql/pglite";
+import { PgStore } from "@lucasacoutinho/warded/pg/pglite";
+
+const pglite = new PGlite();
+try {
+  const store = await PgStore.make({ pglite, migrate: true });
+  try {
+    // Use the store here.
+  } finally {
+    await store.dispose?.(); // Release the Drizzle pool.
+  }
+} finally {
+  await pglite.close();
+}
+```
 
 ## HTTP server and client (`@lucasacoutinho/warded/http`)
 
@@ -422,7 +443,7 @@ Fixed caps keep graph resolution and CEL evaluation bounded:
 ## Not supported
 
 - **No gRPC wire transport.** Warded exposes OpenFGA-compatible HTTP/JSON, Web Fetch, Effect `HttpApi`, and OpenAPI 3.1.0.
-- **No MySQL or SQLite storage backend.** Warded targets Postgres (via Drizzle `1.0.0-rc.6` over `pg` or PGlite) and in-memory stores.
+- **No MySQL or SQLite storage backend.** Warded supports Postgres through Drizzle (server or embedded PGlite) and in-memory stores.
 - **No bundled Playground UI.** Use `@lucasacoutinho/warded/cli` or OpenFGA's external tooling with `schema.toDsl()` / `schema.toJson()`.
 - **No per-store RBAC inside `@lucasacoutinho/warded/http`'s built-in auth middleware.** Pre-shared keys and OIDC tokens authorize all `/stores/*` routes; enforce per-store authorization in `auth.verifyToken` or an upstream gateway.
 - **No backtracking regex features in CEL `matches()`.** Lookarounds, backreferences, inline flags, Unicode property classes, and POSIX bracket classes are rejected eagerly so `matches()` stays linear-time.
@@ -431,7 +452,7 @@ Fixed caps keep graph resolution and CEL evaluation bounded:
 
 Warded's evaluation semantics, 5-valued exclusion safety, `Check`/`ListObjects`/`ListUsers` equivalence, multi-tenant non-interference, type-restriction non-escalation, indexed lookup equivalence, store purge isolation, consistency-token cache safety, demand-loaded evaluation, cached time windows, striped tenant versions, and changelog positions are proved in Lean 4 under [`lean/Warded/`](https://github.com/lucasacoutinho/warded/tree/main/lean/Warded) (54 theorems, zero `sorry`, standard Lean axioms only; audited by [`lean/Warded/Verify.lean`](https://github.com/lucasacoutinho/warded/blob/main/lean/Warded/Verify.lean) and documented in [`docs/LDD-SPEC.md`](https://github.com/lucasacoutinho/warded/blob/main/docs/LDD-SPEC.md)).
 
-The TypeScript suite runs 258 tests across 17 files (5 of them need a Postgres server, see `WARDED_TEST_PG_URL` in `test/pg-server.test.ts`), including all 153 official OpenFGA 1.1 graph conformance suites, all 34 official ABAC/CEL conformance suites, differential tests comparing the TypeScript evaluator against the compiled Lean 4 `warded-oracle` binary, parity tests that run the same fixtures through both engines on memory, Postgres, and custom stores, PGlite + Postgres RLS tests, Web Crypto OIDC/JWKS HTTP tests, Better Auth E2E tests, MCP authorization and server tests, and a static audit confirming zero `effect` imports outside `/effect` subpaths.
+Set `WARDED_TEST_PG_URL` to a disposable Postgres database to include the concurrent server tests in `test/pg-server.test.ts`. The TypeScript suite includes all 153 official OpenFGA 1.1 graph conformance suites, all 34 official ABAC/CEL conformance suites, differential tests comparing the TypeScript evaluator against the compiled Lean 4 `warded-oracle` binary, parity tests that run the same fixtures through both engines on memory, Postgres, and custom stores, PGlite + Postgres RLS tests, Web Crypto OIDC/JWKS HTTP tests, Better Auth E2E tests, MCP authorization and server tests, a static audit confirming zero `effect` imports outside `/effect` subpaths, and a bundle check that `/pg` never loads PGlite.
 
 ## Development
 
@@ -439,7 +460,7 @@ The TypeScript suite runs 258 tests across 17 files (5 of them need a Postgres s
 pnpm install
 pnpm typecheck    # tsgo across src/ and test/
 pnpm build        # dist/
-pnpm test         # 258 tests (conformance, Lean oracle, PGlite + RLS, HTTP, Better Auth, MCP, CLI)
+pnpm test         # conformance, Lean oracle, PGlite + RLS, HTTP, Better Auth, MCP, CLI
 pnpm lean:verify  # rebuild Lean proofs and audit axioms
 pnpm bench        # microbenchmarks (memory + PGlite)
 WARDED_BENCH_PG_URL=postgres://... node scripts/bench-pg-writes.mts  # concurrent writers on a real server
