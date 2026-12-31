@@ -2,7 +2,6 @@ import { and, asc, desc, eq, sql, type SQL } from "drizzle-orm";
 import type { PgAsyncDatabase, PgAsyncTransaction } from "drizzle-orm/pg-core/async";
 import { drizzle as drizzlePostgres, type PostgresDatabase } from "drizzle-orm/postgres";
 import { migrate as drizzleMigrate } from "drizzle-orm/postgres/migrator";
-import { drizzle as drizzlePglite, type PostgresPgliteConnection } from "drizzle-orm/postgres/pglite";
 import { StoreError, TupleConflictError, WardedValidationError } from "../errors.ts";
 import {
   generateModelId,
@@ -26,6 +25,7 @@ import {
   formatObjectRef,
   formatUserRef,
 } from "../types.ts";
+import { initialize } from "./initialize.ts";
 import {
   wardedAssertions,
   wardedChangelog,
@@ -813,8 +813,7 @@ export type PgMakeOptions =
       readonly ssl?: boolean | "require" | "verify-ca" | "verify-full";
       readonly maxConnections?: number;
       readonly applicationName?: string;
-    })
-  | (PgMakeBaseOptions & { readonly pglite: PostgresPgliteConnection });
+    });
 
 /**
  * Wrap an existing Drizzle async Postgres database into a `PgWardedStore` synchronously.
@@ -842,55 +841,25 @@ export function fromDb(
  * Pass the returned store into `Warded.make({ schema, store })`.
  */
 export async function make(options: PgMakeOptions): Promise<PgWardedStore> {
-  let db: AnyPgAsyncDatabase;
-  let disposeFn: (() => Promise<void>) | undefined;
-
+  const storeOptions = options.enforceRls === undefined ? {} : { enforceRls: options.enforceRls };
   if ("db" in options) {
-    db = options.db;
-  } else if ("pglite" in options) {
-    const pgDb = drizzlePglite({ connection: options.pglite });
-    db = pgDb;
-    disposeFn = async () => {
-      if (pgDb.$client && typeof pgDb.$client.end === "function") {
-        await pgDb.$client.end();
-      }
-    };
-  } else {
-    const pgDb = drizzlePostgres({
-      connection: {
-        url: options.url,
-        ...(options.ssl !== undefined ? { ssl: options.ssl } : {}),
-        ...(options.maxConnections !== undefined ? { max: options.maxConnections } : {}),
-        ...(options.applicationName !== undefined
-          ? { applicationName: options.applicationName }
-          : {}),
-      },
-    });
-    db = pgDb;
-    disposeFn = async () => {
-      if (pgDb.$client && typeof pgDb.$client.end === "function") {
-        await pgDb.$client.end();
-      }
-    };
+    return initialize(fromDb(options.db, storeOptions), options);
+  }
+  if (!("url" in options)) {
+    throw new TypeError(
+      "PgStore.make requires db or url. For pglite, import @lucasacoutinho/warded/pg/pglite.",
+    );
   }
 
-  const store = fromDb(db, {
-    ...(options.enforceRls !== undefined ? { enforceRls: options.enforceRls } : {}),
-    ...(disposeFn !== undefined ? { dispose: disposeFn } : {}),
+  const db = drizzlePostgres({
+    connection: {
+      url: options.url,
+      ...(options.ssl !== undefined ? { ssl: options.ssl } : {}),
+      ...(options.maxConnections !== undefined ? { max: options.maxConnections } : {}),
+      ...(options.applicationName !== undefined ? { applicationName: options.applicationName } : {}),
+    },
   });
-
-  try {
-    if (options.migrate) {
-      await store.migrate(options.migrationsFolder);
-    }
-    if (options.enableRls) {
-      await store.enableRls();
-    }
-    return store;
-  } catch (err) {
-    if (disposeFn) await disposeFn().catch(() => {});
-    throw err;
-  }
+  return initialize(fromDb(db, { ...storeOptions, dispose: () => db.$client.end() }), options);
 }
 
 export const inTx = mutateTuplesInTx;

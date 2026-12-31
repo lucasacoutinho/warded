@@ -7,7 +7,7 @@ import {
   Warded,
   type Tuple,
 } from "../dist/index.js";
-import { PgStore } from "../dist/pg/index.js";
+import { PgStore } from "../dist/pg/pglite.js";
 
 function bench(name: string, minIterations: number, fn: () => void): void {
   const warmup = Math.min(200, Math.max(20, minIterations));
@@ -238,4 +238,5 @@ await benchAsync("PG Warded.check (cached)", 200, async () => {
   });
 });
 
+await pgEngine.dispose();
 await pglite.close();

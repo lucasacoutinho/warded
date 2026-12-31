@@ -25,7 +25,7 @@ import {
   PgTupleStoreLive,
   WardedPgLive,
 } from "../../src/pg/effect.ts";
-import { PgStore } from "../../src/pg/index.ts";
+import { PgStore } from "../../src/pg/pglite.ts";
 import type { WardedEngine } from "../../src/runtime.ts";
 import type { TupleReadResult } from "../../src/store.ts";
 

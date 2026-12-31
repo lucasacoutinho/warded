@@ -1,6 +1,6 @@
 {
   "name": "@lucasacoutinho/warded",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Lean 4 verified OpenFGA 1.1 / Zanzibar ReBAC and CEL ABAC authorization engine with typed schemas, zero-dependency core, and optional Effect v4, Postgres, HTTP, Better Auth, MCP, and CLI subpaths.",
   "license": "MIT",
   "type": "module",
@@ -58,6 +58,11 @@
       "types": "./dist/pg/index.d.ts",
       "import": "./dist/pg/index.js",
       "default": "./dist/pg/index.js"
+    },
+    "./pg/pglite": {
+      "types": "./dist/pg/pglite.d.ts",
+      "import": "./dist/pg/pglite.js",
+      "default": "./dist/pg/pglite.js"
     },
     "./pg/schema": {
       "types": "./dist/pg/schema.d.ts",
@@ -166,6 +171,7 @@
     "drizzle-orm": "1.0.0-rc.6",
     "effect": "4.1.6",
     "pg": "8.23.1",
+    "rolldown": "1.3.4",
     "typescript": "7.0.2",
     "vitest": "^5.0.4",
     "yaml": "^2.8.1"
